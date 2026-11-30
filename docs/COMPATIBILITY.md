@@ -6,7 +6,7 @@ What brigada 1.0 promises until 2.0.
 
 ## What is covered
 
-**The CLI commands and their subcommands.** The top-level commands are `init`, `doctor`, `remove`, `instructions`, `attach`, `ask`, `review`, `engine`, `runner`, `start`, `pause`, `resume`, `config`, `stop`, `mcp`, `status`, `task`, `project`, `history`, `stats`, `capacity`, `top`, `cancel`, `agent`, `agents`, `plan`, `budget`, `recover`, `diff`, `land`, `push`, `logs`, `version` and `help`. The subcommands are `instructions diff`; `task submit` and `task restart` and `task retire`; `project foreman`, `project list`, `project set`, `project show` and `project import`; `agent reset`; `agents add`, `agents remove` and `agents update`; `plan approve` and `plan reject`; `land approve` and `land reject`; `push approve`; and `hold yield` and `hold confirm`, which stay as no-ops that always exit 0. A bare `brigada` is `attach`. Their names and subcommand names keep working.
+**The CLI commands and their subcommands.** The top-level commands are `init`, `doctor`, `remove`, `instructions`, `attach`, `ask`, `review`, `engine`, `runner`, `start`, `pause`, `resume`, `config`, `stop`, `mcp`, `status`, `task`, `project`, `history`, `stats`, `capacity`, `top`, `cancel`, `agent`, `agents`, `plan`, `budget`, `recover`, `diff`, `land`, `push`, `logs`, `version` and `help`. The subcommands are `instructions diff`; `task submit` and `task restart` and `task retire`; `project foreman`, `project list`, `project set`, `project show` and `project import`; `agent reset`; `agents add`, `agents remove`, `agents update` and `agents reset`; `plan approve` and `plan reject`; `land approve` and `land reject`; `push approve`; and `hold yield` and `hold confirm`, which stay as no-ops that always exit 0. A bare `brigada` is `attach`. Their names and subcommand names keep working.
 
 **Experimental: `doctor`.** `brigada doctor` is there, with the common `--state-dir` and `--config` and no other flags, but what it prints will evolve. It writes no local files; its probe pushes a scratch ref to the remote and deletes it again.
 
@@ -36,7 +36,7 @@ What brigada 1.0 promises until 2.0.
 - `capacity`: `--project`, `--no-start`.
 - `top`: `--interval`, `--project`, `--no-start`.
 - `cancel`: `--no-start`.
-- `agent reset`: `--no-start`.
+- `agent reset` and `agents reset`: `--no-start`.
 - `agents add`: `--classes`, `--effort`, `--now`; `agents update`: `--yes`, `--dry-run`, `--foremen`, `--now`; `agents remove`: `--now`.
 - `plan approve`: `--and-stop-asking`, `--no-start`; `plan reject`: `--no-start`.
 - `budget`: `--repo`, `--wakes`, `--no-start`.

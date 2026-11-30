@@ -14,7 +14,7 @@ type agentResetter interface {
 }
 
 func runAgent(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	return dispatch(ctx, args, stdout, stderr, "agent", "usage: brigada agent reset <harness>/<model>", "reset", agentCommands)
+	return dispatch(ctx, args, stdout, stderr, "agent", "usage: brigada agent reset <harness>/<model>", "reset (adding, removing and updating are brigada agents add|remove|update)", agentCommands)
 }
 
 // runAgentReset clears a broken or cooling agent (§8: "or the user
@@ -24,9 +24,18 @@ func runAgent(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 // has fixed a login or has waited out a quota means. The harness is the
 // part before the first slash, so a model name may hold slashes itself.
 func runAgentReset(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("agent reset",
-		"brigada agent reset [--no-start] <harness>/<model>",
-		"Clear a broken or cooling agent on every runner that offers it.")
+	return resetAgent(ctx, "agent reset", "Old spelling of brigada agents reset: clear a broken or cooling agent on every runner that offers it.", args, stdout, stderr)
+}
+
+// runAgentsReset is `brigada agents reset`, the canonical spelling.
+func runAgentsReset(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return resetAgent(ctx, "agents reset", "Clear a broken or cooling agent on every runner that offers it.", args, stdout, stderr)
+}
+
+func resetAgent(ctx context.Context, name, abstract string, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet(name,
+		"brigada "+name+" [--no-start] <harness>/<model>",
+		abstract)
 	stderr = commandStderr(stderr, fs.Name())
 	common := addCommon(fs)
 	noStart := fs.Bool("no-start", false, "do not start the engine on demand; fail when none is running")
@@ -35,7 +44,7 @@ func runAgentReset(ctx context.Context, args []string, stdout, stderr io.Writer)
 	}
 	rest := fs.Args()
 	if len(rest) != 1 {
-		return usagef(stderr, "usage: brigada agent reset <harness>/<model>")
+		return usagef(stderr, "usage: brigada %s <harness>/<model>", name)
 	}
 	harness, model, ok := strings.Cut(rest[0], "/")
 	if !ok || harness == "" || model == "" {

@@ -16,7 +16,7 @@ var projectCommands = map[string]command{
 }
 
 var agentCommands = map[string]command{
-	"reset": {name: "reset", description: "Clear a broken or cooling agent.", run: runAgentReset},
+	"reset": {name: "reset", description: "Clear a broken or cooling agent (old spelling of brigada agents reset).", run: runAgentReset},
 }
 
 var planCommands = map[string]command{

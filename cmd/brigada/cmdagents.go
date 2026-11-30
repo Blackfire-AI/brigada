@@ -306,7 +306,7 @@ func refreshAgentsCacheIfStale(ctx context.Context, rt *runtime) {
 }
 
 // runAgents is `brigada agents`, `brigada agents add`, `brigada agents
-// remove` and `brigada agents update`.
+// remove`, `brigada agents update` and `brigada agents reset`.
 func runAgents(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
@@ -316,6 +316,8 @@ func runAgents(ctx context.Context, args []string, stdout, stderr io.Writer) int
 			return runAgentsRemove(ctx, args[1:], stdout, stderr)
 		case "update":
 			return runAgentsUpdate(ctx, args[1:], stdout, stderr)
+		case "reset":
+			return runAgentsReset(ctx, args[1:], stdout, stderr)
 		}
 	}
 	return runAgentsList(ctx, args, stdout, stderr)
@@ -326,7 +328,7 @@ func runAgents(ctx context.Context, args []string, stdout, stderr io.Writer) int
 func runAgentsList(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("agents",
 		"brigada agents",
-		"Show every model the harnesses offer, marked registered, not registered or superseded, and registered models a CLI no longer lists; read-only. brigada agents add, remove and update change the agents file.")
+		"Show every model the harnesses offer, marked registered, not registered or superseded, and registered models a CLI no longer lists; read-only. brigada agents add, remove and update change the agents file; brigada agents reset clears a broken or cooling agent.")
 	stderr = commandStderr(stderr, fs.Name())
 	common := addCommon(fs)
 	if code, stop := common.parse(stdout, stderr, args); stop {
