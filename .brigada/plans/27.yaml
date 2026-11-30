@@ -32,6 +32,6 @@ tasks:
     base: ""
     effort: medium
     skills: ["cli-flag"]
-    state: reviewing
+    state: ready
     branch: "brigada/task-181"
-    rounds: 2
+    rounds: 0
