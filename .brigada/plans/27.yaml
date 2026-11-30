@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 27
-title: "brigada top redraws in place"
+title: "#273 finish the agent/agents naming split: agents reset alias, routing usage error"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-10-21T19:39:32.896896Z
-updated: 2026-10-21T19:49:18.471565Z
+state: reviewing
+created: 2026-11-30T20:16:52.351326102Z
+updated: 2026-11-30T20:16:52.351326102Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,16 +19,19 @@ updated: 2026-10-21T19:49:18.471565Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1).
 tasks:
-  - id: 107
-    name: "top-redraw-in-place"
-    title: "brigada top: redraw in place, keep the header and the scrollback clean"
+  - id: 181
+    name: "agents-reset"
+    title: "`agents reset` routes to runAgentReset; bare-agent error points to the agents family; docs and CHANGELOG (Closes #273)"
     class: "implement"
     deps: []
     base: ""
-    tier: light
-    effort: low
-    state: done
-    branch: "brigada/task-107"
+    effort: medium
+    skills: ["cli-flag"]
+    state: pending
+    branch: ""
     rounds: 0
