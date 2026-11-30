@@ -34,4 +34,4 @@ tasks:
     skills: ["cli-flag"]
     state: running
     branch: "brigada/task-181"
-    rounds: 1
+    rounds: 2
