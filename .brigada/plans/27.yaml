@@ -32,6 +32,6 @@ tasks:
     base: ""
     effort: medium
     skills: ["cli-flag"]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
