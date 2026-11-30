@@ -5,9 +5,9 @@
 plan: 27
 title: "#273 finish the agent/agents naming split: agents reset alias, routing usage error"
 repo: "github.com/Blackfire-AI/brigada"
-state: reviewing
+state: active
 created: 2026-11-30T20:16:52.351326102Z
-updated: 2026-11-30T20:16:52.351326102Z
+updated: 2026-11-30T20:17:33.408761477Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -32,6 +32,6 @@ tasks:
     base: ""
     effort: medium
     skills: ["cli-flag"]
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
