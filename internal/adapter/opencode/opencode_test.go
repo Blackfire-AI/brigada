@@ -480,6 +480,46 @@ func fixResetClock(t *testing.T) {
 	localZone = time.FixedZone("test", 2*3600)
 }
 
+// TestV2ErrorFixtures replays the error shape opencode 2.x writes
+// ({type, message, status, retryAfterMs}, no name): a quota is a limit
+// with the reset its message names, a free-model limit cools for the
+// retryAfterMs the CLI gives, and a 402 is a balance refusal.
+func TestV2ErrorFixtures(t *testing.T) {
+	fixResetClock(t)
+	stubCLI(t)
+	for _, tc := range []struct {
+		file, model string
+		want        adapter.Event
+	}{
+		{"failure-limit-v2.jsonl", "zai-coding-plan/glm-5.4", adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrLimit, SessionID: "ses_fixture",
+			Text:       "Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-10-20 21:32:04",
+			LimitUntil: "2026-10-20T21:32:04+08:00"}},
+		{"failure-free-limit-v2.jsonl", "opencode/glm-5.3-free", adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrLimit, SessionID: "ses_fixture",
+			Text:       "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+			LimitUntil: "2026-10-20T12:14:47Z"}},
+		{"failure-balance-v2.jsonl", "opencode/some-paid-model", adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrBalance, SessionID: "ses_fixture",
+			Text: "Insufficient balance. This request is pay-as-you-go, billed to OpenCode Models credits."}},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			a := &Adapter{}
+			if _, err := a.Command(adapter.Job{Prompt: "p", Model: tc.model}, t.TempDir(), ""); err != nil {
+				t.Fatal(err)
+			}
+			for name, parse := range map[string]func([]byte) (adapter.Event, bool){"stdout": a.ParseEvent, "stderr": a.ParseErrEvent} {
+				var failures []adapter.Event
+				for _, ev := range parseFixture(t, tc.file, parse) {
+					if ev.Kind == adapter.EvError {
+						failures = append(failures, ev)
+					}
+				}
+				if want := []adapter.Event{tc.want}; !slices.Equal(failures, want) {
+					t.Errorf("%s: failures = %+v, want %+v", name, failures, want)
+				}
+			}
+		})
+	}
+}
+
 func TestLimitResetFixture(t *testing.T) {
 	fixResetClock(t)
 	a := &Adapter{}
@@ -643,6 +683,9 @@ func TestParseEvent(t *testing.T) {
 		{"missing session", `{"type":"step_start","part":{"type":"step-start"}}`, adapter.Event{}, false},
 		{"missing error", `{"type":"error"}`, adapter.Event{}, false},
 		{"unknown error shape", `{"type":"error","error":"quota"}`, adapter.Event{}, false},
+		{"v2 no-route is a plain failure", `{"type":"error","sessionID":"ses_x","error":{"type":"provider.no-route","message":"Variant unavailable for zai-coding-plan/glm-5.3-flash: minimal"}}`,
+			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrOther, SessionID: "ses_x", Text: "Variant unavailable for zai-coding-plan/glm-5.3-flash: minimal"}, true},
+		{"v2 type without message", `{"type":"error","error":{"type":"unknown"}}`, adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrOther, Text: "unknown"}, true},
 		{"noise", "warning: quota 429", adapter.Event{}, false},
 		{"blank", "  ", adapter.Event{}, false},
 		{"broken JSON", `{"type":`, adapter.Event{}, false},
@@ -679,10 +722,40 @@ func TestErrorKinds(t *testing.T) {
 		{"APIError", 0, "Unauthorized (401)", adapter.ErrAuth},
 		{"APIError", 0, "Forbidden (403)", adapter.ErrAuth},
 		{"UnknownError", 0, "endpoint vanished", adapter.ErrOther},
+		{"APIError", 402, "payment required", adapter.ErrBalance},
+		{"APIError", 0, "Insufficient balance. Top up", adapter.ErrBalance},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
 			e := errorJSON{Name: tc.name}
 			e.Data.StatusCode, e.Data.Message = tc.status, tc.text
+			if got := errorKind(e); got != tc.want {
+				t.Errorf("errorKind = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestErrorKindsV2 classifies the 2.x shape: status and type, with
+// the message at the top level.
+func TestErrorKindsV2(t *testing.T) {
+	for _, tc := range []struct {
+		typ    string
+		status int
+		text   string
+		want   adapter.ErrorKind
+	}{
+		{"provider.quota", 429, "Usage limit reached for 5 hour.", adapter.ErrLimit},
+		{"provider.quota", 0, "Weekly/Monthly Limit Exhausted.", adapter.ErrLimit},
+		{"provider.quota", 0, "something new", adapter.ErrLimit},
+		{"provider.free-limit", 0, "Free usage limit reached.", adapter.ErrLimit},
+		{"provider.quota", 402, "Insufficient balance.", adapter.ErrBalance},
+		{"provider.quota", 0, "Insufficient balance.", adapter.ErrBalance},
+		{"provider.auth", 401, "rejected", adapter.ErrAuth},
+		{"provider.no-route", 0, "Variant unavailable for x: minimal", adapter.ErrOther},
+		{"unknown", 0, "Location not found: /tmp/w", adapter.ErrOther},
+	} {
+		t.Run(tc.typ+" "+tc.text, func(t *testing.T) {
+			e := errorJSON{Type: tc.typ, Status: tc.status, Message: tc.text}
 			if got := errorKind(e); got != tc.want {
 				t.Errorf("errorKind = %s, want %s", got, tc.want)
 			}

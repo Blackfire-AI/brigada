@@ -1,0 +1,2 @@
+{"type":"step_start","timestamp":1796080990708,"sessionID":"ses_fixture","part":{"id":"prt_fixture","sessionID":"ses_fixture","messageID":"msg_fixture","type":"step-start","snapshot":"4362aad0c5bc604f6b746a9fb0a6f196c35c9a66"}}
+{"type":"error","timestamp":1796080990772,"sessionID":"ses_fixture","error":{"type":"provider.quota","message":"Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-10-20 21:32:04","status":429,"response":{"body":"{\"error\":{\"code\":\"1310\",\"message\":\"Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-10-20 21:32:04\"}}"}}}
