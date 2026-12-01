@@ -28,3 +28,10 @@ unanswered — run.ts renders `"! " + "permission requested: <permission>
 TEXT_WARNING_BOLD regardless of TTY. The first line carries those SGR codes as
 the CLI emits them, the second the same text without them; the path inside is
 the shape of a worktree-external pattern, not a real checkout.
+
+The `*-v2.jsonl` files are error events as opencode 2.4.2 wrote them in
+real runs, with session, part and message ids replaced and response bodies
+shortened. Since 2.x an error is `{type, message, status, response,
+retryAfterMs}` — `type` such as `provider.quota`, `provider.free-limit` or
+`provider.no-route` — in place of 1.x's `{name, data: {message,
+statusCode}}`; the adapter reads both.
