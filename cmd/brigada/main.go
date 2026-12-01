@@ -107,8 +107,6 @@ Commands:
 	                cap layer's use (--project URL).
 	top             Watch the engine full-screen: agents, jobs, queue,
 	                plans and events (--interval, --project URL).
-	agent reset <harness>/<model>
-	                Clear a broken or cooling agent.
 	agents          Show every model the harnesses offer, marked registered,
 	                not registered or superseded, and registered models a
 	                CLI no longer lists; read-only.
@@ -122,6 +120,9 @@ Commands:
 	agents update   Move registered agents to the newer model of their
 	                line the CLIs list (--yes, --dry-run, --foremen, --now);
 	                restart the runner to serve the new models.
+	agents reset <harness>/<model>
+	                Clear a broken or cooling agent (old spelling:
+	                agent reset).
 	plan approve <id>
 	                Approve a plan waiting at the plan gate, or release
 	                the tasks a rule holds in a running plan

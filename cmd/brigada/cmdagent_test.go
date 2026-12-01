@@ -45,3 +45,35 @@ func TestAgentResetUsage(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentsResetUsageAndSpelling(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"agents", "reset"}, "usage: brigada agents reset <harness>/<model>"},
+		{[]string{"agents", "reset", "claude"}, "agent must be <harness>/<model>"},
+		{[]string{"agents", "reset", "/x"}, "agent must be <harness>/<model>"},
+		{[]string{"agent", "reset"}, "usage: brigada agent reset <harness>/<model>"},
+		{[]string{"agent", "remove"}, `unknown agent subcommand "remove"; want reset (adding, removing and updating are brigada agents add|remove|update)`},
+	} {
+		var out, errb bytes.Buffer
+		if code := run(context.Background(), tc.args, &out, &errb); code != 2 {
+			t.Errorf("%v: exit %d, want 2; stderr %q", tc.args, code, errb.String())
+		}
+		if !strings.Contains(errb.String(), tc.want) {
+			t.Errorf("%v: stderr %q, want %q", tc.args, errb.String(), tc.want)
+		}
+	}
+	for _, args := range [][]string{{"agents", "reset", "--help"}, {"agent", "reset", "--help"}} {
+		var out, errb bytes.Buffer
+		run(context.Background(), args, &out, &errb)
+		got := out.String() + errb.String()
+		if !strings.Contains(got, "brigada "+args[0]+" reset") {
+			t.Errorf("%v: help %q", args, got)
+		}
+		if args[0] == "agent" && !strings.Contains(got, "Old spelling of brigada agents reset") {
+			t.Errorf("%v: help lacks old-spelling note: %q", args, got)
+		}
+	}
+}
