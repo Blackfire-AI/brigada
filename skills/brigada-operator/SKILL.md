@@ -39,6 +39,7 @@ context, ordering and constraints it needs:
 - Name files and document sections; the foreman reads the
   repository.
 - Say the build order when tasks depend on each other.
+- Send one ask per project, with everything for it.
 - Hint a tier when a task is easy (light) or risky (heavy); the
   foreman decides.
 - If an account is cooling (`brigada status` shows it), say so, or
@@ -74,7 +75,9 @@ exit, at once:
    `plan_awaiting_approval` and `needs_you`, what waits and the
    command that answers it.
 2. Act on what is yours: a finished plan or task starts stages 4 to
-   6; `engine_down` or `runner_down` needs `brigada start`.
+   6; `engine_down` or `runner_down` needs `brigada start`. A task at
+   `needs_foreman` is the foreman's, not the user's; a held gate is
+   the user's.
 3. Restart the watcher with `--cursor` and the line's cursor, until
    the work is landed and reported.
 
@@ -133,7 +136,8 @@ engine/runner restart procedure:
   `brigada start`.
 
 Finish with the spec reference, what landed, the verification
-evidence, the follow-ups resolved and anything still waiting.
+evidence, the follow-ups resolved and anything still waiting. Hand
+the user nothing mechanical: a command you can run, run it.
 
 ## Instructions and skills
 
