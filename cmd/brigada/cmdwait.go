@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/engine"
+	"github.com/Blackfire-AI/brigada/internal/lifecycle"
 )
 
 // The exit codes of `brigada wait` beyond the shared 0, 1 and 2: the
@@ -409,6 +411,10 @@ func (l waitLoop) run(ctx context.Context) (waitOutput, int, error) {
 	var seen waitState
 	var last waitView
 	first := true
+	// scopeRead is set once a full read did not find the scoped plan or
+	// task either: it does not exist yet, and when it does it is live,
+	// which the default view always lists.
+	scopeRead := false
 	for {
 		var st api.Status
 		var err error
@@ -432,6 +438,32 @@ func (l waitLoop) run(ctx context.Context) (waitOutput, int, error) {
 				cursor = l.seen
 			}
 			return l.output([]waitEvent{engineDownEvent}, last, cursor), waitExitEngineDown, nil
+		}
+		known := &seen
+		if first {
+			known = l.seen
+		}
+		if l.missing(st, known, !scopeRead) {
+			// The default view keeps only the newest finished plans: a
+			// watched plan or task that left it finished out of sight, so
+			// this one poll reads every plan.
+			since := seen.Report
+			if first && l.seen == nil && st.Report != nil {
+				since = st.Report.EventID
+			}
+			full, err := l.reader.StatusSince(ctx, true, since)
+			if err != nil {
+				var se *api.StatusError
+				if errors.As(err, &se) || ctx.Err() != nil {
+					return waitOutput{}, 1, err
+				}
+			} else {
+				if first && l.seen == nil {
+					full.Reports = nil
+				}
+				st = full
+				scopeRead = true
+			}
 		}
 		v := newWaitView(st, l.runner())
 		if first {
@@ -488,6 +520,38 @@ func advance(seen waitState, v waitView, reports []engine.StatusReport, sc waitS
 	return s
 }
 
+// missing reports whether st, a default status view, lacks a plan or task
+// the wait follows: the scoped plan or task, or a plan the cursor last saw
+// unfinished, which has finished out of the view's window of finished
+// plans or been removed. scoped false skips the scoped plan and task.
+func (l waitLoop) missing(st api.Status, known *waitState, scoped bool) bool {
+	plans := map[int64]bool{}
+	tasks := map[int64]bool{}
+	for _, p := range st.Plans {
+		plans[p.ID] = true
+		for _, t := range p.Tasks {
+			tasks[t.ID] = true
+		}
+	}
+	if scoped && ((l.scope.plan != 0 && !plans[l.scope.plan]) || (l.scope.task != 0 && !tasks[l.scope.task])) {
+		return true
+	}
+	if known == nil {
+		return false
+	}
+	for state, ids := range known.Plans {
+		if slices.Contains(waitPlanEnd, state) {
+			continue
+		}
+		for _, id := range ids {
+			if !plans[id] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func dropID(m map[string][]int64, id int64) {
 	for k, ids := range m {
 		m[k] = slices.DeleteFunc(ids, func(x int64) bool { return x == id })
@@ -518,6 +582,10 @@ func (l waitLoop) output(evs []waitEvent, v waitView, cursor *waitState) waitOut
 
 // waitRunnerProbe is runnerProbe; tests replace it.
 var waitRunnerProbe = runnerProbe
+
+// waitEngineRunning tells an engine that does not answer from a connection
+// that failed otherwise; tests replace it.
+var waitEngineRunning = lifecycle.EngineRunning
 
 // runnerProbe reports the local runner as up, down or unknown from the
 // pid its lock file names (§5.1), with signal 0: no lock is taken and
@@ -640,8 +708,15 @@ func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 	loop.runner = func() string { return waitRunnerProbe(runnerStateDir(rt)) }
-	client, code := connectClient(ctx, rt, "client", true, io.Discard)
+	var connErr bytes.Buffer
+	client, code := connectClient(ctx, rt, "client", true, &connErr)
 	if code != 0 {
+		if waitEngineRunning(ctx, rt.paths.Socket) {
+			// The engine answers: the failure is another one, a token
+			// or the configuration, and says so itself.
+			stderr.Write(connErr.Bytes())
+			return code
+		}
 		return emit(loop.output([]waitEvent{engineDownEvent}, waitView{}, seen), waitExitEngineDown)
 	}
 	loop.reader = client

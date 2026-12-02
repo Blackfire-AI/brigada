@@ -488,7 +488,7 @@ Every line carries a `cursor`. Pass it back with `--cursor` and the next wait re
 brigada wait --plan 38 --cursor eyJwIjp7ImRvbmUiOlszOF19fQ
 ```
 
-Without `--cursor`, what already happened is the baseline, but what stands waiting is reported at once: every needs-you entry, a stopped runner, and the `--plan` or `--task` itself when it already awaits approval or has finished.
+Without `--cursor`, what already happened is the baseline, but what stands waiting is reported at once: every needs-you entry, a stopped runner, and the `--plan` or `--task` itself when it already awaits approval or has finished. Each poll reads the status view, which lists live plans and only the newest finished ones; when a plan the wait follows (the `--plan` or `--task`, or a plan the cursor saw unfinished) is not in it, that poll reads every plan, so a plan that finished out of the view is still reported.
 
 Exit codes: `0` something happened; `3` the engine is not answering (the line's event is `engine_down`; `brigada start` starts it); `4` the timeout passed (`timeout`); `1` an error and `2` a usage error, with no line.
 

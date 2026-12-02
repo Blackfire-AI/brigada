@@ -6,11 +6,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +32,7 @@ type fakeWaitReader struct {
 	err    error
 	calls  int
 	sinces []int64
+	alls   []bool
 }
 
 func (f *fakeWaitReader) next() (api.Status, error) {
@@ -43,11 +46,13 @@ func (f *fakeWaitReader) next() (api.Status, error) {
 
 func (f *fakeWaitReader) Status(context.Context) (api.Status, error) {
 	f.sinces = append(f.sinces, -1)
+	f.alls = append(f.alls, false)
 	return f.next()
 }
 
-func (f *fakeWaitReader) StatusSince(_ context.Context, _ bool, since int64) (api.Status, error) {
+func (f *fakeWaitReader) StatusSince(_ context.Context, all bool, since int64) (api.Status, error) {
 	f.sinces = append(f.sinces, since)
+	f.alls = append(f.alls, all)
 	return f.next()
 }
 
@@ -515,5 +520,100 @@ func TestWaitAndReportOverTheAPI(t *testing.T) {
 	}
 	if code := run(ctx, []string{"status", "--state-dir", state, "--reports-since", "0"}, io.Discard, io.Discard); code != 2 {
 		t.Errorf("--reports-since without --json exit = %d, want 2", code)
+	}
+}
+
+// TestWaitReadsEveryPlanWhenOneLeavesTheWindow covers the default view's
+// window of finished plans: a watched plan that finished out of it is
+// read with every plan, once, and still reported.
+func TestWaitReadsEveryPlanWhenOneLeavesTheWindow(t *testing.T) {
+	newer := []engine.StatusPlan{plan(5, "done"), plan(6, "done"), plan(7, "done")}
+	running := api.Status{Plans: append([]engine.StatusPlan{plan(1, "active", task(2, "running"))}, newer...)}
+	windowed := api.Status{Plans: newer}
+	full := api.Status{Plans: append([]engine.StatusPlan{plan(1, "done", task(2, "done"))}, newer...)}
+	r := &fakeWaitReader{polls: []api.Status{running, running, windowed, full}}
+	out, code, err := testLoop(r, waitScope{events: allEvents(t)}, nil, 0).run(context.Background())
+	if err != nil || code != 0 {
+		t.Fatalf("run = %d, %v", code, err)
+	}
+	if !reflect.DeepEqual(r.alls, []bool{false, false, false, true}) {
+		t.Errorf("reads all = %v, want the default view until plan 1 left it, then one full read", r.alls)
+	}
+	var got []string
+	for _, ev := range out.Events {
+		got = append(got, ev.Event)
+	}
+	if !reflect.DeepEqual(got, []string{waitPlanFinished, waitTaskFinished}) {
+		t.Fatalf("events = %+v, want plan 1 and task 2 finished", out.Events)
+	}
+	// The next wait from this cursor reads the default view again: a
+	// finished plan out of the window is not looked for.
+	r2 := &fakeWaitReader{polls: []api.Status{windowed}}
+	if _, code, _ := testLoop(r2, waitScope{events: allEvents(t)}, cursorOf(t, out), time.Minute).run(context.Background()); code != waitExitTimeout {
+		t.Fatalf("code = %d, want a timeout", code)
+	}
+	if slices.Contains(r2.alls, true) {
+		t.Errorf("reads all = %v, want none", r2.alls)
+	}
+}
+
+// TestWaitScopedPlanFinishedLongAgo covers --plan naming a plan that
+// finished before the window of finished plans: it is reported at once.
+func TestWaitScopedPlanFinishedLongAgo(t *testing.T) {
+	windowed := api.Status{Plans: []engine.StatusPlan{plan(5, "done"), plan(6, "done"), plan(7, "done")},
+		Report: &engine.StatusReport{EventID: 30}}
+	full := api.Status{Plans: append([]engine.StatusPlan{plan(1, "cancelled")}, windowed.Plans...),
+		Reports: []engine.StatusReport{{EventID: 31, JobID: 9, Text: "not news"}}}
+	r := &fakeWaitReader{polls: []api.Status{windowed, full}}
+	out, code, err := testLoop(r, waitScope{plan: 1, events: allEvents(t)}, nil, 0).run(context.Background())
+	if err != nil || code != 0 {
+		t.Fatalf("run = %d, %v", code, err)
+	}
+	if !reflect.DeepEqual(r.sinces, []int64{-1, 30}) || !reflect.DeepEqual(r.alls, []bool{false, true}) {
+		t.Errorf("reads = since %v all %v, want a plain status, then every plan after report 30", r.sinces, r.alls)
+	}
+	if len(out.Events) != 1 || out.Events[0].Event != waitPlanFinished || out.Events[0].Plan != 1 {
+		t.Fatalf("events = %+v, want plan 1 finished alone", out.Events)
+	}
+}
+
+// TestWaitPagesReports covers a backlog past ReportsSinceLimit: each wait
+// reports the page it read and its cursor stops at the page's last
+// report, so the next wait reads the rest.
+func TestWaitPagesReports(t *testing.T) {
+	var page []engine.StatusReport
+	for i := int64(1); i <= engine.ReportsSinceLimit; i++ {
+		page = append(page, engine.StatusReport{EventID: 100 + i, JobID: i, Text: "turn"})
+	}
+	newest := &engine.StatusReport{EventID: 500, JobID: 77}
+	r := &fakeWaitReader{polls: []api.Status{{Report: newest, Reports: page}}}
+	seen := &waitState{Report: 100}
+	out, code, err := testLoop(r, waitScope{events: allEvents(t)}, seen, 0).run(context.Background())
+	if err != nil || code != 0 {
+		t.Fatalf("run = %d, %v", code, err)
+	}
+	if len(out.Events) != engine.ReportsSinceLimit {
+		t.Fatalf("events = %d, want the page's %d reports", len(out.Events), engine.ReportsSinceLimit)
+	}
+	if got := cursorOf(t, out).Report; got != 100+engine.ReportsSinceLimit {
+		t.Errorf("cursor report = %d, want the page's last, %d, not the newest", got, 100+engine.ReportsSinceLimit)
+	}
+}
+
+// TestWaitConnectFailureWithTheEngineUp covers a connection that fails
+// while the engine answers, a missing token say: the error is reported
+// as itself, not as engine_down.
+func TestWaitConnectFailureWithTheEngineUp(t *testing.T) {
+	oldConnect, oldRunning := connectClient, waitEngineRunning
+	connectClient = func(_ context.Context, _ *runtime, _ string, _ bool, stderr io.Writer) (*api.Client, int) {
+		fmt.Fprintln(stderr, "brigada: no client token")
+		return nil, 1
+	}
+	waitEngineRunning = func(context.Context, string) bool { return true }
+	t.Cleanup(func() { connectClient, waitEngineRunning = oldConnect, oldRunning })
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"wait", "--state-dir", testsupport.ShortStateDir(t)}, &stdout, &stderr)
+	if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "no client token") {
+		t.Fatalf("exit %d stdout %q stderr %q, want exit 1 with the token error", code, stdout.String(), stderr.String())
 	}
 }

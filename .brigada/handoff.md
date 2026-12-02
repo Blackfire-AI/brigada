@@ -56,8 +56,10 @@ attach` only when the plan needs discussion; detach writes the session back.
 - A plan held by a rule waits in the needs-you queue: `brigada plan approve
   N`, `brigada land approve <task>` and `brigada push approve` are the user's
   commands. Report the plan table and the foreman's estimate, then stop.
-  Never approve for them; `--and-stop-asking`, tags, releases, landing by
-  hand and rule changes are theirs too.
+  Never approve for them, except plan approvals the user delegates in chat,
+  for plans they name or the work at hand; report each. Land and push
+  approvals, `--and-stop-asking`, tags, releases, landing by hand and rule
+  changes stay theirs.
 - Read `brigada status --json`, not its text. No foreground sleeps.
 - `needs_foreman` is the foreman's; a held gate is the user's. The foreman
   reaches the user through its report — `ask_user` parks nothing — and the

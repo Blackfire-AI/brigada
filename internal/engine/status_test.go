@@ -603,3 +603,50 @@ func TestNewLeaseClearsTheLastEvent(t *testing.T) {
 		t.Errorf("last_event after a new lease = %q, want it cleared", got)
 	}
 }
+
+// TestReportsSinceReadsWholeReportsAfterAnID covers the reports a watcher
+// reads (§10): the scope's foreman reports after an event id, whole and
+// oldest first, at most ReportsSinceLimit of them.
+func TestReportsSinceReadsWholeReportsAfterAnID(t *testing.T) {
+	e := newEnv(t)
+	other := e.addProject("https://example.invalid/other.git")
+	addReport := func(project, job int64, text string) {
+		e.t.Helper()
+		e.exec(`INSERT INTO jobs (id, project_id, kind, key, mode, prompt, status, created_at, updated_at)
+			VALUES (?, ?, 'foreman', ?, 'fresh', '', 'done', ?, ?)`,
+			job, project, fmt.Sprintf("report:%d", job), fmtTime(e.clock.Now()), fmtTime(e.clock.Now()))
+		e.exec(`INSERT INTO events (kind, project_id, job_id, payload, created_at)
+			VALUES (?, ?, ?, ?, ?)`, evForemanReport, project, job,
+			`{"report":`+mustJSON(text)+`}`, fmtTime(e.clock.Now()))
+	}
+	long := "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7"
+	addReport(e.project, 40, "first")
+	addReport(other, 41, "theirs")
+	addReport(e.project, 42, long)
+
+	all, err := e.eng.ReportsSince(e.ctx, e.project, 0)
+	if err != nil {
+		t.Fatalf("reports since 0: %v", err)
+	}
+	if len(all) != 2 || all[0].JobID != 40 || all[1].JobID != 42 || all[1].Text != long {
+		t.Fatalf("reports = %+v, want the project's two, oldest first, the second whole", all)
+	}
+	after, err := e.eng.ReportsSince(e.ctx, e.project, all[0].EventID)
+	if err != nil || len(after) != 1 || after[0].JobID != 42 {
+		t.Fatalf("reports after the first = %+v, %v, want only job 42", after, err)
+	}
+	if none, err := e.eng.ReportsSince(e.ctx, e.project, all[1].EventID); err != nil || len(none) != 0 {
+		t.Fatalf("reports after the newest = %+v, %v, want none", none, err)
+	}
+	if every, err := e.eng.ReportsSince(e.ctx, 0, 0); err != nil || len(every) != 3 {
+		t.Fatalf("unscoped reports = %+v, %v, want all three", every, err)
+	}
+
+	for job := int64(50); job < 50+ReportsSinceLimit+2; job++ {
+		addReport(e.project, job, fmt.Sprintf("turn %d", job))
+	}
+	page, err := e.eng.ReportsSince(e.ctx, e.project, all[1].EventID)
+	if err != nil || len(page) != ReportsSinceLimit || page[0].JobID != 50 {
+		t.Fatalf("a long backlog = %d reports from job %d, %v; want the oldest %d", len(page), page[0].JobID, err, ReportsSinceLimit)
+	}
+}
