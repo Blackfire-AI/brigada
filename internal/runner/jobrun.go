@@ -107,6 +107,9 @@ type jobRun struct {
 	// noResume starts the session fresh whatever the grant says: the
 	// foreman turn sets it when the CLI rejected the resume as unknown.
 	noResume bool
+	// noEffort runs the worker at its model's default effort, whatever
+	// the grant asks: the CLI refused the asked effort on this model.
+	noEffort bool
 }
 
 // execute runs the job end to end. Every failure is delivered to the
@@ -245,6 +248,10 @@ func (r *jobRun) runJob(ctx context.Context, ws *workspace, kill <-chan struct{}
 		return
 	}
 	exitErr := r.runWorker(ctx, ad, model, ws.dir, kill)
+	if r.effortRejected(ctx, exitErr) {
+		r.rerunWithoutEffort(ctx)
+		exitErr = r.runWorker(ctx, ad, model, ws.dir, kill)
+	}
 	if r.takeDropped() {
 		r.cfg.Log.WarnContext(ctx, "job no longer ours; worker killed and result dropped",
 			"job_id", r.grant.JobID, "worktree", ws.dir)
@@ -288,7 +295,7 @@ func (r *jobRun) runWorker(ctx context.Context, ad adapter.Adapter, model, workd
 		Prompt:     r.grant.Prompt + r.extraPromptOf(),
 		Model:      model,
 		Review:     isReviewJob(r.grant),
-		Effort:     r.cfg.effortFor(r.grant),
+		Effort:     r.effort(),
 		MCPConfig:  r.mcpConfig,
 		ReadDirs:   r.extraDirs(),
 		Permission: r.grant.Permission,
@@ -903,6 +910,45 @@ func (r *jobRun) producedOutput() bool {
 	return false
 }
 
+// effort is the reasoning effort the worker runs at: the grant's, or
+// none once the CLI refused it on this model.
+func (r *jobRun) effort() string {
+	if r.noEffort {
+		return ""
+	}
+	return r.cfg.effortFor(r.grant)
+}
+
+// effortRejected reports whether the worker just run was refused the
+// effort it asked for before it did anything (the effort_rejected class
+// of error, as the adapter sorts it): the job then runs again at the
+// model's default effort. A run the runner itself cut short, or one that
+// already ran without an effort, is never rerun.
+func (r *jobRun) effortRejected(ctx context.Context, exitErr error) bool {
+	if r.noEffort || r.effort() == "" || ctx.Err() != nil || r.producedOutput() {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dropped || r.stopped != nil {
+		return false
+	}
+	if r.cliError != nil && r.cliError.ErrorKind == adapter.ErrEffortRejected {
+		return true
+	}
+	return r.stderrError != nil && r.stderrError.ErrorKind == adapter.ErrEffortRejected && exitErr != nil
+}
+
+// rerunWithoutEffort readies the run after a refused effort: it logs
+// the refusal and forgets the refused attempt, so the next run goes at
+// the model's default effort and is judged alone.
+func (r *jobRun) rerunWithoutEffort(ctx context.Context) {
+	r.cfg.Log.WarnContext(context.WithoutCancel(ctx), "the CLI refused the effort on this model; running again at its default effort",
+		"job_id", r.grant.JobID, "agent", r.grant.Agent, "model", r.grant.AgentModel, "effort", r.effort())
+	r.noEffort = true
+	r.resetRunRecord()
+}
+
 // sessionIDOf reads the session id the worker's stream carried.
 func (r *jobRun) sessionIDOf() string {
 	r.mu.Lock()
@@ -924,6 +970,11 @@ func (r *jobRun) finishWithCLIError(ctx context.Context, msg string, cliErr *ada
 	if kind == adapter.ErrInfra && r.producedOutput() {
 		// A connection failure after real output is the run's own
 		// failure, not a network that was never up.
+		kind = adapter.ErrOther
+	}
+	if kind == adapter.ErrEffortRejected {
+		// Refused again with no effort to drop: the engine knows it as
+		// a plain failure.
 		kind = adapter.ErrOther
 	}
 	r.deliverError(ctx, api.Completion{

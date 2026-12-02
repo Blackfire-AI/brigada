@@ -5,6 +5,10 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- An opencode model that does not offer the variant a job's effort maps to (`low` maps to `minimal`) refused the run with "Variant unavailable", and the failure spent a task restart and counted against the agent, which kept failing every such job. The runner now runs the job again at once without the variant, at the model's default effort (issue #284).
+
 ## [1.5.0] - 2026-12-03
 
 Adds `brigada wait`, which wakes a coding agent operating brigada when a plan awaits approval or finishes, a task finishes or parks, or a foreman report arrives, and `brigada report`, which prints a report whole; the brigada-operator Agent Skill, installed with the `skills` CLI, now starts the watcher after every ask. Landing stacks ready tasks into batches with one push and keeps an off-default land target in sync; tasks can carry tool grants, a note for their next job, `wait_landed` and a restart from a stopped run; placement runs through one pipeline with a capability floor, and cooling is grouped by quota scope. Fourteen store migrations (0080 to 0093): once a 1.5.0 engine has opened the store, an older binary refuses it. Read the Changed section before you upgrade: tool grants narrow, cost weights default from the tier and DeepSeek pro is heavy again. Restart the engine and runner after you upgrade.
