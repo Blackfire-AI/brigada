@@ -5,9 +5,9 @@
 plan: 44
 title: "brigada-handoff skill description follows brigada-operator"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: done
 created: 2026-12-02T21:28:38.662691364Z
-updated: 2026-12-02T21:29:06.517846529Z
+updated: 2026-12-02T21:34:28.169466504Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
