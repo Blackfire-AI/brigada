@@ -335,3 +335,48 @@ func TestStatusSplitsHeldPlanForClient(t *testing.T) {
 		}
 	}
 }
+
+// TestStatusEndpointReportsSince covers /v1/status?reports_since (§10):
+// the whole foreman reports after an event id, absent unless asked for,
+// and a malformed id refused.
+func TestStatusEndpointReportsSince(t *testing.T) {
+	e := newEnv(t)
+	now := e.clock.Now().UTC().Format(engine.TimeLayout)
+	long := "plan 1 done\n2\n3\n4\n5\n6\n7\n8"
+	for i, text := range []string{"first turn", long} {
+		job := int64(900 + i)
+		e.exec(`INSERT INTO jobs (id, project_id, kind, key, mode, prompt, status, created_at, updated_at)
+			VALUES (?, ?, 'foreman', ?, 'fresh', '', 'done', ?, ?)`, job, e.project1, fmt.Sprintf("report:%d", job), now, now)
+		e.exec(`INSERT INTO events (kind, project_id, job_id, payload, created_at)
+			VALUES ('foreman_report', ?, ?, ?, ?)`, e.project1, job, fmt.Sprintf(`{"report":%q}`, text), now)
+	}
+	read := func(path string) engine.StatusInfo {
+		t.Helper()
+		code, _, data := e.do(http.MethodGet, path, "alice", "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("read %s: %d %s", path, code, data)
+		}
+		return decode[engine.StatusInfo](t, data)
+	}
+
+	plain := read("/v1/status")
+	if plain.Reports != nil {
+		t.Errorf("a plain status carries reports %+v, want none", plain.Reports)
+	}
+	if plain.Report == nil || plain.Report.JobID != 901 || plain.Report.EventID == 0 {
+		t.Fatalf("the status report = %+v, want job 901 with its event id", plain.Report)
+	}
+	every := read("/v1/status?reports_since=0")
+	if len(every.Reports) != 2 || every.Reports[1].Text != long {
+		t.Fatalf("reports since 0 = %+v, want both, the second whole", every.Reports)
+	}
+	after := read(fmt.Sprintf("/v1/status?reports_since=%d", every.Reports[0].EventID))
+	if len(after.Reports) != 1 || after.Reports[0].JobID != 901 {
+		t.Fatalf("reports after the first = %+v, want job 901 alone", after.Reports)
+	}
+	for _, bad := range []string{"-1", "x"} {
+		if code, _, _ := e.do(http.MethodGet, "/v1/status?reports_since="+bad, "alice", "", nil); code != http.StatusBadRequest {
+			t.Errorf("reports_since=%s: %d, want 400", bad, code)
+		}
+	}
+}

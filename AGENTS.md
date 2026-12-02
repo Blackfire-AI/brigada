@@ -56,7 +56,7 @@ The project's `default_check` runs CI's build-job steps before the tests (gofmt,
 - `tools`: repository tooling, such as `guard`
 - `version`: the binary's version
 
-`skills/` holds the cross-harness Agent Skills that users install for their own coding agents with the `skills` CLI: one directory per skill, with `skills/brigada-operator/SKILL.md` there now. These are distinct from the task skills in `.brigada/skills/`, which carry task procedures into brigada's worker and reviewer prompts.
+`skills/` holds the cross-harness Agent Skills that users install for their own coding agents with the `skills` CLI: one directory per skill, with `skills/brigada-operator/SKILL.md` there now. `skills/skills.go` embeds it, so `brigada instructions diff brigada-operator` can compare an installed copy with the text the binary ships. These are distinct from the task skills in `.brigada/skills/`, which carry task procedures into brigada's worker and reviewer prompts.
 
 For the design, read `docs/design.md` (an index of the section files under `docs/design/`), `docs/product.md` and `docs/glossary.md`.
 

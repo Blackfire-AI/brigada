@@ -78,6 +78,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, id identit
 		st.SplitForemanHolds()
 	}
 
+	// reports_since asks for the whole foreman reports after an event
+	// id (§10): what an operator's watcher relays, without the cut the
+	// report block makes.
+	if raw, ok := r.URL.Query()["reports_since"]; ok && len(raw) > 0 {
+		since, err := strconv.ParseInt(raw[0], 10, 64)
+		if err != nil || since < 0 {
+			writeError(w, http.StatusBadRequest, codeBadRequest, "reports_since must be a non-negative integer")
+			return
+		}
+		if st.Reports, err = s.eng.ReportsSince(r.Context(), project, since); err != nil {
+			s.writeInternal(w, r, "read the foreman reports", err)
+			return
+		}
+	}
+
 	// A digest belongs to one project; never apply it to an unscoped view.
 	if project != 0 {
 		digests := make(map[string]string)

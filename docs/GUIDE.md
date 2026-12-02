@@ -344,13 +344,13 @@ npx skills add Blackfire-AI/brigada --skill brigada-operator
 
 `--skill` picks the one skill to install from the repository. The install is project-local by default: the skill is linked into the agent directories of this repository. Add `-g` (`--global`) to install it at user level instead, for use across projects; `-a` (`--agent`, `*` for all) names the agents to link it into when you pick them yourself. To hold the skill at the brigada release you run, name the matching ref: append `@<ref>` to the repository, as in `npx skills add Blackfire-AI/brigada@<ref> --skill brigada-operator`, where `<ref>` is the tag of your brigada release. `npx skills update` moves an installation forward to the skill's latest version (`-g` updates global skills only, `-p` project skills only).
 
-Init prints the command and never runs it: brigada gains no Node.js dependency and writes no harness configuration. Brigada never manages an installed copy of the skill, either: nothing of brigada's reads it, updates it or removes it. The copies an older init generated are different: `.brigada/operator.md` and `.claude/skills/brigada-operator/SKILL.md` files carrying init's generated header go on a rerun of init and on `brigada remove`, and any other file at those paths stays.
+Init prints the command and never runs it: brigada gains no Node.js dependency and writes no harness configuration. Brigada never manages an installed copy of the skill, either: nothing of brigada's updates it or removes it, and only `brigada instructions diff brigada-operator` reads it. `brigada instructions diff brigada-operator` reads the installed copy — `.claude/skills/brigada-operator/SKILL.md` or `.agents/skills/brigada-operator/SKILL.md` in the repository, else the same under your home — and prints a two-way diff of it against the skill this brigada ships, or the shipped skill whole when none is installed. `brigada init --take-default brigada-operator` writes nothing: it prints the `npx skills add` command pinned to this release's tag, or unpinned for a build that is not a release. The copies an older init generated are different: `.brigada/operator.md` and `.claude/skills/brigada-operator/SKILL.md` files carrying init's generated header go on a rerun of init and on `brigada remove`, and any other file at those paths stays.
 
 Open your agent in the repository and tell it, for example, "ask brigada to fix #12". The operator:
 
 - **asks** with `brigada ask -`, naming files and document sections, the build order, tier hints and cooling accounts. The foreman and its workers read what is pushed, not the working tree, so what an ask cites is pushed first or put in the ask. The foreman reads the project's own repository's issues itself with its `issue_read` tool, so a bare issue number of that repository is often enough; the issue text goes into the ask when the issue is elsewhere — another repository, another tracker — or when the repository is not on GitHub and sets no `tracker` ([section 6](#6-configuring-a-project)) or `gh` is not signed in, and issue numbers stay as references for `Closes` and `Refs` trailers;
-- **hears back** from the `foreman report:` line of `brigada status`: `brigada ask` returns at once, and each headless turn ends with a report. The operator relays it to you, questions included, and sends your answer or veto with another `brigada ask`;
-- **watches** with `brigada status`, `brigada history --task N`, `brigada history --job N` (a job's full verdict), `brigada logs --task N` and `brigada diff --stat N`; you watch the same work live in `brigada top`;
+- **hears back** through `brigada wait`, started in the background in the same turn as every ask: `brigada ask` returns at once, the agent is woken only when the watcher exits, and each headless turn ends with a report. The operator prints the report whole with `brigada report --job N`, relays it to you, questions included, and sends your answer or veto with another `brigada ask` ([Watching from a script or an agent](#watching-from-a-script-or-an-agent));
+- **watches** with `brigada wait`, `brigada status --json`, `brigada status`, `brigada history --task N`, `brigada history --job N` (a job's full verdict), `brigada logs --task N` and `brigada diff --stat N`; you watch the same work live in `brigada top`;
 - **follows a landing**: merges the staging pull request with a merge commit once CI is green (when `land_target` is the default branch and `after_land` is none, there is no pull request to merge), and restarts the engine and runner after a brigada upgrade, or when their own code landed in the repository, once nothing pending needs the old behaviour;
 - **recovers** after an outage by asking again: an ask re-wakes the foreman, even when its wake budget for the day is spent.
 
@@ -466,6 +466,64 @@ The plans list keeps every live plan — active or awaiting approval — and the
 `brigada status --plan N` shows one plan alone: its title and state, its task counts by state, its blockers (tasks parked at needs_foreman or needs_user, held jobs, waiting retries, land gates), its land head (the commit its latest landed task landed as), its spend in tokens and dollars, its running jobs and its newest transitions — none of the global job totals, other plans, skills or instruction digests. `--json` prints the status as the API sends it, plan-scoped with `--plan`, instead of text; it works without `--plan` too. `--plan` cannot be combined with `--all` or `--line`. The foreman's `status` tool takes the same `plan` and `json` arguments.
 
 `brigada status --line` prints one short line for a terminal status bar; it never starts the engine.
+
+`brigada status --json --reports-since ID` adds `reports`: the whole foreman reports whose event id is above `ID`, oldest first, at most 20 per call (`0` reads from the first). Every report carries `event_id`, `job_id`, `project_id`, `created_at` and `text`; the `report` field, the latest report, carries `event_id` too, and its `text` is cut like the status block's. The fields a script reads are `plans` (each with `id`, `title`, `state` and `tasks`, each task with `id`, `title` and `state`), `needs_you` (each with `kind`, `id`, `state`, `title`, `reason` and, for a task, `plan_id`), `report` and `reports`. A script reads these instead of the text, whose shape is for people.
+
+`brigada report` prints the newest foreman report whole, and `brigada report --job N` the report of foreman turn N, the job a status line or a `report` event names; `--json` prints it as one object with the fields above.
+
+### Watching from a script or an agent
+
+A coding agent acts only when you type or when a command it started in the background exits. `brigada wait` is that command: it blocks until something needs the operator, prints one JSON line and exits.
+
+```sh
+brigada ask "Split the deploy job (issue #12)."
+brigada wait --plan 38
+```
+
+It never starts the engine and only reads, one status read every `--interval` (5s by default), so it is cheap to leave running in the background. `--plan ID` and `--task ID` narrow it to one plan or one task (a plan that does not exist yet is waited for); the engine going down, the runner stopping, foreman reports and the needs-you entries that are not a plan's or a task's (a limited foreman, a spent wake budget, a broken agent) are reported whatever the scope. `--for` takes `all` (the default) or a comma-separated list of `approval`, `plan`, `task`, `report`, `needs_you`, `runner` and `cooling`. `--timeout D` gives up after `D`.
+
+Every line carries a `cursor`. Pass it back with `--cursor` and the next wait reports only what changed after that line, so nothing that happens between two waits is lost and nothing is reported twice:
+
+```sh
+brigada wait --plan 38 --cursor eyJwIjp7ImRvbmUiOlszOF19fQ
+```
+
+Without `--cursor`, what already happened is the baseline, but what stands waiting is reported at once: every needs-you entry, a stopped runner, and the `--plan` or `--task` itself when it already awaits approval or has finished. Each poll reads the status view, which lists live plans and only the newest finished ones; when a plan the wait follows (the `--plan` or `--task`, or a plan the cursor saw unfinished) is not in it, that poll reads every plan, so a plan that finished out of the view is still reported.
+
+Exit codes: `0` something happened; `3` the engine is not answering (the line's event is `engine_down`; `brigada start` starts it); `4` the timeout passed (`timeout`); `1` an error and `2` a usage error, with no line.
+
+The line, wrapped here:
+
+```json
+{"event":"plan_awaiting_approval","at":"2026-12-02T10:00:00Z",
+ "events":[{"event":"plan_awaiting_approval","plan":38,"state":"pending_approval","title":"deploy/yc split","command":"brigada status --plan 38"},
+           {"event":"report","job":412,"project":1,"head":"Plan 38 drafted: 9 tasks","truncated":true,"command":"brigada report --job 412"}],
+ "needs_you":[{"kind":"plan","id":38,"state":"pending_approval","title":"deploy/yc split"}],
+ "cursor":"eyJw..."}
+```
+
+- `event`: the first of `events`, the one that ended the wait.
+- `at`: when, in UTC.
+- `events`: everything that changed in scope since the cursor, in this order: what stops all work, then decisions, then progress. Each has `event` and those of `plan`, `task`, `job`, `project`, `kind`, `state`, `from` (the state before), `title`, `reason`, `agent`, `until`, `head`, `truncated` and `command` (the command that shows more) that apply.
+- `needs_you`: the whole needs-you queue now, entries already reported included, as `brigada status --json` lists it.
+- `cursor`: opaque; empty only when the engine was down before wait read anything.
+
+The events:
+
+| Event | When | Fields |
+|---|---|---|
+| `runner_down` | No runner is running: queued work does not start. | `reason` |
+| `plan_awaiting_approval` | A plan reached `pending_approval`. | `plan`, `state`, `from`, `title`, `command` |
+| `plan_finished` | A plan reached `done`, `cancelled` or `failed`. | `plan`, `state`, `from`, `title`, `command` |
+| `needs_you` | A new entry in the needs-you queue. | `kind`, `state`, `title`, `reason`; `plan` and `task`, `project` for a foreman, `agent` for an agent |
+| `task_finished` | A task reached `done`, `failed`, `retired` or `cancelled`. | `task`, `plan`, `state`, `from`, `title` |
+| `task_needs_help` | A task reached `needs_user` or `needs_foreman`. | `task`, `plan`, `state`, `from`, `title`, `command` |
+| `report` | A foreman turn ended with a report. | `job`, `project`, `head` (its first 8 lines), `truncated`, `command` (`brigada report --job N`) |
+| `cooling` | A queued job waits for a cooling agent. | `agent`, `until`, `job`, `task`, `plan`, `reason` |
+| `engine_down` | The engine is not answering; exit 3. | `reason` |
+| `timeout` | `--timeout` passed; exit 4. | none |
+
+A plan or task whose own event is in `events` is not repeated as its `needs_you` event. `wait` changes nothing: approving, rejecting and answering stay `brigada plan approve`, `brigada land approve`, `brigada push approve` and `brigada ask`, yours to run.
 
 The needs-you queue lists what only you can unblock. A plan parked by a review follows the same hold rule as a task: it appears and is notified when the foreman will not handle it, while a plan awaiting approval always remains yours. A task parked at `needs_foreman` that the foreman will handle is not in it: a live foreman turn carries its event, or an attached chat holds the project. It is listed, and notified, when the foreman will not handle it: no foreman is set up, it is limited, its wake budget is spent, its wakes stalled or an outage ended them, or a done turn left the task parked. The plan's task list shows the task as `needs_foreman` either way, and the foreman's own `status` lists every one:
 
@@ -773,7 +831,7 @@ Edit the role file for the judgment you want to change: `foreman.md` for plannin
 
 For example, put a preference for smaller tasks in the foreman text and a requirement to examine migration rollback in the reviewer text. These customize judgment; they do not change gates, tool permissions or the result contract. Existing tasks retain their snapshots; amendments to tasks that have not started can resolve the current texts again.
 
-`brigada instructions diff <role>` prints one three-way diff (diff3 style) of your file, the default it was generated from and the new default, so your edits and the default's change read together. It finds the generated default by the header's version, checked against the header's digest, else by the digest alone in any shipped version. If neither finds it, it explains why and shows a two-way diff. `brigada init --take-default <role>` replaces that file with the current default; import afterward to apply it. Both commands also accept a shipped skill name.
+`brigada instructions diff <role>` prints one three-way diff (diff3 style) of your file, the default it was generated from and the new default, so your edits and the default's change read together. It finds the generated default by the header's version, checked against the header's digest, else by the digest alone in any shipped version. If neither finds it, it explains why and shows a two-way diff. `brigada init --take-default <role>` replaces that file with the current default; import afterward to apply it. Both commands also accept a shipped skill name, and `brigada-operator`, the operator's own skill ([The operator flow](#the-operator-flow)).
 
 ### Skills
 
@@ -1547,7 +1605,7 @@ A command's flags go after its name and before its positional arguments (`diff`,
 - `brigada doctor` (experimental): the pre-flight facts of init, on demand, in a registered repository (one whose `.brigada/project.yaml` exists and parses; without the file it is a usage error that names `brigada init`, and a malformed file is an error, exit 1, with the parse error). It prints the project, the git identity (`user.name`/`user.email`), the remote with credentials redacted, the push probe and each harness's sign-in status. The push probe is the one init runs: it pushes a scratch commit as `refs/brigada/probe/<hex>` and deletes it, so it needs a pushable remote, and works in a repository with no commits yet. A refusal prints the remote's own words and, for a known signature, the fix, and exits 1; an unreachable remote prints a warning and exits 0. It takes no flags beyond `--state-dir` and `--config`, and no arguments; it writes no local files, though the probe's scratch commit leaves unreferenced objects in `.git/objects` (git's own gc collects them) and the one thing it changes on the remote is the scratch ref, pushed and deleted. Its output will evolve ([compatibility](COMPATIBILITY.md)). See [init's push probe](#what-init-does).
 - `brigada start`: start the engine and detached runner with the agents and tasks-at-once limit saved by init; succeeds when the runner is already running. Use it after a reboot or `brigada stop`. It lifts the drain pause an interrupted `brigada stop --engine --drain` left; a pause you set with `brigada pause` stays. See [section 1](#changing-your-setup-later).
 - `brigada runner [--agent SPEC]... [--harness HARNESS] [--model MODEL] [--classes CLASSES] [--agent-file PATH] [--worker-script PATH] [--labels LABELS] [--max-parallel N]`, where SPEC is `harness=<h>[,model=<m>][,classes=<c1>+<c2>|none][,account=<label>][,quota_scope=<scope>][,agent-file=<path>][,effort=<level>][,permission=<mode>][,read-scope=true|false][,tools=<p1>+<p2>|none]` (`tools=` is deprecated for `permission=`): run a runner that leases jobs, runs workers and checks, and pushes branches. The shorthand agent flags cannot be mixed with `--agent`; `--worker-script` is for the `fake` harness used by tests. See [section 8](#8-agents-quota-and-health).
-- `brigada instructions diff <role|skill>`: compare one generated role file or default skill with the default it was generated from and with the new default, run inside the repository. It finds the generated text in the archive of shipped defaults by the version in the file's header, checked against the header's digest (an untagged build's version names no archive directory, so the digest alone is then matched against every shipped version), then prints one three-way diff, diff3 style, of your file, the generated default and the new default. When no shipped text matches, or the file has no header, it gives a two-way diff of your file against the new default, with the reason. Unknown names are a usage error listing the roles and skills. `brigada init --take-default <role|skill>` resets the file.
+- `brigada instructions diff <role|skill>`: compare one generated role file or default skill with the default it was generated from and with the new default, run inside the repository. It finds the generated text in the archive of shipped defaults by the version in the file's header, checked against the header's digest (an untagged build's version names no archive directory, so the digest alone is then matched against every shipped version), then prints one three-way diff, diff3 style, of your file, the generated default and the new default. When no shipped text matches, or the file has no header, it gives a two-way diff of your file against the new default, with the reason. Unknown names are a usage error listing the roles and skills. `brigada init --take-default <role|skill>` resets the file. With `brigada-operator` it compares the installed operator skill with the one this brigada ships, and `--take-default` prints the command that installs it.
 - `brigada stop [--engine] [--drain]`: stop the detached runner in the selected state directory; `--engine` also stops the engine. `--drain` (with `--engine`) first pauses the engine, waits until no job of it is leased or running — naming the jobs it still waits on — and only then stops; an interrupt stops nothing and leaves the pause for `brigada start` to lift. Sends SIGTERM and waits up to 10 seconds per process; succeeds if nothing is running, and never starts the engine. See [section 1](#stopping).
 - `brigada pause [--repo URL]`, `brigada resume [--repo URL]`: pause dispatch — the whole engine bare, one project with `--repo` — and lift that scope's pause and no other. Running jobs run to their end; queued jobs and foreman wakes of the scope wait, and the time a job was paused does not count against its queue clocks. See [section 1](#stopping).
 - `brigada remove [--yes] [--cancel] [--delete-config]`: remove brigada from this repository, keeping its project history. `--yes` applies the displayed plan and stops an unused runner without prompting; `--cancel` cancels live jobs and unfinished plans; `--delete-config` also deletes `.brigada/project.yaml`. See [section 1](#removing-brigada-from-a-repository).

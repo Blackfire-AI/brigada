@@ -1,6 +1,6 @@
 ---
 name: brigada-operator
-description: Operate brigada from this coding agent, taking a request from spec to landing through brigada's foreman. Writes the spec, delegates implementation with `brigada ask`, watches status, history, logs and diffs, verifies the result independently, closes follow-ups and lands. Use whenever the user asks to build, fix, continue, review, verify or land work through brigada — "ask brigada", "give it to the foreman", "hand it to brigada", "have brigada do it" — without naming the skill.
+description: Operate brigada from this coding agent, taking a request from spec to landing through brigada's foreman. Writes the spec, delegates implementation with `brigada ask`, watches status, history, logs and diffs, starts `brigada wait` in the background after every ask so it is woken when the work moves, verifies the result independently, closes follow-ups and lands. Use whenever the user asks to build, fix, continue, review, verify or land work through brigada — "ask brigada", "give it to the foreman", "hand it to brigada", "have brigada do it" — without naming the skill.
 ---
 
 # Operating brigada from your coding agent
@@ -39,28 +39,53 @@ context, ordering and constraints it needs:
 - Name files and document sections; the foreman reads the
   repository.
 - Say the build order when tasks depend on each other.
+- Send one ask per project, with everything for it.
 - Hint a tier when a task is easy (light) or risky (heavy); the
   foreman decides.
 - If an account is cooling (`brigada status` shows it), say so, or
-  clear a fixed one with `brigada agent reset <harness>/<model>`.
+  clear a fixed one with `brigada agents reset <harness>/<model>`.
 
-The reply comes later: `brigada ask` returns at once, and each
-headless foreman turn ends with a report, which `brigada status`
-shows as `foreman report:`. Relay the report to the user, its
-questions and estimates included; the foreman asks the user through
-it. Send the user's answer or veto with another `brigada ask`,
-naming the plan or task — it wakes the foreman. When a plan needs a
-conversation, the user runs `brigada attach`; a message sent
-meanwhile waits for them.
+`brigada ask` returns at once; the foreman answers later, in the
+report each of its turns ends with, and asks the user through it.
+Start the watcher (stage 3) in the same turn as the ask. Send the
+user's answer or veto with another `brigada ask`, naming the plan or
+task — it wakes the foreman. When a plan needs a conversation, the
+user runs `brigada attach`; a message sent meanwhile waits for them.
 
 ## 3. Watch
 
-Follow status, history, logs and diffs. Poll in the background,
-never in a foreground wait that blocks the session:
+You cannot act between turns. You run only when the user types or
+when a command you started in the background exits, so the watcher's
+exit is your only wake-up. After every `brigada ask`, in the same
+turn, start in the background:
 
-- `brigada status`: the engine, jobs, plans and what needs the
-  user. Pipe it through grep for one plan or task;
-  `brigada status --line` is one short line.
+    brigada wait --plan N
+
+(without `--plan` while the plan does not exist yet). Never end a
+turn after an ask without a watcher running, never say you will
+watch unless one runs, and never wait in the foreground.
+
+Each exit prints one JSON line: `events`, the whole `needs_you`
+queue and a `cursor` (schema: the guide's "Watching from a script or
+an agent"). Exit 3 is the engine down, 4 a `--timeout`. On each
+exit, at once:
+
+1. Relay to the user: for a `report` event, the report whole from
+   `brigada report --job N`, its questions and decisions first; for
+   `plan_awaiting_approval` and `needs_you`, what waits and the
+   command that answers it.
+2. Act on what is yours: a finished plan or task starts stages 4 to
+   6; `engine_down` or `runner_down` needs `brigada start`. A task at
+   `needs_foreman` is the foreman's, not the user's; a held gate is
+   the user's.
+3. Restart the watcher with `--cursor` and the line's cursor, until
+   the work is landed and reported.
+
+For detail:
+
+- `brigada status --json`: `plans`, `needs_you`, `report`;
+  `--reports-since ID` adds the whole reports after an id. Read
+  these fields; never grep the status text.
 - `brigada history --task N`: one task's timeline.
 - `brigada history --job N`: one job's timeline, its full verdict.
 - `brigada logs --task N`: what task N's latest job did.
@@ -111,7 +136,8 @@ engine/runner restart procedure:
   `brigada start`.
 
 Finish with the spec reference, what landed, the verification
-evidence, the follow-ups resolved and anything still waiting.
+evidence, the follow-ups resolved and anything still waiting. Hand
+the user nothing mechanical: a command you can run, run it.
 
 ## Instructions and skills
 
@@ -143,7 +169,10 @@ a task should run on the instructions alone.
 
 These decisions stay the user's, and waiting for one is paused
 work, not completed work. Never do them on your own initiative; say
-what waits and let the user decide:
+what waits and let the user decide. The user may delegate plan
+approvals to you in chat, for plans they name or for the work at
+hand: approve only those, and report each. Nothing else here is
+delegated:
 
 - Plan approvals: `brigada plan approve` and `brigada plan reject`.
 - Land approvals: `brigada land approve`, `brigada land reject` and
