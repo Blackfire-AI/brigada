@@ -409,6 +409,10 @@ type waitLoop struct {
 // run returns the line to print and the exit code.
 func (l waitLoop) run(ctx context.Context) (waitOutput, int, error) {
 	var seen waitState
+	if l.seen != nil {
+		// A cursor's report id is where the first read starts.
+		seen = *l.seen
+	}
 	var last waitView
 	first := true
 	// scopeRead is set once a full read did not find the scoped plan or
@@ -423,21 +427,22 @@ func (l waitLoop) run(ctx context.Context) (waitOutput, int, error) {
 		} else {
 			st, err = l.reader.StatusSince(ctx, false, seen.Report)
 		}
-		if err != nil {
+		// failed ends the wait on a read that failed: an error the
+		// engine answered, or the engine down, with the cursor what was
+		// seen; before a first read without one there is nothing to carry.
+		failed := func(err error) (waitOutput, int, error) {
 			var se *api.StatusError
 			if errors.As(err, &se) || ctx.Err() != nil {
 				return waitOutput{}, 1, err
 			}
-			// The cursor stays what was seen; before a first read
-			// without one there is nothing to carry.
 			var cursor *waitState
-			switch {
-			case !first:
+			if !first || l.seen != nil {
 				cursor = &seen
-			case l.seen != nil:
-				cursor = l.seen
 			}
 			return l.output([]waitEvent{engineDownEvent}, last, cursor), waitExitEngineDown, nil
+		}
+		if err != nil {
+			return failed(err)
 		}
 		known := &seen
 		if first {
@@ -453,17 +458,15 @@ func (l waitLoop) run(ctx context.Context) (waitOutput, int, error) {
 			}
 			full, err := l.reader.StatusSince(ctx, true, since)
 			if err != nil {
-				var se *api.StatusError
-				if errors.As(err, &se) || ctx.Err() != nil {
-					return waitOutput{}, 1, err
-				}
-			} else {
-				if first && l.seen == nil {
-					full.Reports = nil
-				}
-				st = full
-				scopeRead = true
+				// Not the windowed view instead: the missing plan would
+				// leave the cursor unreported.
+				return failed(err)
 			}
+			if first && l.seen == nil {
+				full.Reports = nil
+			}
+			st = full
+			scopeRead = true
 		}
 		v := newWaitView(st, l.runner())
 		if first {

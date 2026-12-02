@@ -595,6 +595,9 @@ func TestWaitPagesReports(t *testing.T) {
 	if len(out.Events) != engine.ReportsSinceLimit {
 		t.Fatalf("events = %d, want the page's %d reports", len(out.Events), engine.ReportsSinceLimit)
 	}
+	if len(r.sinces) == 0 || r.sinces[0] != 100 {
+		t.Errorf("reads asked for reports after %v, want the cursor's 100 from the first read", r.sinces)
+	}
 	if got := cursorOf(t, out).Report; got != 100+engine.ReportsSinceLimit {
 		t.Errorf("cursor report = %d, want the page's last, %d, not the newest", got, 100+engine.ReportsSinceLimit)
 	}
@@ -615,5 +618,29 @@ func TestWaitConnectFailureWithTheEngineUp(t *testing.T) {
 	code := run(context.Background(), []string{"wait", "--state-dir", testsupport.ShortStateDir(t)}, &stdout, &stderr)
 	if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "no client token") {
 		t.Fatalf("exit %d stdout %q stderr %q, want exit 1 with the token error", code, stdout.String(), stderr.String())
+	}
+}
+
+// TestWaitFullReadFailure covers a full read that fails: the wait ends as
+// engine_down and its cursor still holds the plan it was looking for, so
+// the next wait reports it.
+func TestWaitFullReadFailure(t *testing.T) {
+	newer := []engine.StatusPlan{plan(5, "done"), plan(6, "done"), plan(7, "done")}
+	r := &fakeWaitReader{polls: []api.Status{{Plans: newer}}, errAt: 2, err: errors.New("connection refused")}
+	seen := &waitState{Plans: map[string][]int64{"active": {1}, "done": {5, 6, 7}}, Report: 40}
+	out, code, err := testLoop(r, waitScope{events: allEvents(t)}, seen, 0).run(context.Background())
+	if err != nil || code != waitExitEngineDown {
+		t.Fatalf("run = %d, %v, want engine_down", code, err)
+	}
+	if !reflect.DeepEqual(r.sinces, []int64{40, 40}) || !reflect.DeepEqual(r.alls, []bool{false, true}) {
+		t.Errorf("reads = since %v all %v, want the windowed and the full read after report 40", r.sinces, r.alls)
+	}
+	if got := cursorOf(t, out).Plans["active"]; !reflect.DeepEqual(got, []int64{1}) {
+		t.Errorf("cursor's active plans = %v, want plan 1 kept", got)
+	}
+	r2 := &fakeWaitReader{polls: []api.Status{{Plans: newer}, {Plans: append([]engine.StatusPlan{plan(1, "done")}, newer...)}}}
+	out2, code, _ := testLoop(r2, waitScope{events: allEvents(t)}, cursorOf(t, out), 0).run(context.Background())
+	if code != 0 || len(out2.Events) != 1 || out2.Events[0].Event != waitPlanFinished || out2.Events[0].Plan != 1 {
+		t.Fatalf("code %d events %+v, want plan 1 finished", code, out2.Events)
 	}
 }
