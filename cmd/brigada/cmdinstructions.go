@@ -11,6 +11,7 @@ import (
 	"github.com/Blackfire-AI/brigada/internal/defaults"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 	buildversion "github.com/Blackfire-AI/brigada/internal/version"
+	"github.com/Blackfire-AI/brigada/skills"
 )
 
 var instructionsCommands = map[string]command{
@@ -25,7 +26,74 @@ func runInstructions(ctx context.Context, args []string, stdout, stderr io.Write
 // guidanceNames lists the names `instructions diff` and `init --take-default`
 // take, for a usage error.
 func guidanceNames() string {
-	return "roles " + strings.Join(engine.RoleKeys, ", ") + "; skills " + strings.Join(defaults.Skills, ", ")
+	return "roles " + strings.Join(engine.RoleKeys, ", ") + "; skills " + strings.Join(defaults.Skills, ", ") + "; the operator skill " + operatorSkillName
+}
+
+// operatorSkillName is the operator's Agent Skill (§4): the skills CLI
+// installs it and owns the copy, so `instructions diff` only reads it and
+// `init --take-default` writes nothing for it.
+const operatorSkillName = "brigada-operator"
+
+// operatorSkillPaths are where the skills CLI installs the operator skill,
+// project-local first, then the user's own (-g). Reading follows the
+// CLI's symlink; nothing is ever written there.
+func operatorSkillPaths(root string) []string {
+	var paths []string
+	for _, dir := range []string{".claude", ".agents"} {
+		paths = append(paths, filepath.Join(root, dir, "skills", operatorSkillName, "SKILL.md"))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		for _, dir := range []string{".claude", ".agents"} {
+			paths = append(paths, filepath.Join(home, dir, "skills", operatorSkillName, "SKILL.md"))
+		}
+	}
+	return paths
+}
+
+// operatorSkillRef is the skills CLI's source for this binary's operator
+// skill: pinned to its release tag, or the default branch for a build
+// that is not a release.
+func operatorSkillRef() string {
+	v := brigadaVersion()
+	if v == "" || strings.ContainsAny(v, "-+ ") || !strings.Contains(v, ".") {
+		return "Blackfire-AI/brigada"
+	}
+	return "Blackfire-AI/brigada@v" + strings.TrimPrefix(v, "v")
+}
+
+// runOperatorSkillDiff is `brigada instructions diff brigada-operator`:
+// the first installed copy found against the skill this binary ships, a
+// two-way diff, since an installed skill carries no generation header.
+// With no copy installed it shows the shipped skill whole and how to
+// install it. It reads only.
+func runOperatorSkillDiff(root string, stdout io.Writer) int {
+	for _, path := range operatorSkillPaths(root) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		fmt.Fprintf(stdout, "%s (skill %s, installed by the skills CLI; brigada only reads it)\n", path, operatorSkillName)
+		fmt.Fprintf(stdout, "two-way diff against the skill version %s ships; npx skills add %s --skill %s takes it\n\n", brigadaVersion(), operatorSkillRef(), operatorSkillName)
+		printTextDiff(stdout, "your installed copy", "shipped skill (version "+brigadaVersion()+")", string(data), skills.Operator)
+		return 0
+	}
+	fmt.Fprintf(stdout, "skill %s is not installed here or in your home; install it with npx skills add %s --skill %s\n\n", operatorSkillName, operatorSkillRef(), operatorSkillName)
+	printTextDiff(stdout, "not installed", "shipped skill (version "+brigadaVersion()+")", "", skills.Operator)
+	return 0
+}
+
+// printOperatorTakeDefault is `brigada init --take-default
+// brigada-operator`: brigada never writes the installed skill, so it
+// says how the skills CLI takes this version's text.
+func printOperatorTakeDefault(stdout io.Writer) int {
+	fmt.Fprintf(stdout, "%s: the skills CLI installs this skill and owns the copy, so brigada writes nothing.\n", operatorSkillName)
+	source := "the skill version " + brigadaVersion() + " ships with"
+	if !strings.Contains(operatorSkillRef(), "@") {
+		source = "the skill on the default branch (this build is not a release)"
+	}
+	fmt.Fprintf(stdout, "Take %s:\n  npx skills add %s --skill %s\n", source, operatorSkillRef(), operatorSkillName)
+	fmt.Fprintf(stdout, "or the newest with npx skills update; brigada instructions diff %s shows the change.\n", operatorSkillName)
+	return 0
 }
 
 // resolveGuidance finds the generated file a role or skill name stands for
@@ -106,7 +174,7 @@ func archivedDefault(t guidanceTarget, name, version, digest string) (text, foun
 func runInstructionsDiff(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("instructions diff",
 		"brigada instructions diff <role|skill>",
-		"Compare a role or skill file with the default it was generated from and with the new default. Roles: "+strings.Join(engine.RoleKeys, ", ")+". Skills: "+strings.Join(defaults.Skills, ", ")+".")
+		"Compare a role or skill file with the default it was generated from and with the new default. Roles: "+strings.Join(engine.RoleKeys, ", ")+". Skills: "+strings.Join(defaults.Skills, ", ")+". "+operatorSkillName+": the installed operator skill against the one this brigada ships.")
 	stderr = commandStderr(stderr, fs.Name())
 	common := addCommon(fs)
 	if code, stop := common.parse(stdout, stderr, args); stop {
@@ -123,6 +191,9 @@ func runInstructionsDiff(ctx context.Context, args []string, stdout, stderr io.W
 	root, err := gitRoot(cwd)
 	if err != nil {
 		return fail(stderr, err)
+	}
+	if name == operatorSkillName {
+		return runOperatorSkillDiff(root, stdout)
 	}
 	t, err := resolveGuidance(root, name)
 	if err != nil {
@@ -412,6 +483,9 @@ func restoreRoleKey(root, role string) (bool, error) {
 // alias. It touches the one file and the map's one line, and no engine:
 // `brigada project import` applies it.
 func runTakeDefault(stdout, stderr io.Writer, name string) int {
+	if name == operatorSkillName {
+		return printOperatorTakeDefault(stdout)
+	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		return fail(stderr, err)

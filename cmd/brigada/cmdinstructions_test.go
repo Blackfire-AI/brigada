@@ -11,6 +11,7 @@ import (
 
 	"github.com/Blackfire-AI/brigada/internal/defaults"
 	"github.com/Blackfire-AI/brigada/internal/engine"
+	"github.com/Blackfire-AI/brigada/skills"
 )
 
 const (
@@ -344,5 +345,40 @@ func TestInstructionsUsage(t *testing.T) {
 	}
 	if !strings.Contains(usage, "instructions diff <role|skill>") || !strings.Contains(usage, "--take-default") {
 		t.Errorf("the top-level usage does not list the new forms")
+	}
+}
+
+// TestOperatorSkillDiffAndTakeDefault: `instructions diff
+// brigada-operator` compares the installed copy with the skill this
+// binary ships, reading only; `init --take-default brigada-operator`
+// prints how the skills CLI takes it and writes nothing.
+func TestOperatorSkillDiffAndTakeDefault(t *testing.T) {
+	root := instructionsRepo(t)
+	t.Setenv("HOME", t.TempDir())
+
+	code, out, errs := runCLI("instructions", "diff", "brigada-operator")
+	if code != 0 || !strings.Contains(out, "is not installed") || !strings.Contains(out, "+ name: brigada-operator") {
+		t.Fatalf("not installed: code %d, stdout %q, stderr %q", code, out, errs)
+	}
+
+	installed := filepath.Join(root, ".claude", "skills", "brigada-operator", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(installed), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := strings.Replace(skills.Operator, "brigada wait --plan N", "brigada status", 1)
+	if err := os.WriteFile(installed, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _ = runCLI("instructions", "diff", "brigada-operator")
+	if code != 0 || !strings.Contains(out, installed) || !strings.Contains(out, "-     brigada status") || !strings.Contains(out, "+     brigada wait --plan N") {
+		t.Fatalf("installed: code %d, stdout %q", code, out)
+	}
+
+	code, out, _ = runCLI("init", "--take-default", "brigada-operator")
+	if code != 0 || !strings.Contains(out, "writes nothing") || !strings.Contains(out, "--skill brigada-operator") {
+		t.Fatalf("take-default: code %d, stdout %q", code, out)
+	}
+	if got, _ := os.ReadFile(installed); string(got) != old {
+		t.Error("take-default changed the installed skill")
 	}
 }

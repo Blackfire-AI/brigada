@@ -6,7 +6,7 @@ What brigada 1.0 promises until 2.0.
 
 ## What is covered
 
-**The CLI commands and their subcommands.** The top-level commands are `init`, `doctor`, `remove`, `instructions`, `attach`, `ask`, `review`, `engine`, `runner`, `start`, `pause`, `resume`, `config`, `stop`, `mcp`, `status`, `task`, `project`, `history`, `stats`, `capacity`, `top`, `cancel`, `agent`, `agents`, `plan`, `budget`, `recover`, `diff`, `land`, `push`, `logs`, `version` and `help`. The subcommands are `instructions diff`; `task submit` and `task restart` and `task retire`; `project foreman`, `project list`, `project set`, `project show` and `project import`; `agent reset`; `agents add`, `agents remove`, `agents update` and `agents reset`; `plan approve` and `plan reject`; `land approve` and `land reject`; `push approve`; and `hold yield` and `hold confirm`, which stay as no-ops that always exit 0. A bare `brigada` is `attach`. Their names and subcommand names keep working.
+**The CLI commands and their subcommands.** The top-level commands are `init`, `doctor`, `remove`, `instructions`, `attach`, `ask`, `review`, `engine`, `runner`, `start`, `pause`, `resume`, `config`, `stop`, `mcp`, `status`, `wait`, `report`, `task`, `project`, `history`, `stats`, `capacity`, `top`, `cancel`, `agent`, `agents`, `plan`, `budget`, `recover`, `diff`, `land`, `push`, `logs`, `version` and `help`. The subcommands are `instructions diff`; `task submit` and `task restart` and `task retire`; `project foreman`, `project list`, `project set`, `project show` and `project import`; `agent reset`; `agents add`, `agents remove`, `agents update` and `agents reset`; `plan approve` and `plan reject`; `land approve` and `land reject`; `push approve`; and `hold yield` and `hold confirm`, which stay as no-ops that always exit 0. A bare `brigada` is `attach`. Their names and subcommand names keep working.
 
 **Experimental: `doctor`.** `brigada doctor` is there, with the common `--state-dir` and `--config` and no other flags, but what it prints will evolve. It writes no local files; its probe pushes a scratch ref to the remote and deletes it again.
 
@@ -23,7 +23,9 @@ What brigada 1.0 promises until 2.0.
 - `pause`, `resume`: `--repo`, `--no-start`. An empty `--repo` (and its absence) is the engine's scope.
 - `stop`: `--engine`, `--drain` (which needs `--engine`: pause the engine and wait out its running jobs before stopping).
 - `mcp`: `--coordinator`, `--client`, `--socket`.
-- `status`: `--line`, `--all`, `--plan`, `--json`, `--no-start`.
+- `status`: `--line`, `--all`, `--plan`, `--json`, `--reports-since` (additive 1.x extension), `--no-start`.
+- `wait` (additive 1.x extension): `--plan`, `--task`, `--for`, `--cursor`, `--timeout`, `--interval`.
+- `report` (additive 1.x extension): `--job`, `--latest`, `--json`, `--no-start`.
 - `task submit`: `--repo`, `--base`, `--spec`, `--check`, `--title`, `--harness`, `--tool-grant` (repeatable), `--no-start`.
 - `task restart`: `--note`, `--continue-stopped` (additive 1.x extension, default false: start the fresh attempt from the pushed branch of the time-capped or stalled run that parked the task instead of the base; refused for a task not parked by such a run), `--no-start`.
 - `task retire`: `--reason` (required), `--no-start`.
@@ -45,6 +47,8 @@ What brigada 1.0 promises until 2.0.
 - `land`: `--onto`, `--repo`, `--landed` (repeatable), `--no-check`, `--no-start`; `land approve`: `--and-stop-asking`, `--no-start`; `land reject`: `--no-start`. The command and flag names are frozen; the land gate's holds and the land job's internals are experimental.
 - `push approve`: `--repo`, `--no-start`. The push gate's mechanics are experimental.
 - `logs`: `--check`, `--follow`, `--tail`, `--task`, `--no-start`.
+
+**The operator's machine-readable output.** The JSON line `brigada wait` prints and its exit codes (0 an event, 3 the engine not answering, 4 the timeout), with the field and event names the user guide lists, keep their names and meaning; new fields and events may be added, and the cursor is opaque. So do the status JSON fields the guide lists for scripts (plans, needs-you entries, the report and the reports after an id) and the report `brigada report --json` prints.
 
 **The project file, `.brigada/project.yaml`, schema 1.** The file starts with `schema: 1`. The engine reads only that version. A file with any other schema number is refused with an error that names the version, so an old binary never guesses at a newer file. The format is the flat subset: top-level `key: value` entries whose value is a scalar, a flow list or a block list; the `instructions` role map is the supported nested-map exception. Schema 1's keys, and nothing else:
 

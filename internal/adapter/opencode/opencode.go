@@ -5,6 +5,7 @@
 package opencode
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -572,12 +573,36 @@ type partJSON struct {
 	} `json:"state"`
 }
 
+// errorJSON reads both error shapes the CLI has written: the 1.x
+// NamedError (name, data.message, data.statusCode) and the 2.x one
+// (type such as "provider.quota", message, status, retryAfterMs).
 type errorJSON struct {
 	Name string `json:"name"`
 	Data struct {
 		Message    string `json:"message"`
 		StatusCode int    `json:"statusCode"`
 	} `json:"data"`
+	Type         string `json:"type"`
+	Message      string `json:"message"`
+	Status       int    `json:"status"`
+	RetryAfterMs int64  `json:"retryAfterMs"`
+}
+
+// message is the error's text in whichever shape carried it.
+func (e errorJSON) message() string {
+	if e.Data.Message != "" {
+		return e.Data.Message
+	}
+	return e.Message
+}
+
+// status is the error's HTTP status in whichever shape carried it; 0
+// when neither did.
+func (e errorJSON) status() int {
+	if e.Data.StatusCode != 0 {
+		return e.Data.StatusCode
+	}
+	return e.Status
 }
 
 // ParseEvent maps completed assistant text, tool states and provider errors.
@@ -645,16 +670,19 @@ func (a *Adapter) ParseEvent(line []byte) (adapter.Event, bool) {
 			return adapter.Event{Kind: adapter.EvToolEnd, Text: lj.Part.Tool}, true
 		}
 	case "error":
-		if lj.Error != nil && lj.Error.Name != "" {
-			text := lj.Error.Data.Message
+		if lj.Error != nil && (lj.Error.Name != "" || lj.Error.Type != "") {
+			text := lj.Error.message()
 			if text == "" {
-				text = lj.Error.Name
+				text = cmp.Or(lj.Error.Name, lj.Error.Type)
 			}
 			// Errors can precede step_start, so keep their envelope's id
 			// as well as the failure: the runner must not lose either.
 			ev := adapter.Event{Kind: adapter.EvError, Text: text, SessionID: lj.SessionID, ErrorKind: errorKind(*lj.Error)}
 			if ev.ErrorKind == adapter.ErrLimit {
 				ev.LimitUntil = limitReset(text, a.model)
+				if ev.LimitUntil == "" && lj.Error.RetryAfterMs > 0 {
+					ev.LimitUntil = now().Add(time.Duration(lj.Error.RetryAfterMs) * time.Millisecond).Format(time.RFC3339)
+				}
 			}
 			return ev, true
 		}
@@ -711,6 +739,7 @@ type errorPhrase struct {
 }
 
 var errorPhrases = []errorPhrase{
+	{adapter.ErrBalance, "insufficient balance"},
 	{adapter.ErrLimit, "429"},
 	{adapter.ErrLimit, "rate limit"},
 	{adapter.ErrLimit, "rate-limit"},
@@ -848,7 +877,10 @@ func limitReset(text, model string) string {
 }
 
 func errorKind(e errorJSON) adapter.ErrorKind {
-	switch e.Data.StatusCode {
+	msg := e.message()
+	switch e.status() {
+	case 402:
+		return adapter.ErrBalance
 	case 429:
 		return adapter.ErrLimit
 	case 401, 403:
@@ -857,16 +889,21 @@ func errorKind(e errorJSON) adapter.ErrorKind {
 	if e.Name == "ProviderAuthError" {
 		return adapter.ErrAuth
 	}
-	if adapter.IsModelRejectedText(e.Data.Message) {
+	if adapter.IsModelRejectedText(msg) {
 		return adapter.ErrModel
 	}
-	lower := strings.ToLower(e.Data.Message)
+	lower := strings.ToLower(msg)
 	for _, p := range errorPhrases {
 		if strings.Contains(lower, p.phrase) {
 			return p.kind
 		}
 	}
-	if adapter.IsInfraText(e.Data.Message) {
+	// A 2.x error's type names a quota when its message and status did not.
+	switch e.Type {
+	case "provider.quota", "provider.free-limit":
+		return adapter.ErrLimit
+	}
+	if adapter.IsInfraText(msg) {
 		return adapter.ErrInfra
 	}
 	return adapter.ErrOther

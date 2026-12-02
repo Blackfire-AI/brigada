@@ -2,7 +2,7 @@
 
 ## 12.1 Engine API
 
-JSON over HTTP on a Unix socket; `GET /v1/status` takes a `plan` query parameter that narrows the answer to one plan (404 for an unknown plan; the answer's `plan_scope` carries its spend, land head and recent timeline items), and `GET /v1/history` takes `plan` beside `task` and `job`, composing with them, the `since` cursor and `last`; a remote TLS listener is backlog (§2). Bearer tokens with roles: `client`, `foreman` (scoped to its project), `runner`, `admin`. A role authorizes API calls; approving a plan, a landing or a push is the user's decision by convention (Approval is the user's decision, §12.2).
+JSON over HTTP on a Unix socket; `GET /v1/status` takes a `plan` query parameter that narrows the answer to one plan (404 for an unknown plan; the answer's `plan_scope` carries its spend, land head and recent timeline items), and `GET /v1/history` takes `plan` beside `task` and `job`, composing with them, the `since` cursor and `last`; `GET /v1/status` also takes `reports_since`, an event id: the answer's `reports` lists the whole foreman reports after it, oldest first, at most 20, and its `report` names its `event_id`, so a reader that keeps the highest id it has seen reads each report once; a remote TLS listener is backlog (§2). Bearer tokens with roles: `client`, `foreman` (scoped to its project), `runner`, `admin`. A role authorizes API calls; approving a plan, a landing or a push is the user's decision by convention (Approval is the user's decision, §12.2).
 
 Groups:
 
