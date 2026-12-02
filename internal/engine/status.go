@@ -91,9 +91,13 @@ type StatusInfo struct {
 	// newest statusFinishedKeep, the all view lists every one. The
 	// status views render it as the one summary line that says the
 	// rest exist.
-	HiddenFinishedPlans int            `json:"hidden_finished_plans,omitempty"`
-	Report              *StatusReport  `json:"report,omitempty"`
-	NeedsYou            []NeedsYouItem `json:"needs_you"`
+	HiddenFinishedPlans int           `json:"hidden_finished_plans,omitempty"`
+	Report              *StatusReport `json:"report,omitempty"`
+	// Reports are the foreman reports after the reports_since id a
+	// caller passed (§10), oldest first and whole; absent when it passed
+	// none. Status itself never fills it: the API does (ReportsSince).
+	Reports  []StatusReport `json:"reports,omitempty"`
+	NeedsYou []NeedsYouItem `json:"needs_you"`
 	// ForemanHolds lists the needs-you entries the foreman holds (§10),
 	// split out of NeedsYou for a caller that is not the foreman: the
 	// engine's own Status keeps every entry in NeedsYou, and the API
@@ -202,8 +206,12 @@ type StatusJob struct {
 // project; a caller reading every project sees the latest report among
 // them, the project named by its id.
 type StatusReport struct {
-	ProjectID int64  `json:"project_id"`
-	JobID     int64  `json:"job_id"`
+	ProjectID int64 `json:"project_id"`
+	JobID     int64 `json:"job_id"`
+	// EventID is the report's foreman_report event: report ids grow with
+	// time across projects, so a reader that keeps the highest one it has
+	// seen asks for the newer ones with reports_since (§10).
+	EventID   int64  `json:"event_id,omitempty"`
 	CreatedAt string `json:"created_at"`
 	Text      string `json:"text"`
 }
@@ -901,7 +909,7 @@ func statusContinuesTx(tx *sql.Tx, task int64) (string, error) {
 // when the caller reads all — with the moment it landed and the first
 // lines of its text. A scope with no report yet reads nil.
 func statusReportTx(tx *sql.Tx, project int64) (*StatusReport, error) {
-	query := `SELECT COALESCE(project_id, 0), COALESCE(job_id, 0), payload, created_at
+	query := `SELECT id, COALESCE(project_id, 0), COALESCE(job_id, 0), payload, created_at
 		FROM events WHERE project_id IN (SELECT id FROM projects WHERE archived_at IS NULL) AND kind = ?`
 	args := []any{evForemanReport}
 	if project != 0 {
@@ -911,7 +919,7 @@ func statusReportTx(tx *sql.Tx, project int64) (*StatusReport, error) {
 	query += " ORDER BY id DESC LIMIT 1"
 	var rep StatusReport
 	var payload string
-	err := tx.QueryRow(query, args...).Scan(&rep.ProjectID, &rep.JobID, &payload, &rep.CreatedAt)
+	err := tx.QueryRow(query, args...).Scan(&rep.EventID, &rep.ProjectID, &rep.JobID, &payload, &rep.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -923,6 +931,49 @@ func statusReportTx(tx *sql.Tx, project int64) (*StatusReport, error) {
 		rep.Text = statusReportView(p.Report, rep.JobID)
 	}
 	return &rep, nil
+}
+
+// ReportsSinceLimit is the most reports one reports_since read returns
+// (§10): the oldest ones after the id, so a reader that keeps the
+// highest id it has seen reads the rest on its next call.
+const ReportsSinceLimit = 20
+
+// ReportsSince reads the foreman reports in scope whose event id is
+// above since (§10), oldest first, at most ReportsSinceLimit, each with
+// its whole text as the event keeps it (boundReport): what an operator's
+// watcher relays without parsing a cut status line. project scopes it
+// like Status; 0 reads every project. It only reads.
+func (e *Engine) ReportsSince(ctx context.Context, project, since int64) ([]StatusReport, error) {
+	out := []StatusReport{}
+	err := e.store.View(ctx, func(tx *sql.Tx) error {
+		query := `SELECT id, COALESCE(project_id, 0), COALESCE(job_id, 0), payload, created_at
+			FROM events WHERE id > ? AND kind = ? AND project_id IN (SELECT id FROM projects WHERE archived_at IS NULL)`
+		args := []any{since, evForemanReport}
+		if project != 0 {
+			query += " AND project_id = ?"
+			args = append(args, project)
+		}
+		query += fmt.Sprintf(" ORDER BY id LIMIT %d", ReportsSinceLimit)
+		rows, err := tx.Query(query, args...)
+		if err != nil {
+			return fmt.Errorf("list the foreman reports: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var rep StatusReport
+			var payload string
+			if err := rows.Scan(&rep.EventID, &rep.ProjectID, &rep.JobID, &payload, &rep.CreatedAt); err != nil {
+				return err
+			}
+			var p eventPayload
+			if json.Unmarshal([]byte(payload), &p) == nil {
+				rep.Text = p.Report
+			}
+			out = append(out, rep)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 // firstLines keeps s's first max lines, the rest left to the history.

@@ -83,6 +83,35 @@ func TestOperatorSkillFile(t *testing.T) {
 		at = j
 	}
 
+	// The text wraps at its own width; the checks read it as one line.
+	flat := strings.Join(strings.Fields(body), " ")
+	for _, want := range []string{
+		// The watcher is the operator's only wake-up: it starts in the
+		// ask's turn, and a turn never ends after an ask without one.
+		"brigada wait --plan N",
+		"in the same turn",
+		"Never end a turn after an ask without a watcher running",
+		"You cannot act between turns",
+		"the watcher's exit is your only wake-up",
+		"Restart the watcher with `--cursor`",
+		// Each exit relays the report whole, then the stages go on.
+		"brigada report --job N",
+		"starts stages 4 to 6",
+		// Delegation: plan approvals only, as the user gives them.
+		"may delegate plan approvals to you in chat",
+		"Nothing else here is delegated",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("skill body lacks %q", want)
+		}
+	}
+	if strings.Contains(flat, "Pipe it through grep") {
+		t.Error("the skill still sends the operator to grep status text")
+	}
+	if n := strings.Count(text, "\n"); n > 200 {
+		t.Errorf("skill is %d lines; keep it short", n)
+	}
+
 	for _, want := range []string{
 		// Verification is its own stage after implementation, and only
 		// evidence for every acceptance criterion completes the work.

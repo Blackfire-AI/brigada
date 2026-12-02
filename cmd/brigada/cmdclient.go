@@ -28,7 +28,7 @@ var connectClient = connect
 // every finished plan, the MCP tool's all=true.
 func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("status",
-		"brigada status [--line] [--all] [--plan ID] [--json] [--no-start]",
+		"brigada status [--line] [--all] [--plan ID] [--json] [--reports-since ID] [--no-start]",
 		"Show the engine, jobs, plans and what needs your attention.")
 	stderr = commandStderr(stderr, fs.Name())
 	common := addCommon(fs)
@@ -37,6 +37,7 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	all := fs.Bool("all", false, "list every finished plan, not only the three most recent")
 	plan := fs.Int64("plan", 0, "show one plan's compact summary only: task counts, blockers, land head, spend and recent transitions")
 	asJSON := fs.Bool("json", false, "print the status as JSON, plan-scoped with --plan, instead of text")
+	reportsSince := fs.Int64("reports-since", -1, "with --json, add the whole foreman reports whose event id is above ID as reports, oldest first (0: from the first)")
 	if code, stop := common.parse(stdout, stderr, args); stop {
 		return code
 	}
@@ -52,6 +53,12 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if *plan != 0 && *all {
 		return usagef(stderr, "--plan cannot be combined with --all")
 	}
+	if *reportsSince >= 0 && (!*asJSON || *plan != 0) {
+		return usagef(stderr, "--reports-since needs --json and cannot be combined with --plan or --line")
+	}
+	if *reportsSince < -1 {
+		return usagef(stderr, "--reports-since must be a non-negative id")
+	}
 	if *line {
 		return statusLine(ctx, common, stdout)
 	}
@@ -66,6 +73,8 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	var st api.Status
 	var err error
 	switch {
+	case *reportsSince >= 0:
+		st, err = client.StatusSince(ctx, *all, *reportsSince)
 	case *plan != 0:
 		st, err = client.StatusPlan(ctx, *plan)
 	case *all:

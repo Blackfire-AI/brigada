@@ -148,9 +148,12 @@ type Status struct {
 	// HiddenFinishedPlans counts the finished plans the plans list left
 	// out (§10): the default keeps the newest few, `all` lists every
 	// one. Rendered as the one summary line.
-	HiddenFinishedPlans int                   `json:"hidden_finished_plans,omitempty"`
-	Report              *engine.StatusReport  `json:"report,omitempty"`
-	NeedsYou            []engine.NeedsYouItem `json:"needs_you"`
+	HiddenFinishedPlans int                  `json:"hidden_finished_plans,omitempty"`
+	Report              *engine.StatusReport `json:"report,omitempty"`
+	// Reports are the whole foreman reports after the id StatusSince
+	// passed (§10), oldest first; absent from every other read.
+	Reports  []engine.StatusReport `json:"reports,omitempty"`
+	NeedsYou []engine.NeedsYouItem `json:"needs_you"`
 	// ForemanHolds lists the tasks and plans the foreman handles (§10): out of
 	// needs_you for a caller that is not the foreman, kept apart so the
 	// plan tree still shows the worker's question beside the task.
@@ -215,7 +218,18 @@ func (c *Client) StatusPlan(ctx context.Context, plan int64) (Status, error) {
 	return st, nil
 }
 
+// StatusSince is Status (StatusAll with all) with the whole foreman
+// reports whose event id is above since in Reports (§10): `brigada
+// status --json --reports-since`, and `brigada wait`'s one read per poll.
+func (c *Client) StatusSince(ctx context.Context, all bool, since int64) (Status, error) {
+	return c.statusQuery(ctx, false, all, "reports_since="+strconv.FormatInt(since, 10))
+}
+
 func (c *Client) status(ctx context.Context, withText, all bool) (Status, error) {
+	return c.statusQuery(ctx, withText, all, "")
+}
+
+func (c *Client) statusQuery(ctx context.Context, withText, all bool, extra string) (Status, error) {
 	var st Status
 	path := "/v1/status"
 	sep := "?"
@@ -229,6 +243,10 @@ func (c *Client) status(ctx context.Context, withText, all bool) (Status, error)
 	}
 	if all {
 		path += sep + "all=1"
+		sep = "&"
+	}
+	if extra != "" {
+		path += sep + extra
 	}
 	if err := c.call(ctx, http.MethodGet, path, nil, &st); err != nil {
 		return Status{}, err

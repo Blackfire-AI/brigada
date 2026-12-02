@@ -62,7 +62,13 @@ Commands:
 	                (--coordinator), the client's (--client), or the
 	                foreman's for a turn or an attached chat (--socket).
 	status          Show the engine, its jobs by status, plans and what
-	                needs you (--line: one short line).
+	                needs you (--line: one short line; --json, with
+	                --reports-since ID the whole reports after an id).
+	wait            Wait until something needs the operator, print one
+	                JSON line and exit: for a coding agent's background
+	                watcher; never starts the engine (--plan, --task,
+	                --for, --cursor, --timeout).
+	report          Print a foreman report whole (--job N, --latest).
 	task submit     Submit one task directly, without the foreman (a
 	                debugging path).
 	task restart <task-id> [--note TEXT] [--continue-stopped]
@@ -148,7 +154,8 @@ Common flags, after the command name and before its arguments:
 	--config PATH     Config file (default: $XDG_CONFIG_HOME/brigada/config,
 	                  else ~/.config/brigada/config).
 
-Exit codes: 0 ok, 1 error, 2 usage.
+Exit codes: 0 ok, 1 error, 2 usage; wait also exits 3 when the engine
+is not answering and 4 when its --timeout passed.
 
 Use brigada <command> --help for its flags and arguments, or
 brigada <command> <subcommand> --help for a subcommand.
@@ -182,6 +189,8 @@ var commands = map[string]command{
 	"stop":         {name: "stop", run: runStop},
 	"mcp":          {name: "mcp", run: runMCP},
 	"status":       {name: "status", run: runStatus},
+	"wait":         {name: "wait", run: runWait},
+	"report":       {name: "report", run: runReport},
 	"task":         {name: "task", run: runTask, subcommands: taskCommands},
 	"project":      {name: "project", run: runProject, subcommands: projectCommands},
 	"history":      {name: "history", run: runHistory},

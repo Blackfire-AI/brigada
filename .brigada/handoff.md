@@ -43,10 +43,14 @@ attach` only when the plan needs discussion; detach writes the session back.
 
 ## 3. Watch, and hand the user only decisions
 
-- `brigada ask` returns at once. The reply is the `foreman report:` line of
-  `brigada status`, after the turn ends. Relay it, questions and estimates
-  included, and send the user's answer or veto with another `brigada ask`,
-  naming the plan or task.
+- `brigada ask` returns at once, and this session acts only when the user
+  types or a command it started in the background exits. In the same turn as
+  the ask, start `brigada wait --plan N` (no `--plan` before the plan exists)
+  in the background; never end a turn after an ask without it. Each exit
+  prints one JSON line: relay a `report` event whole (`brigada report --job
+  N`), questions and estimates included, and what `needs_you` lists; send the
+  user's answer or veto with another `brigada ask`, naming the plan or task;
+  restart the watcher with `--cursor` from the line.
 - `brigada status` (filter out `done`/`cancelled` lines), `brigada history
   --task N`, `brigada logs --task N`, `brigada diff N --stat`.
 - A plan held by a rule waits in the needs-you queue: `brigada plan approve
@@ -54,8 +58,7 @@ attach` only when the plan needs discussion; detach writes the session back.
   commands. Report the plan table and the foreman's estimate, then stop.
   Never approve for them; `--and-stop-asking`, tags, releases, landing by
   hand and rule changes are theirs too.
-- Poll in the background (exit on `pending_approval` or a held gate), report
-  once. No foreground sleeps.
+- Read `brigada status --json`, not its text. No foreground sleeps.
 - `needs_foreman` is the foreman's; a held gate is the user's. The foreman
   reaches the user through its report — `ask_user` parks nothing — and the
   user answers with `brigada ask`. Everything else is a report, not a
