@@ -889,10 +889,15 @@ func errorKind(e errorJSON) adapter.ErrorKind {
 	if e.Name == "ProviderAuthError" {
 		return adapter.ErrAuth
 	}
+	lower := strings.ToLower(msg)
+	// A variant the model does not offer: the 2.x CLI carries the
+	// effort on the model string and routes nowhere for an unknown one.
+	if strings.Contains(lower, "variant unavailable") {
+		return adapter.ErrEffortRejected
+	}
 	if adapter.IsModelRejectedText(msg) {
 		return adapter.ErrModel
 	}
-	lower := strings.ToLower(msg)
 	for _, p := range errorPhrases {
 		if strings.Contains(lower, p.phrase) {
 			return p.kind

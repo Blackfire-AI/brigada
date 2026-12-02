@@ -96,6 +96,10 @@ func (r *jobRun) runForemanTurn(ctx context.Context) {
 		r.resetRunRecord()
 		exitErr = r.runWorker(runCtx, ad, model, checkout.Path, kill)
 	}
+	if r.effortRejected(runCtx, exitErr) {
+		r.rerunWithoutEffort(ctx)
+		exitErr = r.runWorker(runCtx, ad, model, checkout.Path, kill)
+	}
 	abort()
 	<-beatsDone
 	// The turn is over for the worker's side whatever comes next —
