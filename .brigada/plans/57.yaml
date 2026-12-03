@@ -1,0 +1,60 @@
+# Brigada plan file (§6.4): a mirror of the engine's store, which stays
+# authoritative. The engine rewrites this file on every plan change; edits
+# here are overwritten. It holds the graph, the task states, the branches
+# and the open questions — never transcripts.
+plan: 57
+title: "Conflict rounds: a land conflict resumes the task on its own branch (#291)"
+repo: "github.com/Blackfire-AI/brigada"
+state: reviewing
+created: 2026-12-03T15:43:32.263856496Z
+updated: 2026-12-03T15:43:32.263856496Z
+# §6.1: the graph. A task waits (pending) until every task named in deps is
+# done; its work starts from the branch of base, one of deps — the continued
+# dep when base is empty and continue is set, else the default branch; merge a
+# task after its base. A task with continue, one of deps, starts in the
+# session of the dep's author.
+# States are the engine's (§6.1), rounds the fix and review rounds
+# spent (§7), question the worker's open question (§3), when it has one.
+# Optional tier (light, standard, heavy) and effort (low, medium, high, max)
+# describe the model needed and how hard it should think (§6.1);
+# review_tier and review_effort do the same for its reviews (§7, §8); caps
+# override the task's fix_rounds, review_rounds and restart budgets (§6.1);
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1).
+tasks:
+  - id: 328
+    name: "runner"
+    title: "#291 part 1: runner conflict report and conflict-round pre-worker merge"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: heavy
+    effort: medium
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 329
+    name: "engine"
+    title: "#291 part 2: engine conflict rounds, batch conflict outcome, prompts and foreman contract"
+    class: "implement"
+    deps: ["runner"]
+    base: "runner"
+    continue: "runner"
+    tier: heavy
+    effort: medium
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 330
+    name: "docs"
+    title: "#291 part 3: docs for conflict rounds (Closes #291)"
+    class: "implement"
+    deps: ["engine"]
+    base: "engine"
+    continue: "engine"
+    effort: medium
+    state: pending
+    branch: ""
+    rounds: 0
