@@ -315,7 +315,7 @@ Two sources are the client's, resolved by it and never by the engine from a path
 - the file, read at import as the rest of `project.yaml` is and sent as text;
 - the local override, `brigada project set instructions.<role>=@<file>` (`@-` reads stdin, or the text itself), for guidance the user does not commit; the plain `instructions` setting is the `instructions.worker` override.
 
-A third source is the runner's, in the retro's design (§14.4, not built): a landed retro stores the role files and skills it changed as the runner read them from the landed commit, with the source `retro`.
+A third source is the runner's, in the retro's design (§14.4, not built): a retro stores, once its commit is published, the role files and skills it changed as the runner read them from the landed commit, with the source `retro`.
 
 Which wins is §13.1's rule: a local override, then the last imported file value or, in the retro's design (§14.4, not built), the retro text that replaced it. A pulled change to a file applies at the next explicit import, never as a side effect of `git pull`, and `status` flags `changed since import`; a changed file over a store value that is still the previous import applies, over a local override it does not, and the conflict is shown with both texts. Nothing wins silently.
 
