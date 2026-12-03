@@ -67,6 +67,6 @@ tasks:
     continue: "engine"
     tier: heavy
     effort: medium
-    state: ready
+    state: running
     branch: ""
     rounds: 0
