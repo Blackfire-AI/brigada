@@ -186,11 +186,11 @@ The rules are flat keys in `.brigada/project.yaml` (schema 1 is flat by design; 
 | `approval_tool_grants` | plan | none: every tool grant holds; a list of allowlist patterns (§6.1) that no longer do |
 | `approval_tiers` | land | none (`heavy`: the user reads heavy diffs before they land) |
 | `approval_restarted` | land | `false` (`true`: a task that spent a restart or a tier bump waits) |
-| `retro_min_tasks` | — | `0` (off; not built, §14): the count of flagged tasks since the last retro offer at which a closing plan makes the foreman a retro offer (§14.1); a negative value is refused |
 | `land_target` | — | the project's default branch; or a staging branch such as `brigada/landed`, which a new task's work builds on too (§6.1) |
 | `land_batch_max` | — | `5`; an integer from 1 to 20 inclusive, the most members one batch reserves (§7.1), with 1 one landing per job; any other value is refused naming `land_batch_max`. |
 | `after_land` | — | none: a repo-relative command the runner runs after a successful land, under the environment of a check (§5.8; product §6); its failure is reported, never undone |
 | `land_ready` | land | none: a repo-relative command path inside the repository the land job runs before landing and the push phase runs before its push; exit 0 lands, exit 1 holds the landing on the command's first output line, and any other exit, a spawn failure or a timeout is not ready — nothing lands and the landing is requeued on the not-before backoff (§3). |
+| `retro_min_tasks` | — | `0` (off; not built, §14): the count of flagged tasks since the last retro offer at which a closing plan makes the foreman a retro offer (§14.1); a negative value is refused |
 
 **`land_batch_max`.** `project set`, `project show` and schema 1 `project import` use the same validation and provenance as the other land rules.
 

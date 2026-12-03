@@ -40,7 +40,7 @@ Task jobs are keyed `task:<id>`: one live job per key makes duplicate job creati
 
 **Project foreman set.**
 
-- `plan_create` · `plan_amend` (both take a task's `skills`, §5.10, and `tool_grants`, §6.1; in the retro's design, not built, a task of class `retro` is taken by `plan_create` only as the one task of a plan answering an open retro offer and refused in a `plan_amend`, §14.1; each `cancel` entry is a task by name or id, or `{task, reason}`)
+- `plan_create` · `plan_amend` (both take a task's `skills`, §5.10, and `tool_grants`, §6.1; in the retro's design, not built, a task of class `retro` is taken by `plan_create` only as the one task of a plan answering an open retro offer, and `plan_amend` never adds one, §14.1; each `cancel` entry is a task by name or id, or `{task, reason}`)
 - `plan_accept` (accept a plan its review parked, with a reason)
 - `task_restart` (a parked task's fresh attempt; with `stop_running`, also a task whose job is live: stopped keeping its branch, the fresh attempt seeded from it, §5.6)
 - `task_cancel` (takes an optional `reason`; a reason is expected on every cancel, from either tool, and is recorded verbatim on the task's `task_cancelled_by_amend` event, a cancel without one recorded as "no reason given", §6.2)
@@ -133,6 +133,8 @@ Status keeps each task's landing state. The status line does not yet render a li
 - `depPushReleasedTx` includes a reserved live push job when counting released dependency pushes; a squash-phase reservation alone is not evidence of push release.
 - The live-land-job `NOT EXISTS` predicates in `pushApproveTx` and `statusPushWaitsTx` also exclude a member reserved by a live batch, preventing duplicate push jobs and spurious needs-you waits during its push.
 - `landNotReadyStreakTx` remains per member, using that member's ordered outcomes across batch jobs rather than scanning the shared project key. A not-ready batch increments each affected member once; another member's outcomes do not reset or lengthen its streak. That member's next non-not-ready landing outcome resets it. Per-member retry times filter candidates before the next batch forms, including a one-member batch, so backoff neither merges unrelated tasks nor disappears with the new job key.
+
+**A retro member (§14, not built).** In the retro's design a retro member's entry in the land grant carries the listed files (§14.3), as the lease grant of a retro's work and fix jobs does; a member the path check refuses is reported `parked`; and the entry of a landed retro member in the completion carries the changed role texts and the skills (§14.4), still one entry per granted member.
 
 ### Usage reporting
 

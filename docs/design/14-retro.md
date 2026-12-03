@@ -4,7 +4,7 @@ The outcome record (§8) teaches brigada which agent to give a task. A **retro**
 
 The split is principle §1.1's. The engine selects the tasks and enforces what a retro may touch; the foreman decides whether one runs; a worker writes the change; a reviewer judges it against the same evidence.
 
-**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` class, no retro prompt, check or application, and no table. The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §6.1, §6.3, §7, §8, §9, §11, §12.2, §12.3, §13.1, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
+**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` class, no retro prompt, check or application, and no table. The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §6.1, §6.3, §7, §8, §9, §11, §10, §12.2, §12.3, §13.1, §16, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
 
 ## 14.1 Flagged tasks and the offer
 
@@ -15,7 +15,7 @@ In this section a task has **settled** when it has landed, or has been cancelled
 - two or more fix rounds in one attempt (`task_fix_round`), for failed checks and review `changes` alike;
 - `task_out_of_rounds`;
 - a tier or effort step (`task_tier_bumped`, `task_effort_bumped`);
-- a restart the foreman asked for: a `task_restarted` whose caller is the foreman's `task_restart` (§12.2). An automatic restart flags nothing by itself;
+- a restart the foreman asked for: a `task_restarted` whose caller is the foreman. The event carries its caller for this (§9): the foreman's `task_restart`, an automatic restart, or `brigada recover`; only the first flags;
 - a `needs_help` (`task_needs_help`);
 - discoveries (`task_discoveries`);
 - a spent conflict round or a failed landing (`task_land_failed`).
@@ -30,7 +30,7 @@ Counting says where the trouble was; only the text says why. The flags therefore
 
 A retro plan's own close counts like any other, so a backlog larger than one offer is worked off one retro after another, each built on the texts the one before it landed.
 
-**The foreman decides.** It answers an offer with `plan_create` holding one task of class `retro` (§6.1), or does nothing. The engine binds a retro task to the open offer, and refuses one, in `plan_create` and in a `plan_amend` that adds a task alike, when no offer is open, when the offer already has a task, and when the task has deps, skills, extra repositories or tool grants or shares its plan with another task. The spec is the foreman's own words on what to look at; it never needs to repeat the evidence. An offer no task was bound to lapses when the next plan closes (`retro_lapsed`).
+**The foreman decides.** It answers an offer with `plan_create` holding one task of class `retro` (§6.1), or does nothing. The engine binds a retro task to the open offer. `plan_create` refuses one when no offer is open, when the offer already has a task, and when the task names a check, deps, skills, extra repositories or tool grants or shares its plan with another task; `plan_amend` never adds one. The spec is the foreman's own words on what to look at; it never needs to repeat the evidence. An offer no task was bound to lapses when the next plan closes (`retro_lapsed`).
 
 ## 14.2 The retro's prompts
 
@@ -66,7 +66,7 @@ After the tasks come the effect lines: for each of the last three applied retros
 
 **The listed files** are the engine's to name, never the worker's or the foreman's: the role files of the project's stored `instructions` map, less a role under a local override, and `<skills_dir>/*/SKILL.md`. The lease grant of a retro's work and fix jobs carries the list, and so does a retro member's entry in the land grant (§12.3).
 
-**Scope check.** Before the project's check, the runner runs the retro's own on a retro work or fix job (§5.5): every path the branch changes against its base is a listed file; each role text and each `SKILL.md` passes the import's validation (§5.9, §5.10: the byte bounds, UTF-8, no NUL, the skill's frontmatter). A failure is a failed check whose output names the path and the rule, and takes the ordinary fix round (§3). The task's check is the project's `default_check`, as for any task, so `check_command` never holds a retro.
+**Scope check.** Before the project's check, the runner runs the retro's own on a retro work or fix job (§5.5): every path the branch changes against its base is a listed file; each role text and each `SKILL.md` passes the import's validation (§5.9, §5.10: the byte bounds, UTF-8, no NUL, the skill's frontmatter). A failure is a failed check whose output names the path and the rule, and takes the ordinary fix round (§3). A retro task names no check (§14.1), so its check is the project's `default_check` and `check_command` never holds a retro.
 
 **At the landing** the land job runs the path part again on the squashed commit and refuses a member that fails it: the member's outcome is `parked` (§12.3) with the paths named, nothing of it lands, and `task_land_failed` goes to the foreman (§7.1). `.brigada/project.yaml`, and with it `default_check`, the gates and the rules, is never a listed file: a retro cannot change what decides whether work is good.
 
@@ -78,7 +78,7 @@ After the tasks come the effect lines: for each of the last three applied retros
 
 A landed change to an instruction file otherwise waits for an explicit import (§5.9). A retro's does not: the land job's completion (§12.3) carries, for a landed retro member, read by the runner from the landed commit and never by the engine from a path, the text of each role file the retro changed and the skills as an import sends them (§5.10). When it records the landing the engine validates them as an import's and stores them with the source `retro` (shown as `(retro <commit>)`, §13.1), the landed commit and the digest of the text each replaced, and records `retro_applied` with the old and new digests. Tasks created afterwards resolve the new texts; a created task keeps its own (§5.9).
 
-A text that fails validation there leaves the store as it was: the landing stands, `retro_apply_failed` wakes the foreman with the reason, and `status` flags the role or skill as `changed since import`.
+Application is all or nothing: when any text fails validation the store keeps every text it had and no `retro_applied` is recorded. The landing stands, `retro_apply_failed` wakes the foreman with the reason, and `status` flags each role and skill the retro changed as `changed since import`.
 
 **Precedence** is §13.1's with one addition, so that a working copy that has not pulled the retro does not undo it. At an import, per role file and skill:
 

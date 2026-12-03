@@ -105,7 +105,7 @@ The contract binds task jobs (`work`, `fix`, `review`, §11); a review job's blo
 
 ## 5.5 Checks run by the runner
 
-After the worker exits with `done`, **the runner runs the task's check** in the worktree, not the worker. Exit code plus the output tail are the check result. A retro's job is designed to run a scope check of the runner's own before the task's check (§14.3, not built). That keeps the outcome record honest (a self-reported check would bias it). The check runs through `sh -c` with the environment of a setup command (§5.7, §5.8): the runner's own, less ambient credentials and brigada's variables, plus the extra checkouts' paths.
+After the worker exits with `done`, **the runner runs the task's check** in the worktree, not the worker. Exit code plus the output tail are the check result. That keeps the outcome record honest (a self-reported check would bias it). A retro's job is designed to run a scope check of the runner's own before the task's check (§14.3, not built). The check runs through `sh -c` with the environment of a setup command (§5.7, §5.8): the runner's own, less ambient credentials and brigada's variables, plus the extra checkouts' paths.
 
 ## 5.6 Stalled workers and restart with a new instruction
 
