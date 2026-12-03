@@ -5,9 +5,9 @@
 plan: 59
 title: "#291 follow-up: merged-head line on a fresh review after a conflict round"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: reviewing
 created: 2026-12-03T17:46:26.964245055Z
-updated: 2026-12-03T17:54:00.06973955Z
+updated: 2026-12-03T17:54:20.625354627Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -34,5 +34,18 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     state: running
+    branch: ""
+    rounds: 0
+  - id: 334
+    name: "fresh-review-scoping"
+    title: "Attempt-scope the fresh review's merged-head lookup, bump template version, neutralize"
+    class: "implement"
+    deps: ["fresh-review-merged-head"]
+    base: "fresh-review-merged-head"
+    continue: "fresh-review-merged-head"
+    tier: light
+    effort: medium
+    skills: ["bugfix"]
+    state: pending
     branch: ""
     rounds: 0
