@@ -209,6 +209,12 @@ const (
 	// fixes its model or the account, so it stays out like an auth break
 	// and no probe clears it.
 	ErrModel ErrorKind = "model"
+	// ErrEffortRejected is the CLI refusing the reasoning effort the job
+	// asked for on this model — opencode's "Variant unavailable": the
+	// model works, only not at that effort. The runner runs the job again
+	// at once with no effort, the model's default, so the refusal costs
+	// the task nothing; it never reaches the engine as its own kind.
+	ErrEffortRejected ErrorKind = "effort_rejected"
 	// ErrOutputLimit is a run cut off at its output token limit: the
 	// model stopped for length, not for lack of work. It is not a quota
 	// limit (ErrLimit) and cools no account; the runner raises it only

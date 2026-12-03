@@ -1107,7 +1107,7 @@ Spent check or review rounds, or a worker result of `failed`, climb an escalatio
 | `dsh` | `off`, `low`, `high`, `max` (no `medium`) | `reasoningEffort` in the job's patch file |
 | `kimi` | none: its CLI documents no effort option, so `effort=` is refused | — |
 
-The lists are brigada's accepted values, not a promise that every model supports every one: the CLI judges that. For codex the key is model-dependent. For opencode, variant availability depends on the provider and model, and a nonempty variant rides the model string, so it needs a model to name: the job's own, else the CLI's configured default model read from its config; with none nameable brigada drops the variant and the job runs at the CLI's built-in default. A level outside the accepted list or variant syntax is a usage error at startup.
+The lists are brigada's accepted values, not a promise that every model supports every one: the CLI judges that. For codex the key is model-dependent. For opencode, variant availability depends on the provider and model, and a nonempty variant rides the model string, so it needs a model to name: the job's own, else the CLI's configured default model read from its config; with none nameable brigada drops the variant and the job runs at the CLI's built-in default. A model that does not offer the variant refuses it before it does anything (`Variant unavailable for <model>: <variant>`); the runner then runs the job again at once without the variant, at the model's default effort, so the refusal spends no restart and is no failure of the agent's. A level outside the accepted list or variant syntax is a usage error at startup.
 
 A task's `effort` uses brigada's four levels and is mapped for each job:
 

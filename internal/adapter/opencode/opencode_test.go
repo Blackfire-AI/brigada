@@ -683,8 +683,8 @@ func TestParseEvent(t *testing.T) {
 		{"missing session", `{"type":"step_start","part":{"type":"step-start"}}`, adapter.Event{}, false},
 		{"missing error", `{"type":"error"}`, adapter.Event{}, false},
 		{"unknown error shape", `{"type":"error","error":"quota"}`, adapter.Event{}, false},
-		{"v2 no-route is a plain failure", `{"type":"error","sessionID":"ses_x","error":{"type":"provider.no-route","message":"Variant unavailable for zai-coding-plan/glm-5.3-flash: minimal"}}`,
-			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrOther, SessionID: "ses_x", Text: "Variant unavailable for zai-coding-plan/glm-5.3-flash: minimal"}, true},
+		{"v2 unavailable variant is a refused effort", `{"type":"error","sessionID":"ses_x","error":{"type":"provider.no-route","message":"Variant unavailable for zai-coding-plan/glm-5.3-flash: minimal"}}`,
+			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrEffortRejected, SessionID: "ses_x", Text: "Variant unavailable for zai-coding-plan/glm-5.3-flash: minimal"}, true},
 		{"v2 type without message", `{"type":"error","error":{"type":"unknown"}}`, adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrOther, Text: "unknown"}, true},
 		{"noise", "warning: quota 429", adapter.Event{}, false},
 		{"blank", "  ", adapter.Event{}, false},
@@ -751,7 +751,8 @@ func TestErrorKindsV2(t *testing.T) {
 		{"provider.quota", 402, "Insufficient balance.", adapter.ErrBalance},
 		{"provider.quota", 0, "Insufficient balance.", adapter.ErrBalance},
 		{"provider.auth", 401, "rejected", adapter.ErrAuth},
-		{"provider.no-route", 0, "Variant unavailable for x: minimal", adapter.ErrOther},
+		{"provider.no-route", 0, "Variant unavailable for x: minimal", adapter.ErrEffortRejected},
+		{"provider.no-route", 0, "No route to the provider", adapter.ErrOther},
 		{"unknown", 0, "Location not found: /tmp/w", adapter.ErrOther},
 	} {
 		t.Run(tc.typ+" "+tc.text, func(t *testing.T) {

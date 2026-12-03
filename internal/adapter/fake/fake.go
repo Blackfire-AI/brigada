@@ -74,6 +74,7 @@ func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*ex
 		"BRIGADA_FAKE_RESUME="+resumeSessionID,
 		"BRIGADA_FAKE_MCP_CONFIG="+job.MCPConfig,
 		"BRIGADA_FAKE_READ_DIRS="+strings.Join(job.ReadDirs, "\n"),
+		"BRIGADA_FAKE_EFFORT="+job.Effort,
 	)
 	return cmd, nil
 }
@@ -162,7 +163,7 @@ func (a *Adapter) ParseEvent(line []byte) (adapter.Event, bool) {
 	case "error":
 		kind := adapter.ErrorKind(ev.Kind)
 		switch kind {
-		case adapter.ErrLimit, adapter.ErrBalance, adapter.ErrAuth, adapter.ErrInfra, adapter.ErrModel:
+		case adapter.ErrLimit, adapter.ErrBalance, adapter.ErrAuth, adapter.ErrInfra, adapter.ErrModel, adapter.ErrEffortRejected:
 		default:
 			kind = adapter.ErrOther
 		}
