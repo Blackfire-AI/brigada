@@ -40,7 +40,7 @@ Task jobs are keyed `task:<id>`: one live job per key makes duplicate job creati
 
 **Project foreman set.**
 
-- `plan_create` · `plan_amend` (both take a task's `skills`, §5.10, and `tool_grants`, §6.1; `plan_create` takes a task of class `retro` only as the one task of a plan answering an open retro offer, §14.1; each `cancel` entry is a task by name or id, or `{task, reason}`)
+- `plan_create` · `plan_amend` (both take a task's `skills`, §5.10, and `tool_grants`, §6.1; in the retro's design, not built, a task of class `retro` is taken by `plan_create` only as the one task of a plan answering an open retro offer and refused in a `plan_amend`, §14.1; each `cancel` entry is a task by name or id, or `{task, reason}`)
 - `plan_accept` (accept a plan its review parked, with a reason)
 - `task_restart` (a parked task's fresh attempt; with `stop_running`, also a task whose job is live: stopped keeping its branch, the fresh attempt seeded from it, §5.6)
 - `task_cancel` (takes an optional `reason`; a reason is expected on every cancel, from either tool, and is recorded verbatim on the task's `task_cancelled_by_amend` event, a cancel without one recorded as "no reason given", §6.2)
@@ -143,7 +143,7 @@ Status keeps each task's landing state. The status line does not yet render a li
 - `register`
 - `lease` (long-poll; a poll whose caller has gone away takes no grant, so a job is never left leased to a runner that is not listening)
 - `heartbeat` (progress, last activity). The answer is one of a fixed set: `ok` with the new expiry; `stop_running`, also with the new expiry, while the job's task carries a pending stop-running restart (§5.6) — the runner stops the worker as its stall policy would and completes the job `stalled` with the reason `stop_running`, its branch pushed, and the hold is not ended; and `lost`, `gone`, `cancelled` or `stale_epoch`, each of which ends the hold: the runner kills the run and drops its result.
-- `complete` (result or error; an outcome of `stalled`/`time_cap` when the runner stopped the run itself, §5.6; check result; artifacts)
+- `complete` (in the retro's design, not built, a land job's completion also carries a landed retro member's changed role texts and skills, and the lease and land grants of a retro the listed files, §14.3, §14.4; result or error; an outcome of `stalled`/`time_cap` when the runner stopped the run itself, §5.6; check result; artifacts)
 - `release`
 - `land-progress` (a batch land job's per-member progress, §7.1 and "Land batches" above). It answers as a heartbeat does — `ok`, or `lost`, `gone` or `cancelled` for a lease no longer the caller's — and a member the batch does not own, an unreadable entry, or one with neither outcome nor intent is a bad request naming it.
 - `draining` (a restart drain pending, §5.1: the runner exits once its running jobs finish, and status renders the wait).
