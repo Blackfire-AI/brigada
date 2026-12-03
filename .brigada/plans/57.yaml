@@ -67,6 +67,6 @@ tasks:
     continue: "engine"
     tier: heavy
     effort: medium
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-331"
     rounds: 0
