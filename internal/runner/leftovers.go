@@ -58,7 +58,7 @@ func envTemplate(name string) bool {
 // benignDotComponents are hidden names a repository commonly holds in
 // the open: ignore files, editor and linter configuration, CI.
 var benignDotComponents = map[string]bool{
-	".github": true, ".gitlab": true, ".circleci": true, ".devcontainer": true,
+	".github": true, ".gitlab": true, ".circleci": true, ".forgejo": true, ".gitea": true, ".devcontainer": true,
 	".husky": true, ".vscode": true, ".gitignore": true, ".gitattributes": true,
 	".gitkeep": true, ".editorconfig": true, ".dockerignore": true, ".gitlab-ci.yml": true,
 	".mailmap": true, ".nvmrc": true, ".node-version": true, ".go-version": true,
