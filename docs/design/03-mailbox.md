@@ -23,7 +23,7 @@
 | plan held by a rule at the plan gate | **user** | approve, edit or reject (§6.3) |
 | task approved, dependencies landed | rule | a `land` job, unless a rule holds the task at the land gate → **user** (§6.3, §7.1) |
 | landed, check on the result passed | rule | push, unless the push gate is `ask` → **user**, or `never` (§6.3, §7.1) |
-| land conflict, conflict rounds left (not built yet: today the row below takes every conflict) | rule | conflict round: same session on the task's branch, the runner merges in the head the squash conflicted on, the conflicting files as feedback (§7.1) |
+| land conflict, conflict rounds left (not built yet: today the row below takes every conflict) | rule | conflict round: same session on the task's branch, the runner merges in the head the squash conflicted on, the landing's conflicting files named and the merge's own unmerged paths to resolve (§7.1) |
 | land conflict with conflict rounds spent, or the check failed on the landed result | **foreman** | no escalation step (§7.1); nothing is pushed; `land_retry` a failed check unrelated to the diff, restart the task with a note, re-plan, or ask the user (§7.1) |
 | foreman limit hit (§4.4) | **user** | wait, switch foreman, or continue without it |
 | job finished with `discoveries` (§5.4) | **foreman** | read them on the next turn as verbatim data in delimiters (§1.4); then `plan_amend`, put the fact into the spec of a task that hasn't started, or ignore it |
