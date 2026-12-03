@@ -134,7 +134,7 @@ Status keeps each task's landing state. The status line does not yet render a li
 - The live-land-job `NOT EXISTS` predicates in `pushApproveTx` and `statusPushWaitsTx` also exclude a member reserved by a live batch, preventing duplicate push jobs and spurious needs-you waits during its push.
 - `landNotReadyStreakTx` remains per member, using that member's ordered outcomes across batch jobs rather than scanning the shared project key. A not-ready batch increments each affected member once; another member's outcomes do not reset or lengthen its streak. That member's next non-not-ready landing outcome resets it. Per-member retry times filter candidates before the next batch forms, including a one-member batch, so backoff neither merges unrelated tasks nor disappears with the new job key.
 
-**A retro member (§14, not built).** In the retro's design a retro member's entry in the land grant carries the listed files (§14.3), as the lease grant of a retro's work and fix jobs does; a member the path check refuses is reported `parked`; and the entry of a landed retro member in the completion carries the changed role texts and the skills (§14.4), still one entry per granted member.
+**A retro member (§14, not built).** In the retro's design a retro member's entry in the land grant carries the listed files (§14.3), as the lease grant of a retro's work and fix jobs does; a member the path check refuses is reported `parked`; and the entry of a landed retro member in the completion carries the changed role texts and the skills (§14.4), still one entry per granted member. Only a runner that advertises `retro` at `register` leases these jobs (§14.3).
 
 ### Usage reporting
 
