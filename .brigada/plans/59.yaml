@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 59
-title: "plan_file_branch becomes a project setting you can set, show and import"
+title: "#291 follow-up: merged-head line on a fresh review after a conflict round"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-10-28T14:58:37.860712Z
-updated: 2026-10-28T18:31:44.634867Z
+state: reviewing
+created: 2026-12-03T17:46:26.964245055Z
+updated: 2026-12-03T17:46:26.964245055Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -15,13 +15,23 @@ updated: 2026-10-28T18:31:44.634867Z
 # session of the dep's author.
 # States are the engine's (§6.1), rounds the fix and review rounds
 # spent (§7), question the worker's open question (§3), when it has one.
+# Optional tier (light, standard, heavy) and effort (low, medium, high, max)
+# describe the model needed and how hard it should think (§6.1);
+# review_tier and review_effort do the same for its reviews (§7, §8); caps
+# override the task's fix_rounds, review_rounds and restart budgets (§6.1);
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1).
 tasks:
-  - id: 205
-    name: ""
-    title: "plan_file_branch becomes a project setting you can set, show and import"
+  - id: 333
+    name: "fresh-review-merged-head"
+    title: "Fresh review after a conflict round names the merged head and unmerged paths"
     class: "implement"
     deps: []
     base: ""
-    state: cancelled
-    branch: "brigada/task-205"
+    tier: light
+    effort: low
+    state: pending
+    branch: ""
     rounds: 0
