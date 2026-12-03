@@ -55,8 +55,8 @@ tasks:
     base: "prompts"
     continue: "prompts"
     effort: medium
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-330"
     rounds: 0
   - id: 331
     name: "prompts"
