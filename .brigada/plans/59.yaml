@@ -33,9 +33,9 @@ tasks:
     tier: light
     effort: medium
     skills: ["bugfix"]
-    state: reviewing
+    state: running
     branch: "brigada/task-333"
-    rounds: 0
+    rounds: 1
   - id: 334
     name: "fresh-review-scoping"
     title: "Attempt-scope the fresh review's merged-head lookup, bump template version, neutralize"
