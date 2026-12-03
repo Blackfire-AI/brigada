@@ -16,6 +16,7 @@
 - `agents` (runner, adapter, harness, model, family, account, quota_scope, classes, permission, health, cooling until)
 - `outcomes` (per project, agent, class and skill count: attempts and successes, the quality history of §8)
 - `class_cooldown` (per agent and class, added by migration 0082: the consecutive contract-failure streak, the cooldown expiry and the backoff step of the class-scoped reliability cooldown (§8); a substantive verdict resets the row, and `agents.cooling_until` stays the quota-scope clock)
+- retro offers (one row per offer: project, the offered tasks with their flags, the bound retro task or the lapse, and the applied commit; the project's retro cursor is the last task of its newest offer, §14.1)
 - `events` (append-only)
 - `messages`
 - `questions`

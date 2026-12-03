@@ -2,7 +2,7 @@
 
 ## 6.1 Task graph
 
-A plan is a DAG of tasks with dependencies. Task fields: title, spec, check, class (`implement` | `review` | `answer` | …), deps, repo and base ref, caps, tier and effort, skills (an ordered list of skill names, §5.10, resolved once at creation with their texts and digests), `wait_landed`, and tool grants (an allowlisted list of Claude Code permission patterns, below).
+A plan is a DAG of tasks with dependencies. Task fields: title, spec, check, class (`implement` | `review` | `answer` | `retro` (§14) | …), deps, repo and base ref, caps, tier and effort, skills (an ordered list of skill names, §5.10, resolved once at creation with their texts and digests), `wait_landed`, and tool grants (an allowlisted list of Claude Code permission patterns, below).
 
 The optional boolean task field `wait_landed` (default false) marks a dependent whose release waits for landing rather than mere completion: a task with `wait_landed` true stays pending until every `implement` dependency has actually landed on the target, where a plain dependent is released as soon as its dependencies are done. `plan_create` and `plan_amend`'s `add` take it, `status` shows it beside tier and effort, and the plan file carries it (§6.4).
 
@@ -186,6 +186,7 @@ The rules are flat keys in `.brigada/project.yaml` (schema 1 is flat by design; 
 | `approval_tool_grants` | plan | none: every tool grant holds; a list of allowlist patterns (§6.1) that no longer do |
 | `approval_tiers` | land | none (`heavy`: the user reads heavy diffs before they land) |
 | `approval_restarted` | land | `false` (`true`: a task that spent a restart or a tier bump waits) |
+| `retro_min_tasks` | — | `0` (off): the count of flagged tasks since the last retro at which a closing plan makes the foreman a retro offer (§14.1); a negative value is refused |
 | `land_target` | — | the project's default branch; or a staging branch such as `brigada/landed`, which a new task's work builds on too (§6.1) |
 | `land_batch_max` | — | `5`; an integer from 1 to 20 inclusive, the most members one batch reserves (§7.1), with 1 one landing per job; any other value is refused naming `land_batch_max`. |
 | `after_land` | — | none: a repo-relative command the runner runs after a successful land, under the environment of a check (§5.8; product §6); its failure is reported, never undone |

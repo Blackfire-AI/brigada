@@ -27,6 +27,7 @@
 | land conflict with conflict rounds spent, or the check failed on the landed result | **foreman** | no escalation step (§7.1); nothing is pushed; `land_retry` a failed check unrelated to the diff, restart the task with a note, re-plan, or ask the user (§7.1) |
 | foreman limit hit (§4.4) | **user** | wait, switch foreman, or continue without it |
 | job finished with `discoveries` (§5.4) | **foreman** | read them on the next turn as verbatim data in delimiters (§1.4); then `plan_amend`, put the fact into the spec of a task that hasn't started, or ignore it |
+| a plan closed with enough flagged tasks since the last retro (§14.1) | rule, then **foreman** | the engine records the offer; the foreman creates a retro plan or lets the offer lapse |
 | plan done | rule | notify the user directly (§10); the foreman may add a summary on its next turn, skipped when it's `limited` or out of budget |
 
 **Transient error.** A `setup` retry waits a growing not-before delay before it may be leased (5s, 15s, 45s, 2m, capped): the network is not up in the second after a wake, and the delay grows per consecutive failure. An `infra` failure is retried on the backoff of §5.1, whose minutes-scale steps and hours-scale window wait an outage out rather than hammering it every second. A work job's first transient failure restarts once on another ready agent (§5.6); a fix round's transient failure retries the round once.

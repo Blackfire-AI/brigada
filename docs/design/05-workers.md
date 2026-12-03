@@ -315,7 +315,9 @@ Two sources, both resolved by the client, never by the engine from a path (produ
 - the file, read at import as the rest of `project.yaml` is and sent as text;
 - the local override, `brigada project set instructions.<role>=@<file>` (`@-` reads stdin, or the text itself), for guidance the user does not commit; the plain `instructions` setting is the `instructions.worker` override.
 
-Which wins is §13.1's rule: a local override, then the last imported file value. A pulled change to a file applies at the next explicit import, never as a side effect of `git pull`, and `status` flags `changed since import`; a changed file over a store value that is still the previous import applies, over a local override it does not, and the conflict is shown with both texts. Nothing wins silently.
+A third source is a landed retro (§14.4), which stores the role files and skills it changed as the runner read them from the landed commit, with the source `retro`.
+
+Which wins is §13.1's rule: a local override, then the last imported file value or the retro text that replaced it (§14.4). A pulled change to a file applies at the next explicit import, never as a side effect of `git pull`, and `status` flags `changed since import`; a changed file over a store value that is still the previous import applies, over a local override it does not, and the conflict is shown with both texts. Nothing wins silently.
 
 **Init writes the full defaults.** `brigada init` generates the four files with the complete default text under a marked header carrying the brigada version and the digest of the generated text, and the default skills of §5.10 in the same pass, so neither layer ships half-wired.
 
