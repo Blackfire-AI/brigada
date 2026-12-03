@@ -32,8 +32,8 @@ tasks:
     base: ""
     tier: heavy
     effort: medium
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-328"
     rounds: 0
   - id: 329
     name: "engine"
