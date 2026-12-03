@@ -317,7 +317,7 @@ Two sources are the client's, resolved by it and never by the engine from a path
 
 A third source is the runner's, in the retro's design (§14.4, not built): a landed retro stores the role files and skills it changed as the runner read them from the landed commit, with the source `retro`.
 
-Which wins is §13.1's rule: a local override, then the last imported file value or the retro text that replaced it (§14.4). A pulled change to a file applies at the next explicit import, never as a side effect of `git pull`, and `status` flags `changed since import`; a changed file over a store value that is still the previous import applies, over a local override it does not, and the conflict is shown with both texts. Nothing wins silently.
+Which wins is §13.1's rule: a local override, then the last imported file value or, in the retro's design (§14.4, not built), the retro text that replaced it. A pulled change to a file applies at the next explicit import, never as a side effect of `git pull`, and `status` flags `changed since import`; a changed file over a store value that is still the previous import applies, over a local override it does not, and the conflict is shown with both texts. Nothing wins silently.
 
 **Init writes the full defaults.** `brigada init` generates the four files with the complete default text under a marked header carrying the brigada version and the digest of the generated text, and the default skills of §5.10 in the same pass, so neither layer ships half-wired.
 
@@ -402,7 +402,7 @@ A default line that runs something (a test, a command from the docs, a vulnerabi
 
 ### From import to task
 
-**Import.** The client reads `skills_dir` at import and sends every `SKILL.md` as text with its name, description, digest and a tree digest of the skill's directory. The engine stores text, never a path. A per-skill bound of 4096 bytes (the lab's two were 3.2 and 3.5 KB), refused with the size, never truncated. As for the role texts: task creation resolves from the engine's stored import; a changed file that has not been re-imported changes nothing and `status` flags it; a re-import changes future resolutions only, never a created task.
+**Import.** The client reads `skills_dir` at import and sends every `SKILL.md` as text with its name, description, digest and a tree digest of the skill's directory. The engine stores text, never a path. A per-skill bound of 4096 bytes (the lab's two were 3.2 and 3.5 KB), refused with the size, never truncated. As for the role texts: task creation resolves from the engine's stored import; a changed file that has not been re-imported changes nothing and `status` flags it; a re-import changes future resolutions only, never a created task. In the retro's design (§14.3, §14.4, not built) a landed retro stores the `SKILL.md` texts it changed as an import does, and never touches a skill's `scripts/` or `references/`.
 
 **The foreman picks.** Nothing of a skill is injected into a foreman turn. `status` returns each skill's name, description, digest and times used, and `foreman.md` says: per task, pick 0 to 2 skills whose description matches the task's shape; the user overrides in the ask ("use skill X on task 3", "no skills"). The foreman may open a `SKILL.md` in its reading checkout when a description is not enough; the text never rides a wake prompt.
 

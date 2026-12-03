@@ -146,7 +146,7 @@ Detected suggestions only propose.
 
 Import is explicit (init, or a sync command), never a side effect of `git pull`, and `status` flags a file that differs from the store.
 
-On import, a file change over a store value that is still the previous import's applies. In the retro's design (§14.4, not built) a store value a landed retro wrote counts as an import's, except that a file still holding the text the retro replaced is behind the retro and changes nothing. Over a local override it does not: the conflict is shown with both values for the user to resolve. A file against a hand-set store value on first import shows the diff and asks.
+On import, a file change over a store value that is still the previous import's applies. In the retro's design (§14.4, not built) a store value a landed retro wrote counts as an import's, except that a file still holding the text the retro replaced, in a working copy that does not have the retro's commit, is behind the retro and changes nothing. Over a local override it does not: the conflict is shown with both values for the user to resolve. A file against a hand-set store value on first import shows the diff and asks.
 
 An unknown schema version is refused. Neither the file nor the store wins silently, and the engine never writes the file back after init.
 

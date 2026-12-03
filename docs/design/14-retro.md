@@ -4,7 +4,7 @@ The outcome record (§8) teaches brigada which agent to give a task. A **retro**
 
 The split is principle §1.1's. The engine selects the tasks and enforces what a retro may touch; the foreman decides whether one runs; a worker writes the change; a reviewer judges it against the same evidence.
 
-**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` class, no retro prompt, check or application, and no table. The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §6.1, §6.3, §7, §8, §9, §10, §11, §12.2, §12.3, §13.1, §16, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
+**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` class, no retro prompt, check or application, and no table. The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §5.10, §6.1, §6.3, §7, §8, §9, §10, §11, §12.2, §12.3, §13.1, §16, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
 
 ## 14.1 Flagged tasks and the offer
 
@@ -60,11 +60,11 @@ After the tasks come the effect lines: for each of the last three applied retros
 - `commit_message` (§5.4) lists each rule added, changed or deleted with the tasks behind it.
 - Finding nothing to change is a result: `done` with no diff. The engine settles that task without a review or a landing and records `retro_no_change`.
 
-**The reviewer's contract** is a template too. The reviewer gets the evidence, the diff and the spec, and for every rule the diff adds or changes it names in its findings the tasks of the evidence that show the problem; fewer than two is `changes`. So is a rule the worker's contract forbids, and a rule that restates what the texts already say.
+**The reviewer's contract** is a template too. The reviewer gets the evidence, the diff, the spec and the check result, the scope check's included, and for every rule the diff adds or changes it names in its findings the tasks of the evidence that show the problem; fewer than two is `changes`. So is a rule the worker's contract forbids, and a rule that restates what the texts already say.
 
 ## 14.3 What the engine enforces
 
-**The listed files** are the engine's to name, never the worker's or the foreman's: the role files of the project's stored `instructions` map, less a role under a local override, and `<skills_dir>/*/SKILL.md`. The lease grant of a retro's work and fix jobs carries the list, and so does a retro member's entry in the land grant (§12.3).
+**The listed files** are the engine's to name, never the worker's or the foreman's: the role files of the project's stored `instructions` map, less a role under a local override, and `<skills_dir>/*/SKILL.md`. A skill's `scripts/` and `references/` (§5.10) are not listed: a retro writes procedure, never something a worker runs, so a skill it adds is its `SKILL.md` alone and a rule it writes may point only at a script that already exists. The lease grant of a retro's work and fix jobs carries the list, and so does a retro member's entry in the land grant (§12.3).
 
 **Scope check.** Before the project's check, the runner runs the retro's own on a retro work or fix job (§5.5): every path the branch changes against its base is a listed file; each role text and each `SKILL.md` passes the import's validation (§5.9, §5.10: the byte bounds, UTF-8, no NUL, the skill's frontmatter). A failure is a failed check whose output names the path and the rule, and takes the ordinary fix round (§3). A retro task names no check (§14.1), so its check is the project's `default_check` and `check_command` never holds a retro.
 
@@ -83,12 +83,12 @@ Application is all or nothing: when any text fails validation the store keeps ev
 **Precedence** is §13.1's with one addition, so that a working copy that has not pulled the retro does not undo it. At an import, per role file and skill:
 
 - a file whose digest equals the stored text's is unchanged;
-- a file whose digest equals the digest the retro replaced is behind the retro: the import changes nothing and says `behind retro <commit>`, and `status` shows the same in place of `changed since import`;
+- a file whose digest equals the digest the retro replaced, in a working copy whose HEAD does not have the retro's commit among its ancestors (the client asks git, and a commit it cannot find counts as absent), is behind the retro: the import changes nothing and says `behind retro <commit>`, and `status` shows the same in place of `changed since import`;
 - any other file is an edit and applies as a changed file does, the import naming the retro text it replaces.
 
 A local override still wins over a `retro` text, as over an imported one.
 
-**Undo.** A retro is one commit. Reverting it and importing restores the texts, since the reverted file matches neither digest above and applies as an edit.
+**Undo.** A retro is one commit. Reverting it and importing restores the texts: the reverted file holds the replaced text, but the working copy has the retro's commit among its ancestors, so the file is an edit and applies.
 
 ## 14.5 Visible
 
