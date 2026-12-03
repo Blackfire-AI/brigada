@@ -70,7 +70,7 @@ type Task struct {
 	ToolGrants []string
 	State      string
 	Branch     string // the result branch (§6.4); '' until the task pushed one
-	Rounds     int    // fix and review rounds spent (§7)
+	Rounds     int    // fix and review rounds spent (§7); conflict rounds left out (§7.1)
 	Question   string // the open question (§3), '' when there is none
 	// WaitLanded marks a dependent whose release waits for landing, not
 	// mere completion (§6.1); false releases the task as soon as its

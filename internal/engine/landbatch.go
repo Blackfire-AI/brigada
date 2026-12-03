@@ -421,7 +421,7 @@ const (
 	landMemberDropped = "dropped" // skipped to wait: a dependency in the batch parked or dropped
 	// landMemberConflict is a squash conflict (§7.1 conflict rounds): the
 	// member's files and the published ref its squash was attempted on. It
-	// settles as a parked conflict does until the conflict round is built.
+	// starts the member's conflict round, or parks it once they are spent.
 	landMemberConflict = "conflict"
 	// The land_ready gate's answers for one member of a mixed batch (§7.1
 	// "Deciding a batch hold"): the command ran for the members without a
@@ -844,9 +844,11 @@ func spendLandSkipTx(tx *sql.Tx, ids ...int64) error {
 
 // landMemberOutcomeTx applies one member's own outcome (§7.1): landed is
 // its landing record, written once; parked is its own land failure with
-// its check log or its reason; conflict is its squash conflict, settled
-// as a parked conflict is until the conflict round is built; dropped
-// leaves it done to wait for the member it depends on, nothing recorded.
+// its check log or its reason; conflict is its squash conflict, which
+// ends its reservation and starts its conflict round, or parks it once its
+// conflict rounds are spent; dropped leaves it done to wait for the member
+// it depends on, nothing recorded — the dependents of a conflicting member
+// among them, which wait and are not parked.
 func (e *Engine) landMemberOutcomeTx(tx *sql.Tx, mj *jobRow, r landMemberResult, gate *landGateEvidence, now time.Time) error {
 	switch r.Outcome {
 	case landMemberLanded:

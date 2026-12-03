@@ -1519,3 +1519,69 @@ func TestTaskStopPendingMigrationKeepsTheRows(t *testing.T) {
 		t.Errorf("an empty pending note did not read as pending")
 	}
 }
+
+// TestJobConflictRoundMigrationKeepsTheRows builds the store of a binary
+// that predates 0095_job_conflict_round and opens it with this binary:
+// both job columns exist, every old job is no conflict round (NULL ref
+// and merged head), and the columns take values.
+func TestJobConflictRoundMigrationKeepsTheRows(t *testing.T) {
+	migs, err := allMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := 0
+	for _, m := range migs {
+		if m.name == "job_conflict_round" {
+			before = m.version - 1
+			break
+		}
+	}
+	if before != 94 {
+		t.Fatalf("job_conflict_round applies after version %d, want 94 (0094_land_progress_conflict)", before)
+	}
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := sql.Open("sqlite", dsn(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range migs[:before] {
+		exec(t, db, m.sql)
+		if edit, ok := schemaEdits[m.version]; ok {
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := edit(context.Background(), tx); err != nil {
+				t.Fatalf("schema edit %d: %v", m.version, err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	exec(t, db, "PRAGMA user_version = "+strconv.Itoa(before))
+	project := insertProject(t, db)
+	plan := insertPlan(t, db, project)
+	task := insertTask(t, db, plan)
+	job := insertJob(t, db, project, task, "task:1", "done")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s := openStore(t, path)
+	cols := queryStrings(t, s.db, "SELECT name FROM pragma_table_info('jobs')")
+	for _, c := range []string{"conflict_ref", "merged_head"} {
+		if !slices.Contains(cols, c) {
+			t.Errorf("jobs after upgrade has no %s column: %v", c, cols)
+		}
+	}
+	if got := queryInt(t, s.db, "SELECT conflict_ref IS NULL AND merged_head IS NULL FROM jobs WHERE id = ?", job); got != 1 {
+		t.Errorf("old job conflict_ref or merged_head is not NULL: no old job is a conflict round")
+	}
+	if got := queryString(t, s.db, "SELECT status FROM jobs WHERE id = ?", job); got != "done" {
+		t.Errorf("existing job status = %q, want done untouched", got)
+	}
+	exec(t, s.db, "UPDATE jobs SET conflict_ref = 'main', merged_head = 'abc' WHERE id = ?", job)
+	if got := queryString(t, s.db, "SELECT conflict_ref || ' ' || merged_head FROM jobs WHERE id = ?", job); got != "main abc" {
+		t.Errorf("conflict_ref and merged_head = %q, want main abc", got)
+	}
+}

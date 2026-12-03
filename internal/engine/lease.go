@@ -986,6 +986,7 @@ func (e *Engine) leaseTx(tx *sql.Tx, owner int64, harnesses, labels []string, no
 			ReviewBranch:    reviewBranch,
 			ReviewSince:     reviewSince,
 			SeedBranch:      j.SeedBranch,
+			ConflictRef:     j.ConflictRef,
 			Branch:          jobBranch,
 			Attempt:         j.Attempts + 1,
 			ResumeSessionID: resume,

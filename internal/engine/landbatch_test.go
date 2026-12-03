@@ -436,12 +436,13 @@ func TestLandBatchCompletionSettlesEachMember(t *testing.T) {
 	}
 }
 
-// TestLandBatchConflictOutcomeSettlesAsPark: a member's conflict outcome
-// (§7.1 conflict rounds) carries its files and the published ref its
-// squash was attempted on, and settles as a parked conflict does until the
-// conflict round is built — the task parks with its files named, its
-// dependent waits, and the rest land.
-func TestLandBatchConflictOutcomeSettlesAsPark(t *testing.T) {
+// TestLandBatchConflictOutcomeStartsARound: a middle member's conflict
+// outcome (§7.1 conflict rounds) carries its files and the published ref
+// its squash was attempted on, ends its reservation and starts its
+// conflict round — running, a conflict_rounds fix job naming the ref,
+// nothing parked — while its dependent in the batch is skipped and waits,
+// not parked, and the other members land.
+func TestLandBatchConflictOutcomeStartsARound(t *testing.T) {
 	e, tasks, g := leasedBatch(t)
 	c := batchResult(t, "",
 		landedResult(tasks[0], "c0"),
@@ -452,14 +453,26 @@ func TestLandBatchConflictOutcomeSettlesAsPark(t *testing.T) {
 	if ans := e.complete(g, c); ans != AnsOK {
 		t.Fatalf("complete the batch: %s", ans)
 	}
-	if state := e.str("SELECT state FROM tasks WHERE id = ?", tasks[1]); state != taskNeedsForeman {
-		t.Errorf("the conflicting member is %s, want needs_foreman", state)
+	if state := e.str("SELECT state FROM tasks WHERE id = ?", tasks[1]); state != taskRunning {
+		t.Errorf("the conflicting member is %s, want running for its conflict round", state)
 	}
-	if p, ok := e.taskEvent(tasks[1], evTaskLandFailed); !ok || !strings.Contains(p.Reason, "README.md") {
-		t.Errorf("the conflicting member's land failure = %+v (%v), want its file", p, ok)
+	if ref := e.str(`SELECT COALESCE(conflict_ref, '') FROM jobs WHERE task_id = ? AND kind = 'fix' AND round = ? AND status = 'queued'`,
+		tasks[1], roundConflict); ref != "main" {
+		t.Errorf("the conflicting member's conflict round ref = %q, want main", ref)
+	}
+	if p, ok := e.taskEvent(tasks[1], evTaskConflictRound); !ok || p.Ref != "main" || !slices.Equal(p.Paths, []string{"README.md"}) {
+		t.Errorf("the conflicting member's task_conflict_round = %+v (%v), want its file and ref", p, ok)
+	}
+	for _, id := range tasks[1:3] {
+		if _, parked := e.taskEvent(id, evTaskLandFailed); parked {
+			t.Errorf("task %d recorded task_land_failed, want nothing parked", id)
+		}
 	}
 	if state := e.str("SELECT state FROM tasks WHERE id = ?", tasks[2]); state != taskDone {
 		t.Errorf("the dropped member is %s, want done, waiting", state)
+	}
+	if n := e.int("SELECT COUNT(*) FROM tasks WHERE id = ? AND land_batch_job IS NOT NULL", tasks[1]); n != 0 {
+		t.Error("the conflicting member is still reserved, want its reservation ended")
 	}
 	for _, id := range []int64{tasks[0], tasks[3]} {
 		if n := e.int("SELECT COUNT(*) FROM landings WHERE task_id = ?", id); n != 1 {

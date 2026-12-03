@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Blackfire-AI/brigada/internal/prompt"
 )
 
 // The land rule (§7.1, decided 2026-10-20): when a task is done — class
@@ -752,10 +754,11 @@ func (r landRecord) validate() error {
 // landCompletedTx applies a land job's completion (§7.1): the landing
 // record the runner reported, or — when the task already has a landing
 // waiting at the push gate — the push phase's completion, which updates
-// that same record in place. A conflict or a failed check on the landed
-// result parks the task at needs_foreman with the files or the check log,
-// nothing pushed, and the foreman restarts it with a note. Success keeps
-// the task done and marks it landed.
+// that same record in place. A conflict sends the task back to its author
+// for a conflict round while it has one left, and parks it at
+// needs_foreman with the files once they are spent; a failed check on the
+// landed result parks it with the check log. Nothing is pushed either way.
+// Success keeps the task done and marks it landed.
 func (e *Engine) landCompletedTx(tx *sql.Tx, job *jobRow, c Completion, now time.Time) error {
 	// A batch job settles every member it owns (§7.1 "Running a batch"),
 	// its reservations standing until each member's outcome is written so
@@ -1507,16 +1510,108 @@ func (e *Engine) pushCompletedTx(tx *sql.Tx, job *jobRow, existing *landingRow, 
 	return e.finishLandPlanTx(tx, job, now)
 }
 
-// landConflictTx parks a task whose diff no longer applies to the target
-// (§7.1): nothing is pushed, and the conflicting files name the reason
-// the foreman reads.
+// landConflictTx answers a task whose diff no longer applies to the
+// target (§7.1): nothing is pushed, and the task goes back to its author
+// for a conflict round while it has one left. Once its conflict rounds
+// are spent — or when the round cannot start: no published ref reported,
+// a task no longer done — it parks at needs_foreman with the conflicting
+// files as the reason the foreman reads, with no escalation step: a
+// stronger model does not unmove the target.
 func (e *Engine) landConflictTx(tx *sql.Tx, job *jobRow, rec landRecord, now time.Time) error {
+	if started, err := e.queueConflictRoundTx(tx, job, rec, now); err != nil || started {
+		return err
+	}
 	files := strings.Join(rec.ConflictFiles, ", ")
 	if files == "" {
 		files = "the task's diff no longer applies"
 	}
 	reason := "land conflict: " + files
 	return e.needsForemanTx(tx, job, evTaskLandFailed, eventPayload{Reason: boundNote(reason)}, now)
+}
+
+// queueConflictRoundTx starts a conflict round (§7.1) for a landing that
+// conflicted on rec.ConflictRef: the task leaves done for running — the
+// one edge from done back into the work cycle (§6.1) — keeping its
+// attempt, branch and history; its batch reservation ends, if a batch
+// held it; and a fix job of round conflict_rounds is queued on the
+// task's own key in session mode, resuming the author's session on the
+// task's result branch, its grant naming the conflict ref the runner
+// merges before the worker starts. The round records task_conflict_round
+// with the files and the ref, and wakes no one. started is false, with
+// nothing changed, when the round cannot start: the task is not done, the
+// report named no ref, or the attempt's conflict rounds are spent.
+func (e *Engine) queueConflictRoundTx(tx *sql.Tx, job *jobRow, rec landRecord, now time.Time) (started bool, err error) {
+	if rec.ConflictRef == "" {
+		return false, nil // no ref to merge: the round has nothing to resolve against
+	}
+	var state string
+	if err := tx.QueryRow("SELECT state FROM tasks WHERE id = ?", job.TaskID).Scan(&state); err != nil {
+		return false, fmt.Errorf("read task %d: %w", job.TaskID, err)
+	}
+	if state != taskDone {
+		return false, nil
+	}
+	if _, capped, err := e.roundCapReached(tx, SubmitParams{TaskID: job.TaskID, Round: roundConflict}); err != nil || capped {
+		return false, err
+	}
+	// The member's reservation ends with its conflict outcome, so the
+	// round's fix job takes the task's key in this same transaction.
+	if err := releaseLandMemberTx(tx, job.TaskID); err != nil {
+		return false, err
+	}
+	spec, err := taskSpecTx(tx, job.TaskID)
+	if err != nil {
+		return false, err
+	}
+	check, err := taskCheckTx(tx, job.TaskID)
+	if err != nil {
+		return false, err
+	}
+	guidance, meta, err := taskWorkerGuidanceTx(tx, job.TaskID)
+	if err != nil {
+		return false, err
+	}
+	harness, agent, err := authorPlacementTx(tx, job.TaskID)
+	if err != nil {
+		return false, err
+	}
+	sr, err := e.submitTx(tx, SubmitParams{
+		Key:          fmt.Sprintf("task:%d", job.TaskID),
+		ProjectID:    job.ProjectID,
+		TaskID:       job.TaskID,
+		Kind:         KindFix,
+		Mode:         ModeSession,
+		Prompt:       prompt.ComposeWorkerPrompt(spec, check, conflictRoundFeedback(rec), guidance...),
+		PromptMeta:   meta,
+		Harness:      harness,
+		RequireAgent: agent,
+		Round:        roundConflict,
+		ConflictRef:  rec.ConflictRef,
+	}, now)
+	if err != nil {
+		return false, err
+	}
+	if sr.Answer != AnsCreated {
+		// Capped by a race the count above cannot see, or a live job on
+		// the key: no round starts, and the conflict parks as it would.
+		return false, nil
+	}
+	if err := taskConflictRoundTx(tx, job.TaskID, now); err != nil {
+		return false, err
+	}
+	if _, err := appendEventTx(tx, evTaskConflictRound, job.ProjectID, job.TaskID, job.ID,
+		eventPayload{Run: int64(sr.Run), Reason: roundConflict, Paths: rec.ConflictFiles, Ref: rec.ConflictRef}, now); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// conflictRoundFeedback is the conflict round's feedback in its prompt:
+// the published ref the landing's squash conflicted on and the files it
+// hit.
+func conflictRoundFeedback(rec landRecord) string {
+	return fmt.Sprintf("Conflict round: the landing's squash onto %s conflicted in %s.",
+		rec.ConflictRef, strings.Join(rec.ConflictFiles, ", "))
 }
 
 // landCheckFailedReason opens the reason of every failed land check. The

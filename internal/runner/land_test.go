@@ -80,13 +80,23 @@ func (e *testEnv) landJobID(task int64) int64 {
 // job.
 func (e *testEnv) landTest(t *testing.T, remote, settings, taskSpec, taskCheck, workerScript string, adjust ...func(*Config)) (task int64, work int64) {
 	e.t.Helper()
+	task, work, _ = e.landTestRunner(t, remote, settings, taskSpec, taskCheck, workerScript, adjust...)
+	return task, work
+}
+
+// landTestRunner is landTest returning the runner too, for the tests
+// that must stop it before they end: one the engine keeps busy after the
+// test's last check — a conflict round it queued — would still be
+// writing its mirror when the test's temporary directories are removed.
+func (e *testEnv) landTestRunner(t *testing.T, remote, settings, taskSpec, taskCheck, workerScript string, adjust ...func(*Config)) (task int64, work int64, runner *runnerProc) {
+	e.t.Helper()
 	e.seedProject(remote)
 	e.setProjectSettings(settings)
 	task = e.seedTask("", taskCheck)
 	work = e.submitWork(task, prompt.ComposeWorkerPrompt(taskSpec, "", ""))
 	setTestVar(t, "BRIGADA_TEST_BRANCH", taskBranch(task, 1))
-	e.startLandRunner(t, workerScript, adjust...)
-	return task, work
+	runner = e.startLandRunner(t, workerScript, adjust...)
+	return task, work, runner
 }
 
 // startLandRunner starts the land-capable dual-agent runner on the
@@ -776,15 +786,19 @@ func TestRunnerLandGateNeverRecordsThePushCmd(t *testing.T) {
 
 // TestRunnerLandJobConflict: a target that moved under the task's diff
 // stops the landing — nothing pushed, no record, the conflicting files
-// in the job's completion — and the task parks for the foreman.
+// in the job's completion — and the task goes back to its author for a
+// conflict round on the ref the squash conflicted on (§7.1).
 func TestRunnerLandJobConflict(t *testing.T) {
 	t.Parallel()
 	markers := markerDir(t)
 	remote := newRemote(t)
 	seed := remoteBranchCommit(t, remote, "main")
 	e := newTestEnv(t, engine.Config{})
-	task, work := e.landTest(t, remote, `{"gate_push":"auto"}`,
+	task, work, runner := e.landTestRunner(t, remote, `{"gate_push":"auto"}`,
 		"Add work.txt with hello in it.", `test "$(cat work.txt)" = hello`, conflictReviewWorker)
+	// The conflict round the engine queues keeps the runner busy past the
+	// checks below: stop it before the test's directories go.
+	defer runner.stop(t)
 
 	done := e.waitJob(work, func(j *engine.JobInfo) bool { return j.Status == "done" })
 	_ = done
@@ -795,7 +809,7 @@ func TestRunnerLandJobConflict(t *testing.T) {
 		t.Fatal("the conflicting push never moved main")
 	}
 	releaseReviewer(t, markers)
-	e.waitTaskState(task, "needs_foreman")
+	e.waitConflictRound(task)
 	if _, _, _, _, ok := e.landing(task); ok {
 		t.Error("a conflicting landing was recorded")
 	}
@@ -812,6 +826,17 @@ func TestRunnerLandJobConflict(t *testing.T) {
 	if !strings.Contains(rec, `\"conflict_ref\":\"main\"`) {
 		t.Errorf("the landing record does not name the conflict ref main: %s", rec)
 	}
+}
+
+// waitConflictRound waits for the engine to answer the task's land
+// conflict with a conflict round (§7.1): a fix job of round
+// conflict_rounds whose grant names main, the ref the squash conflicted on.
+func (e *testEnv) waitConflictRound(task int64) {
+	e.t.Helper()
+	e.waitUntil("the conflict round to be queued", func() bool {
+		return e.strOf(`SELECT COALESCE((SELECT conflict_ref FROM jobs
+			WHERE task_id = ? AND kind = 'fix' AND round = 'conflict_rounds' ORDER BY id LIMIT 1), '')`, task) == "main"
+	})
 }
 
 // TestRunnerLandRefusesAMovedHead (§7.1): a result branch that moved
@@ -1011,7 +1036,8 @@ func TestRunnerLandPushRejectedEveryAttemptFails(t *testing.T) {
 // TestRunnerLandRejectedThenMovedTargetConflicts: a target that moves
 // between a rejected push and its retry ends the landing as a conflict
 // on the retry's fresh squash, with no further retry — the record
-// carries the file, nothing is pushed, and the task parks. The landing
+// carries the file, nothing is pushed, and the task goes to its conflict
+// round (§7.1). The landing
 // check's own sleep holds the first attempt open while another
 // engineer's push moves main under it, so its push is rejected as a
 // real non-fast-forward.
@@ -1021,8 +1047,11 @@ func TestRunnerLandRejectedThenMovedTargetConflicts(t *testing.T) {
 	remote := newRemote(t)
 	seed := remoteBranchCommit(t, remote, "main")
 	e := newTestEnv(t, engine.Config{})
-	task, work := e.landTest(t, remote, `{"gate_push":"auto","default_check":": >> \"$TEST_MARKERS_DIR/checked\"; sleep 5; test \"$(cat work.txt)\" = hello"}`,
+	task, work, runner := e.landTestRunner(t, remote, `{"gate_push":"auto","default_check":": >> \"$TEST_MARKERS_DIR/checked\"; sleep 5; test \"$(cat work.txt)\" = hello"}`,
 		"Add work.txt with hello in it.", `test "$(cat work.txt)" = hello`, reviewScript(reviewApproveResult))
+	// The conflict round the engine queues keeps the runner busy past the
+	// checks below: stop it before the test's directories go.
+	defer runner.stop(t)
 
 	e.waitJob(work, func(j *engine.JobInfo) bool { return j.Status == "done" })
 	// The first attempt's check has started and sleeps: while it waits,
@@ -1037,7 +1066,7 @@ func TestRunnerLandRejectedThenMovedTargetConflicts(t *testing.T) {
 	if moved == seed {
 		t.Fatal("the conflicting push never moved main")
 	}
-	e.waitTaskState(task, "needs_foreman")
+	e.waitConflictRound(task)
 	if _, _, _, _, ok := e.landing(task); ok {
 		t.Error("a conflicting landing was recorded")
 	}

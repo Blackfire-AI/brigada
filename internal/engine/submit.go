@@ -89,6 +89,11 @@ type SubmitParams struct {
 	// from instead of the task's base (§5.6): the stopped run's pushed
 	// branch a stop-running restart carries on. '' for every other job.
 	SeedBranch string
+	// ConflictRef is, for a conflict round's fix job (§7.1), the published
+	// ref the landing's squash conflicted on: the job's grant names it, and
+	// the runner merges its head before the worker starts. '' for every
+	// other job.
+	ConflictRef string
 	// PromptMeta is what the job records beside its composed prompt
 	// (§5.9 'Versioning'): the template's version and the digests of
 	// the instruction and skill texts the prompt carried, so a
@@ -222,11 +227,11 @@ func (e *Engine) submitTx(tx *sql.Tx, p SubmitParams, now time.Time) (SubmitResu
 		notBefore = fmtTime(p.NotBefore)
 	}
 	res, err := tx.Exec(`INSERT INTO jobs (project_id, task_id, kind, key, mode, prompt, prompt_meta, status,
-		harness, model, labels, restart, retry, round, exclude_family, exclude_agents, require_agent, branch, queued_at, not_before, skip_land_ready, seed_branch, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		harness, model, labels, restart, retry, round, exclude_family, exclude_agents, require_agent, branch, queued_at, not_before, skip_land_ready, seed_branch, conflict_ref, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ProjectID, nullIfZero(p.TaskID), string(p.Kind), p.Key, string(p.Mode), p.Prompt, p.PromptMeta,
 		p.Harness, p.Model, string(labelsJSON), boolInt(p.Restart), boolInt(p.Retry), round, p.ExcludeFamily, string(excludeJSON),
-		nullIfZero(p.RequireAgent), branch, nowStr, notBefore, boolInt(p.SkipLandReady), nullIfEmpty(p.SeedBranch), nowStr, nowStr)
+		nullIfZero(p.RequireAgent), branch, nowStr, notBefore, boolInt(p.SkipLandReady), nullIfEmpty(p.SeedBranch), nullIfEmpty(p.ConflictRef), nowStr, nowStr)
 	if err != nil {
 		if !isUniqueViolation(err) {
 			return SubmitResult{}, fmt.Errorf("create job: %w", err)
@@ -306,7 +311,11 @@ func taskSpecAndBaseTx(tx *sql.Tx, taskID int64) (spec, base string, err error) 
 // task's caps JSON: a fix round after a failed check spends a fix_rounds
 // budget, a fix round after a review's changes spends a review_rounds
 // budget — both are the task's fix jobs, one count against two caps —
-// and a restart spends the restart budget. roundNone is the answer's
+// and a restart spends the restart budget. A conflict round (§7.1)
+// spends conflict_rounds, a budget of its own: conflictRoundsPerAttempt
+// per attempt, fixed — no caps key and no rounds.* setting — and counted
+// apart from the fix-round count, so the plan-level counts keyed on the
+// fix and review rounds leave it out. roundNone is the answer's
 // word for "a fix job that is no round" (§3): the job that resumes the
 // author's session with the foreman's answer spends nothing, so Submit
 // names it explicitly instead of letting the kind imply a fix round.
@@ -315,7 +324,14 @@ const (
 	roundReview  = "review_rounds"
 	roundRestart = "restart"
 	roundNone    = "none"
+	// roundConflict is a conflict round's fix job (§7.1): the round the
+	// land rule's conflict queues on the author's session.
+	roundConflict = "conflict_rounds"
 )
+
+// conflictRoundsPerAttempt is the conflict-round budget (§7.1): fixed, per
+// attempt, so a restart resets it; a task that needs more gets a restart.
+const conflictRoundsPerAttempt = 2
 
 // spentRound names the rounds budget p spends (§7, §6.1): the restart
 // budget when the submit is a restart — whatever Round said, a restart
@@ -368,6 +384,13 @@ func (e *Engine) roundCapReached(tx *sql.Tx, p SubmitParams) (string, bool, erro
 		}
 		return round, count >= limit, nil
 	}
+	// A conflict round counts the conflict rounds alone (§7.1), the
+	// fixed budget, never the fix and review rounds beside it.
+	counted := []any{roundFix, roundReview}
+	if round == roundConflict {
+		limit = conflictRoundsPerAttempt
+		counted = []any{roundConflict, roundConflict}
+	}
 	// The count is scoped to the task's latest attempt (§5.6): a
 	// restart begins a new attempt from the base, and the new attempt
 	// carries its rounds unspent — so the fix jobs before the task's
@@ -377,7 +400,7 @@ func (e *Engine) roundCapReached(tx *sql.Tx, p SubmitParams) (string, bool, erro
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs
 		WHERE task_id = ? AND kind = ? AND round IN (?, ?)
 		AND id > COALESCE((SELECT MAX(id) FROM jobs WHERE task_id = ? AND restart = 1), 0)`,
-		p.TaskID, KindFix, roundFix, roundReview, p.TaskID).Scan(&count); err != nil {
+		p.TaskID, KindFix, counted[0], counted[1], p.TaskID).Scan(&count); err != nil {
 		return round, false, fmt.Errorf("count %s rounds of task %d: %w", round, p.TaskID, err)
 	}
 	return round, count >= limit, nil

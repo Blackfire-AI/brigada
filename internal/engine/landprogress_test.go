@@ -99,9 +99,8 @@ func TestLandProgressSurvivesALostLease(t *testing.T) {
 }
 
 // TestLandProgressKeepsAConflict: a member's conflict outcome (§7.1
-// conflict rounds) is progress the engine keeps, and the next lease parks
-// the member with its files, as a parked conflict does until the round is
-// built.
+// conflict rounds) is progress the engine keeps, and the next lease
+// settles it: the member's conflict round starts, nothing parked.
 func TestLandProgressKeepsAConflict(t *testing.T) {
 	e, tasks, g := leasedBatch(t)
 	entries := progressEntries(t,
@@ -118,11 +117,14 @@ func TestLandProgressKeepsAConflict(t *testing.T) {
 	if g2 == nil || g2.JobID != g.JobID {
 		t.Fatalf("leased %+v, want batch %d again", g2, g.JobID)
 	}
-	if s := e.str("SELECT state FROM tasks WHERE id = ?", tasks[1]); s != taskNeedsForeman {
-		t.Errorf("the conflicting member is %s, want needs_foreman", s)
+	if s := e.str("SELECT state FROM tasks WHERE id = ?", tasks[1]); s != taskRunning {
+		t.Errorf("the conflicting member is %s, want running for its conflict round", s)
 	}
-	if p, ok := e.taskEvent(tasks[1], evTaskLandFailed); !ok || !strings.Contains(p.Reason, "README.md") {
-		t.Errorf("the conflicting member's failure = %+v (%v), want its file", p, ok)
+	if p, ok := e.taskEvent(tasks[1], evTaskConflictRound); !ok || p.Ref != "main" {
+		t.Errorf("the conflicting member's task_conflict_round = %+v (%v), want the ref", p, ok)
+	}
+	if _, parked := e.taskEvent(tasks[1], evTaskLandFailed); parked {
+		t.Error("the conflicting member recorded task_land_failed, want its round instead")
 	}
 }
 

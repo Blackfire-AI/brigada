@@ -73,6 +73,17 @@ type jobRow struct {
 	// worktree from instead of the task's base (§5.6): the pushed branch
 	// of the run a stop-running restart stopped. '' for every other job.
 	SeedBranch string
+	// Round is the rounds budget the job spent (§7, §6.1): fix_rounds,
+	// review_rounds, conflict_rounds, restart, or '' for none.
+	Round string
+	// ConflictRef is, for a conflict round's fix job (§7.1), the published
+	// ref the landing's squash conflicted on, which its grant names; ''
+	// for every other job.
+	ConflictRef string
+	// MergedHead is the head of ConflictRef the runner merged into the
+	// conflict round's worktree, recorded from the job's result when it
+	// completes; '' until then and for every other job.
+	MergedHead string
 }
 
 // jobColumns reads a job whole; COALESCE turns NULL into the zero value
@@ -86,7 +97,8 @@ const jobColumns = `id, project_id, COALESCE(task_id, 0), kind, key, mode, promp
 	COALESCE(leased_seconds, 0), harness, model, effort, labels, restart, retry,
 	COALESCE(released_by, 0), COALESCE(released_until, ''), COALESCE(release_note, ''),
 	COALESCE(released_lease, ''), COALESCE(done_lease, ''), COALESCE(not_before, ''), COALESCE(prompt_meta, ''),
-	skip_land_ready, drop_waiting_ref, COALESCE(seed_branch, '')`
+	skip_land_ready, drop_waiting_ref, COALESCE(seed_branch, ''),
+	round, COALESCE(conflict_ref, ''), COALESCE(merged_head, '')`
 
 // scanJob scans one job from a *sql.Row or *sql.Rows.
 func scanJob(row interface{ Scan(dest ...any) error }) (*jobRow, error) {
@@ -100,7 +112,8 @@ func scanJob(row interface{ Scan(dest ...any) error }) (*jobRow, error) {
 		&j.CapHeldAt, &j.CapHeldLayer, &j.CapHeldKey,
 		&j.LeasedSeconds, &j.Harness, &j.Model, &j.Effort, &j.Labels, &j.Restart, &j.Retry,
 		&j.ReleasedBy, &j.ReleasedUntil, &j.ReleaseNote, &j.ReleasedLease,
-		&j.DoneLease, &j.NotBefore, &j.PromptMeta, &j.SkipLandReady, &j.DropWaitingRef, &j.SeedBranch)
+		&j.DoneLease, &j.NotBefore, &j.PromptMeta, &j.SkipLandReady, &j.DropWaitingRef, &j.SeedBranch,
+		&j.Round, &j.ConflictRef, &j.MergedHead)
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +288,7 @@ func isUniqueViolation(err error) bool {
 }
 
 // nullIfEmpty stores an empty string as NULL, for the nullable text
-// columns whose absence reads as NULL (jobs.seed_branch).
+// columns whose absence reads as NULL (jobs.seed_branch, jobs.conflict_ref).
 func nullIfEmpty(s string) any {
 	if s == "" {
 		return nil
