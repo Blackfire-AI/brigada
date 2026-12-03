@@ -32,7 +32,7 @@ tasks:
     base: ""
     tier: heavy
     effort: medium
-    state: reviewing
+    state: done
     branch: "brigada/task-328"
     rounds: 0
   - id: 329
@@ -44,7 +44,7 @@ tasks:
     continue: "runner"
     tier: heavy
     effort: medium
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 330
