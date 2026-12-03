@@ -44,7 +44,7 @@ tasks:
     continue: "runner"
     tier: heavy
     effort: medium
-    state: reviewing
+    state: done
     branch: "brigada/task-329-r1"
     rounds: 1
   - id: 330
@@ -67,6 +67,6 @@ tasks:
     continue: "engine"
     tier: heavy
     effort: medium
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
