@@ -1,10 +1,10 @@
 # 14. Retro: learning from the record
 
-The outcome record (§8) teaches brigada which agent to give a task. A **retro** teaches the project's own texts: it reads the record of the tasks that went badly and changes the role instructions (§5.9) and the task skills (§5.10), so the next worker, reviewer, foreman and plan reviewer are told what the last ones had to find out. It is an `implement` task (§6.1) with the `retro` field set and a prompt of its own, so everything the class carries applies to it unchanged: fix rounds, the review, the landing and its batch, the dependency and `wait_landed` barriers and `land_retry`. It is checked, reviewed by another family (§7), landed (§7.1) and held by the same gates and rules (§6.3).
+The outcome record (§8) teaches brigada which agent to give a task. A **retro** teaches the project's own texts: it reads the record of the tasks that went badly and changes the role instructions (§5.9) and the task skills (§5.10), so the next worker, reviewer, foreman and plan reviewer are told what the last ones had to find out. It is an `implement` task (§6.1) with the `retro` field set and a prompt of its own, so what the class carries applies to it: fix rounds, the review, the landing and its batch, and `land_retry`; §14.2 and §14.3 state where its prompts, its check and its outcomes differ. It is checked, reviewed by another family (§7), landed (§7.1) and held by the same gates and rules (§6.3).
 
 The split is principle §1.1's. The engine selects the tasks and enforces what a retro may touch; the foreman decides whether one runs; a worker writes the change; a reviewer judges it against the same evidence.
 
-**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` task field, no retro prompt, check or application, no table, and no caller on `task_restarted` (§9). The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §5.10, §6.1, §6.3, §7, §8, §9, §10, §11, §12.2, §12.3, §13.1, §16, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
+**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` task field, no retro prompt, check or application, no table, and no caller on `task_restarted` (§9). The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §5.10, §6.1, §6.2, §6.3, §7, §8, §9, §10, §11, §12.2, §12.3, §13.1, §16, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
 
 ## 14.1 Flagged tasks and the offer
 
@@ -14,7 +14,7 @@ In this section a task has **settled** when it has landed, or has been cancelled
 
 - two or more fix rounds in one attempt (`task_fix_round`), for failed checks and review `changes` alike;
 - `task_out_of_rounds`;
-- a tier or effort step (`task_tier_bumped`, `task_effort_bumped`);
+- a tier or effort step (`task_tier_bumped`, `task_effort_bumped`) the work's own failure caused: a failed check, a review's `changes` or spent rounds. A step that followed a failure that is not the work's, below, flags nothing;
 - a restart the foreman asked for: a `task_restarted` whose caller is the foreman. The event carries its caller for this (§9): the foreman's `task_restart`, an automatic restart, or `brigada recover`; only the first flags;
 - a `needs_help` (`task_needs_help`);
 - discoveries (`task_discoveries`);
@@ -47,7 +47,7 @@ A task's share is bounded at 6144 bytes and a cut is marked in place; the tasks'
 
 After the tasks come the effect lines: for each of the last three applied retros, its commit, the texts it changed, and the counts of settled tasks and of flagged ones among the tasks created between it and the retro after it (or now). Each effect line is bounded at 512 bytes, its list of texts cut with a marker. They let a retro see whether an earlier rule helped.
 
-**No role text, no skills.** A retro's work, fix and review prompts carry none of the project's role texts and no skill as instructions (§5.9, §5.10): those are what the retro changes, and its worker and reviewer read them as files in the checkout. The per-prompt bounds of §5.9 therefore have nothing to count in a retro's prompt, whose bound is the evidence's own, below.
+**No role text, no skills.** A retro's work, fix and review prompts carry none of the project's role texts and no skill as instructions (§5.9, §5.10): those are what the retro changes, and its worker and reviewer read them as files in the checkout. The per-prompt bounds of §5.9 therefore have nothing to count in a retro's prompt, whose bound is the evidence's own, above.
 
 **The worker's contract** is a template in the binary (`internal/prompt`), like every contract (§5.9), and no file changes it:
 
@@ -58,7 +58,7 @@ After the tasks come the effect lines: for each of the last three applied retros
 - Prefer changing or merging a rule to adding one, and delete a rule the evidence or the effect lines show to be wrong or idle. Keep the allocation rule (§5.10): a line for every change is role text, a line for one shape of task is a skill. Stay inside the byte bounds the prompt states for each file.
 - A problem in planning (a spec that names no files, a task too big for one job) belongs in `foreman.md` or `plan_review.md`.
 - `commit_message` (§5.4) lists each rule added, changed or deleted with the tasks behind it.
-- Finding nothing to change is a result: `done` with no diff. The engine settles that task without a review or a landing and records `retro_no_change`.
+- Finding nothing to change is a result: `done` with no diff. The engine retires that task (§6.2) without a review or a landing, itself the caller on the `task_retired` event and `retro_no_change` the reason, so the plan's done report and the branch's pruning (§13.2) treat it as any retired task.
 
 **The reviewer's contract** is a template too. The reviewer gets the evidence, the diff, the spec and the check result, the scope check's included, and for every rule the diff adds or changes it names in its findings the tasks of the evidence that show the problem; fewer than two is `changes`. So is a rule the worker's contract forbids, and a rule that restates what the texts already say.
 
@@ -92,4 +92,4 @@ A local override still wins over a `retro` text, as over an imported one.
 
 ## 14.5 Visible
 
-`brigada history` shows `retro_offered`, `retro_lapsed`, `retro_no_change`, `retro_applied` and `retro_apply_failed` in the project's timeline (§9), an offer with its tasks and flags and an application with its commit and digests. `status` and `brigada project` show a role or skill whose text a retro applied with the source `retro` and its commit. The plan-done notification (§10) of a retro plan names the texts it changed.
+`status` shows a project's open offer with its tasks, to the foreman's `status` tool as to the user, so the foreman can see that a retro task would be taken (§14.1). `brigada history` shows `retro_offered`, `retro_lapsed`, `retro_applied` and `retro_apply_failed` in the project's timeline (§9), an offer with its tasks and flags and an application with its commit and digests. `status` and `brigada project` show a role or skill whose text a retro applied with the source `retro` and its commit. The plan-done notification (§10) of a retro plan names the texts it changed.
