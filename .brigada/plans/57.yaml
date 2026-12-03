@@ -5,9 +5,9 @@
 plan: 57
 title: "Conflict rounds: a land conflict resumes the task on its own branch (#291)"
 repo: "github.com/Blackfire-AI/brigada"
-state: reviewing
+state: active
 created: 2026-12-03T15:43:32.263856496Z
-updated: 2026-12-03T15:50:52.463555302Z
+updated: 2026-12-03T15:52:41.965873395Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -32,7 +32,7 @@ tasks:
     base: ""
     tier: heavy
     effort: medium
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 329
