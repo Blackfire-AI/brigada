@@ -4,7 +4,7 @@ The outcome record (§8) teaches brigada which agent to give a task. A **retro**
 
 The split is principle §1.1's. The engine selects the tasks and enforces what a retro may touch; the foreman decides whether one runs; a worker writes the change; a reviewer judges it against the same evidence.
 
-**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` task field, no retro prompt, check or application, no table, and no caller on `task_restarted` (§9). The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §5.10, §6.1, §6.2, §6.3, §7, §8, §9, §10, §11, §12.2, §12.3, §13.1, §16, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
+**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` task field, no retro prompt, check or application, no table, and no caller on `task_restarted` (§9). The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §5.10, §6.1, §6.2, §6.3, §6.4, §7, §8, §9, §10, §11, §12.2, §12.3, §13.1, §16, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
 
 ## 14.1 Flagged tasks and the offer
 
@@ -26,11 +26,13 @@ Counting says where the trouble was; only the text says why. The flags therefore
 
 **The cursor.** Each project keeps a retro cursor in the order tasks settled. Tasks at or before it have been given to a retro and are never offered again.
 
-**The offer.** When a plan closes, the engine counts the flagged tasks after the cursor. When the count reaches `retro_min_tasks` (§6.3), no retro task is open and the foreman can be woken (§4.3, §4.4), it records a `retro_offered` event and wakes the foreman with it, in the wake that plan's close causes. The offer holds the oldest flagged tasks after the cursor, at most 12; the rest wait for the next offer. The event gives one line per task: id, title, skills and flags. With `retro_min_tasks` at 0, the default, nothing is counted and no offer is made. When the foreman is limited or out of budget no offer is made and the cursor stays, so the next plan's close counts again.
+**The offer.** When a plan closes, the engine counts the flagged tasks after the cursor. When the count reaches `retro_min_tasks` (§6.3), no retro task is open and the foreman can be woken (§4.3, §4.4), it records a `retro_offered` event, a judgment event that wakes the foreman as any other does (§3, §4.2); a plan's close by itself wakes nobody. The offer holds the oldest flagged tasks after the cursor, at most 12; the rest wait for the next offer. The event gives one line per task: id, title, skills and flags. With `retro_min_tasks` at 0, the default, nothing is counted and no offer is made. When the foreman is limited or out of budget no offer is made and the cursor stays, so the next plan's close counts again.
 
 A retro plan's own close counts like any other, so a backlog larger than one offer is worked off one retro after another, each built on the texts the one before it landed.
 
 **The foreman decides.** It answers an offer with `plan_create` holding one task with `retro` set (§6.1), or does nothing. The engine binds a retro task to the open offer and moves the cursor to the offer's last task then, whatever becomes of the retro. `plan_create` refuses one when no offer is open, when the offer already has a task, and when the task names a check, deps, skills, extra repositories or tool grants or shares its plan with another task; `plan_amend` never adds one. The spec is the foreman's own words on what to look at; it never needs to repeat the evidence. An offer no task was bound to lapses when the next plan closes (`retro_lapsed`) and leaves the cursor where it was, so its tasks are counted again at that close and no evidence is lost to an unanswered offer.
+
+**Recovery.** A retro task carries `retro: true` in the plan file (§6.4), so a task `brigada recover` restores from a file is still a retro: the listed files, the scope check, the landing's path check and the application hold for it. The evidence does not survive a lost store, since it is composed from events and messages the file does not hold. A restored retro that had not reached `done` is therefore retired by the engine with the reason `retro_evidence_lost`; one that was done keeps its way to the landing, and a review it still needs is given the diff without the evidence and says so. Offers are not restored, and the cursor restarts at the newest restored task: restored tasks carry no events, so none of them is flagged.
 
 ## 14.2 The retro's prompts
 
@@ -60,7 +62,7 @@ After the tasks come the effect lines: for each of the last three applied retros
 - `commit_message` (§5.4) lists each rule added, changed or deleted with the tasks behind it.
 - Finding nothing to change is a result: `done` with no diff. The engine retires that task (§6.2) without a review or a landing, itself the caller on the `task_retired` event and `retro_no_change` the reason, so the plan's done report and the branch's pruning (§13.2) treat it as any retired task.
 
-**The reviewer's contract** is a template too. The reviewer gets the evidence, the diff, the spec and the check result, the scope check's included, and for every rule the diff adds or changes it names in its findings the tasks of the evidence that show the problem; fewer than two is `changes`. So is a rule the worker's contract forbids, and a rule that restates what the texts already say.
+**The reviewer's contract** is a template too. The reviewer gets the evidence, the diff, the spec and the check result, the scope check's included, and for every rule the diff adds or changes it names in its findings the tasks of the evidence that show the problem; fewer than two is `changes`. For every rule the diff deletes it names what in the evidence or the effect lines shows the rule wrong or idle; a deletion with nothing behind it is `changes`, and so is one that removes a guard of the kind the worker's contract forbids loosening. So is a rule the worker's contract forbids, and a rule that restates what the texts already say.
 
 ## 14.3 What the engine enforces
 
@@ -92,4 +94,4 @@ A local override still wins over a `retro` text, as over an imported one.
 
 ## 14.5 Visible
 
-`status` shows a project's open offer with its tasks, to the foreman's `status` tool as to the user, so the foreman can see that a retro task would be taken (§14.1). `brigada history` shows `retro_offered`, `retro_lapsed`, `retro_applied` and `retro_apply_failed` in the project's timeline (§9), an offer with its tasks and flags and an application with its commit and digests. `status` and `brigada project` show a role or skill whose text a retro applied with the source `retro` and its commit. The plan-done notification (§10) of a retro plan names the texts it changed.
+`status` shows a project's open offer with its tasks, to the foreman's `status` tool (§12.2) as to the user, so the foreman can see that a retro task would be taken (§14.1). `brigada history` shows `retro_offered`, `retro_lapsed`, `retro_applied` and `retro_apply_failed` in the project's timeline (§9), an offer with its tasks and flags and an application with its commit and digests. `status` and `brigada project` show a role or skill whose text a retro applied with the source `retro` and its commit. The plan-done notification (§10) of a retro plan names the texts it changed.
