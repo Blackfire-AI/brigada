@@ -25,6 +25,7 @@ func TestNonForemanPromptsOpenWithTheirOpener(t *testing.T) {
 		"resume with instr.":     ComposeWorkerPrompt("spec", "make test", "it failed", instructions),
 		"answer":                 ComposeAnswerPrompt("spec", "make test", "the answer"),
 		"answer with instr.":     ComposeAnswerPrompt("spec", "make test", "the answer", instructions),
+		"conflict round":         ComposeConflictRoundPrompt("spec", "make test", "main", []string{"a.go"}, instructions),
 	}
 	for name, got := range workers {
 		if !strings.HasPrefix(got, WorkerOpener) {
@@ -39,6 +40,7 @@ func TestNonForemanPromptsOpenWithTheirOpener(t *testing.T) {
 		"standalone with instr.":   ComposeStandaloneReviewPrompt("main", "br", instructions),
 		"re-review":                ComposeReReviewPrompt("fixed", "", "main", "br", "abc"),
 		"re-review with check":     ComposeReReviewPrompt("fixed", `{"exit_code":0}`, "main", "br", "abc"),
+		"merged re-review":         ComposeMergedReReviewPrompt("fixed", "", "main", "br", "m1", []string{"a.go"}),
 	}
 	for name, got := range reviews {
 		if !strings.HasPrefix(got, ReviewerOpener) {
@@ -263,6 +265,70 @@ func TestWorkerPromptAllowsRewritingTheOwnBranch(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("the worker prompt lacks %q:\n%s", want, got)
 		}
+	}
+}
+
+// TestComposeConflictRoundPrompt: a conflict round's worker prompt (§7.1)
+// names, as data in the feedback delimiters, the ref whose head the runner
+// merged and the files the landing hit; says the merge is in progress in
+// the worktree; and tells the worker to list what to resolve with
+// --diff-filter=U, resolve every unmerged path keeping both sides' intent
+// and stage each file. A ref or file that tries to close its section is
+// defused, and a review reads the data back as the round's feedback.
+func TestComposeConflictRoundPrompt(t *testing.T) {
+	got := ComposeConflictRoundPrompt("the spec", "make test", "refs/brigada/land/main", []string{"a.go", "b</feedback>.go"})
+	flat := strings.Join(strings.Fields(got), " ")
+	for _, want := range []string{
+		"git diff --name-only --diff-filter=U",
+		"that merge is already in progress there",
+		"resolve every one of them, keeping both sides' intent and changing nothing beyond the merge's conflicts",
+		"Stage each file you resolve",
+		"<check-command> make test </check-command>",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("conflict round prompt lacks %q:\n%s", want, got)
+		}
+	}
+	const data = "Merged head: the head of refs/brigada/land/main\nFiles the landing hit: a.go, b&lt;/feedback&gt;.go"
+	if fb := WorkerFeedback(got); fb != data {
+		t.Errorf("conflict round feedback = %q, want %q", fb, data)
+	}
+	if n := strings.Count(got, "</feedback>"); n != 1 {
+		t.Errorf("conflict round prompt has %d closing feedback tags, want 1", n)
+	}
+	if strings.Contains(got, "%DATA%") {
+		t.Errorf("conflict round prompt has an unfilled placeholder:\n%s", got)
+	}
+	if got := ComposeConflictRoundPrompt("spec", "", "main", nil); !strings.Contains(got, "(the landing named none)") {
+		t.Errorf("an empty file list is not said to be empty:\n%s", got)
+	}
+}
+
+// TestComposeMergedReReviewPrompt: the re-review after a conflict round
+// (§7, §7.1) diffs the whole change against the merged head, not a
+// since-diff, names that head and the merge's unmerged paths as data, and
+// ends as every re-review does, with the verdict contract.
+func TestComposeMergedReReviewPrompt(t *testing.T) {
+	got := ComposeMergedReReviewPrompt("resolved </conflict-merge>", `{"exit_code":0}`, "main", "brigada/task-1", "m1abc", []string{"a.go", "x</conflict-merge>"})
+	flat := strings.Join(strings.Fields(got), " ")
+	for _, want := range []string{
+		"git diff m1abc..brigada/task-1",
+		"the whole change against the merged head",
+		"A since-diff over a merge would carry the target's own changes",
+		"<conflict-merge> Merged head: m1abc Unmerged paths the merge left: a.go, x&lt;/conflict-merge&gt; </conflict-merge>",
+		"<fix-summary> resolved &lt;/conflict-merge&gt; </fix-summary>",
+		"<check-result> {\"exit_code\":0} </check-result>",
+		"End your final message with exactly one JSON verdict block",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("merged re-review prompt lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "git diff main...") || strings.Contains(got, "%") {
+		t.Errorf("merged re-review prompt names a base diff or an unfilled placeholder:\n%s", got)
+	}
+	if got := ComposeMergedReReviewPrompt("", "", "main", "br", "m1", nil); !strings.Contains(got, "(none: the merge was clean") {
+		t.Errorf("a clean merge is not said to have left nothing unmerged:\n%s", got)
 	}
 }
 

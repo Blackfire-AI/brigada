@@ -1581,7 +1581,7 @@ func (e *Engine) queueConflictRoundTx(tx *sql.Tx, job *jobRow, rec landRecord, n
 		TaskID:       job.TaskID,
 		Kind:         KindFix,
 		Mode:         ModeSession,
-		Prompt:       prompt.ComposeWorkerPrompt(spec, check, conflictRoundFeedback(rec), guidance...),
+		Prompt:       prompt.ComposeConflictRoundPrompt(spec, check, rec.ConflictRef, rec.ConflictFiles, guidance...),
 		PromptMeta:   meta,
 		Harness:      harness,
 		RequireAgent: agent,
@@ -1604,14 +1604,6 @@ func (e *Engine) queueConflictRoundTx(tx *sql.Tx, job *jobRow, rec landRecord, n
 		return false, err
 	}
 	return true, nil
-}
-
-// conflictRoundFeedback is the conflict round's feedback in its prompt:
-// the published ref the landing's squash conflicted on and the files it
-// hit.
-func conflictRoundFeedback(rec landRecord) string {
-	return fmt.Sprintf("Conflict round: the landing's squash onto %s conflicted in %s.",
-		rec.ConflictRef, strings.Join(rec.ConflictFiles, ", "))
 }
 
 // landCheckFailedReason opens the reason of every failed land check. The

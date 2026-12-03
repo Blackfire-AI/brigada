@@ -1282,7 +1282,7 @@ func (e *Engine) queueReviewTx(tx *sql.Tx, job *jobRow, wr workerResultFields, c
 		// The reviewer's session holds the spec, the findings and the
 		// diff it read: the prompt says what changed since (§7).
 		params.Mode = ModeSession
-		params.Prompt = reReviewPrompt(wr, checkJSON, base, branch, resumed.since)
+		params.Prompt = reReviewPrompt(wr, checkJSON, base, branch, resumed)
 		params.PromptMeta = marshalPromptMeta(promptMeta{Template: prompt.ReReviewTemplateVersion})
 		params.Harness, params.RequireAgent = resumed.harness, resumed.agent
 	}

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Blackfire-AI/brigada/internal/prompt"
 )
 
 // conflictRecord is a one-task land job's conflict report (§7.1): the
@@ -101,8 +103,63 @@ func TestLandConflictStartsAConflictRound(t *testing.T) {
 	if g == nil || g.Kind != KindFix || g.ConflictRef != "main" {
 		t.Fatalf("the conflict round's grant = %+v, want a fix job naming main", g)
 	}
-	if !strings.Contains(e.str("SELECT prompt FROM jobs WHERE id = ?", g.JobID), "a.go, b.go") {
-		t.Error("the conflict round's prompt does not name the conflicting files")
+	if p := e.str("SELECT prompt FROM jobs WHERE id = ?", g.JobID); p != prompt.ComposeConflictRoundPrompt(
+		e.str("SELECT spec FROM tasks WHERE id = ?", e.task), e.str("SELECT COALESCE(check_cmd, '') FROM tasks WHERE id = ?", e.task),
+		"main", []string{"a.go", "b.go"}) {
+		t.Errorf("the conflict round's prompt is not the conflict-round template:\n%s", p)
+	}
+}
+
+// TestReReviewAfterConflictRoundJudgesTheMergedHead: a re-review that
+// follows a conflict round (§7.1) — a changes verdict stood in the
+// attempt, so the review resumes its reviewer — is the merged-head case:
+// the prompt names the merged head and the merge's unmerged paths, and the
+// lease's since is the merged head, so the runner's diff file holds the
+// whole change against it rather than a since-diff over the merge.
+func TestReReviewAfterConflictRoundJudgesTheMergedHead(t *testing.T) {
+	f := changesRound(t, nil)
+	e := f.e
+	f.fixDone("h2")
+	rg := f.reviewerLease()
+	if rg == nil || rg.Kind != KindReview {
+		t.Fatalf("reviewer leased %+v, want the re-review", rg)
+	}
+	approve := Completion{Result: `{"verdict":"approve","findings":"` + substantiveFindings + `"}`, SessionID: reviewerSession}
+	if ans := e.complete(rg, approve); ans != AnsOK {
+		t.Fatalf("approve the re-review: %s", ans)
+	}
+	e.landConflict(f.author)
+
+	g := e.authorLease(f.author)
+	if g == nil || g.Kind != KindFix || g.ConflictRef != "main" {
+		t.Fatalf("author leased %+v, want the conflict round", g)
+	}
+	c := Completion{
+		Result:      `{"status":"done","summary":"resolved the merge","branch":"task/1-1","head":"h3","merged_head":"m1","merge_conflicts":["a.go"]}`,
+		CheckResult: passCheck,
+		SessionID:   authorSession,
+	}
+	if ans := e.complete(g, c); ans != AnsOK {
+		t.Fatalf("complete the conflict round: %s", ans)
+	}
+	j := f.secondReview()
+	if j.Mode != ModeSession {
+		t.Fatalf("review after the conflict round mode = %s, want the resumed re-review", j.Mode)
+	}
+	var base string
+	if err := e.st.View(e.ctx, func(tx *sql.Tx) (err error) {
+		_, base, err = taskSpecAndBaseTx(tx, e.task)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	branch := e.str("SELECT branch FROM tasks WHERE id = ?", e.task)
+	if want := prompt.ComposeMergedReReviewPrompt("resolved the merge", passCheck, base, branch, "m1", []string{"a.go"}); j.Prompt != want {
+		t.Errorf("re-review prompt =\n%s\nwant\n%s", j.Prompt, want)
+	}
+	rr := f.reviewerLease()
+	if rr == nil || rr.JobID != j.ID || rr.ReviewSince != "m1" {
+		t.Fatalf("re-review grant = %+v, want since the merged head m1", rr)
 	}
 }
 

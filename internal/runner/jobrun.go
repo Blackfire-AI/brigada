@@ -730,10 +730,11 @@ const stoppedRunEventsKept = 20
 // work round's, so nothing is pushed for one.
 func (r *jobRun) finishStopped(ctx context.Context, ws *workspace, why *stop) {
 	res := WorkerResult{
-		Status:     why.Outcome,
-		Reason:     why.Reason,
-		Progress:   r.recentProgress(stoppedRunEventsKept),
-		MergedHead: ws.conflictHead,
+		Status:         why.Outcome,
+		Reason:         why.Reason,
+		Progress:       r.recentProgress(stoppedRunEventsKept),
+		MergedHead:     ws.conflictHead,
+		MergeConflicts: ws.conflictPaths,
 	}
 	if !isReviewJob(r.grant) && ws.holdsWork(ctx) {
 		if err := r.guardBranch(ctx, ws); err != nil {
@@ -844,6 +845,7 @@ func (r *jobRun) finish(ctx context.Context, ad adapter.Adapter, ws *workspace, 
 	// head (§7.1) is the runner's to say too.
 	result.ExtraRepos = r.extraCommits
 	result.MergedHead = ws.conflictHead
+	result.MergeConflicts = ws.conflictPaths
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		r.finishWithError(ctx, "encode the result block: "+err.Error())

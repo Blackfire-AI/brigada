@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -63,6 +64,9 @@ func TestConflictRoundMergeLeavesConflictsForWorker(t *testing.T) {
 	}
 	if unmerged, _ := ws.unmergedPaths(ctx); len(unmerged) != 1 || unmerged[0] != "README.md" {
 		t.Errorf("unmerged = %v, want README.md left for the worker", unmerged)
+	}
+	if !slices.Equal(ws.conflictPaths, []string{"README.md"}) {
+		t.Errorf("recorded merge conflicts = %v, want README.md for the review to name", ws.conflictPaths)
 	}
 	if data, _ := os.ReadFile(filepath.Join(ws.dir, "README.md")); !hasConflictMarkers(data) {
 		t.Error("the conflicted file carries no markers for the worker to resolve")
@@ -207,6 +211,9 @@ func TestConflictRoundCleanMergeNoWorker(t *testing.T) {
 	}
 	if res.MergedHead != mainHead {
 		t.Errorf("merged_head = %s, want the conflict ref's head %s", res.MergedHead, mainHead)
+	}
+	if len(res.MergeConflicts) != 0 {
+		t.Errorf("merge_conflicts = %v, want none for a clean merge", res.MergeConflicts)
 	}
 	head := remoteBranchCommit(t, remote, m.Branch)
 	if res.Head != head {

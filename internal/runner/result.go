@@ -73,6 +73,11 @@ type WorkerResult struct {
 	// review judges the whole change against. The runner sets it; a
 	// worker's own block never carries it.
 	MergedHead string `json:"merged_head,omitempty"`
+	// MergeConflicts are the paths the conflict round's pre-worker merge
+	// left unmerged for the worker (§7.1), which the review after the
+	// round names; absent for a clean merge. The runner sets it; a
+	// worker's own block never carries it.
+	MergeConflicts []string `json:"merge_conflicts,omitempty"`
 	// ChangedPaths is the task's real changed paths, base...branch
 	// (§6.3, §7.1): what the land gate's protected-path rule matches,
 	// recorded with the work job's result. The runner sets it; a

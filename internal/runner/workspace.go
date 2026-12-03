@@ -94,6 +94,10 @@ type workspace struct {
 	// merge itself and no worker runs.
 	conflictHead  string
 	conflictClean bool
+	// conflictPaths are the paths the pre-worker merge left unmerged for
+	// the worker to resolve (§7.1): the merge's own set, which the review
+	// after the round names. Empty for a clean merge or no conflict round.
+	conflictPaths []string
 }
 
 // prepareWorkspace materializes the workspace for a leased job (§5.1):
@@ -364,6 +368,7 @@ func (w *workspace) mergeConflictRef(ctx context.Context, cfg *Config, grant *ap
 			return uerr
 		}
 		if len(unmerged) > 0 {
+			w.conflictPaths = unmerged
 			return nil // the conflicts are the worker's to resolve (§7.1)
 		}
 		return fmt.Errorf("merge %s (%s) into %s: %w", grant.ConflictRef, head, w.branch, trimCmdError(out, err))
