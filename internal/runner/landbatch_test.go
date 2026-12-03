@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -479,15 +480,32 @@ func batchLoop(r *jobRun, dir string) (map[int64]landMemberJSON, string, string)
 	return settled, errMsg, kind
 }
 
-// capturingClient answers every call ok and keeps each request body.
-func capturingClient(bodies *[]string) *api.Client {
+// bodyRecorder answers every call ok and keeps each request body. A whole
+// job heartbeats from its own goroutine while it completes, so the appends
+// are guarded and every reader takes a copy under the same mutex.
+type bodyRecorder struct {
+	mu   sync.Mutex
+	list []string
+}
+
+// client is the capturing client for the calls made through it.
+func (rec *bodyRecorder) client() *api.Client {
 	return api.NewClientWithHTTPClient(&http.Client{Transport: usageTransport(func(req *http.Request) (*http.Response, error) {
 		if req.Body != nil {
 			b, _ := io.ReadAll(req.Body)
-			*bodies = append(*bodies, string(b))
+			rec.mu.Lock()
+			rec.list = append(rec.list, string(b))
+			rec.mu.Unlock()
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"answer":"ok"}`)), Header: make(http.Header)}, nil
 	})}, "test-token")
+}
+
+// bodies is a copy of the request bodies recorded so far.
+func (rec *bodyRecorder) bodies() []string {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return slices.Clone(rec.list)
 }
 
 // TestLandBatchMixedGateHoldsOnlyTheUnreleased (§7.1 "Deciding a batch
@@ -548,12 +566,13 @@ func TestLandBatchMixedGateHoldsOnlyTheUnreleased(t *testing.T) {
 	// No gate released: the command's hold is the batch's, the job done.
 	a.SkipLandReady, b.SkipLandReady, c.SkipLandReady = false, false, false
 	r3, dir3 := batchRun(t, remote, engine.GateAuto, "", a, b, c)
-	var bodies []string
-	r3.client = capturingClient(&bodies)
+	var rec bodyRecorder
+	r3.client = rec.client()
 	r3.grant.LandReady, r3.cfg.CheckTimeout = ".brigada/land-ready.sh", 30*time.Second
 	if r3.runLandBatchReady(context.Background(), dir3, map[int64]landMemberJSON{}) {
 		t.Fatal("an unreleased batch's gate let it go on; want the batch held")
 	}
+	bodies := rec.bodies()
 	if !slices.ContainsFunc(bodies, func(s string) bool { return strings.Contains(s, `"outcome":"held"`) }) {
 		t.Errorf("completions %q, want the batch's held outcome", bodies)
 	}
@@ -567,8 +586,8 @@ func TestLandRecheckLandsNothing(t *testing.T) {
 	remote := landReadyRemote(t, "exit 0\n")
 	a := batchMember(t, remote, 1, "main", nil, map[string]string{"a.txt": "a\n"})
 	r, _ := batchRun(t, remote, engine.GateAuto, "", a)
-	var bodies []string
-	r.client = capturingClient(&bodies)
+	var rec bodyRecorder
+	r.client = rec.client()
 	r.grant.LandBatch, r.grant.LandMembers = false, nil
 	r.grant.Branch, r.grant.BaseRef, r.grant.ApprovedHead, r.grant.LandMessage = a.Branch, a.BaseRef, a.ApprovedHead, a.Message
 	r.grant.LandReady, r.grant.LandRecheck = ".brigada/land-ready.sh", true
@@ -578,8 +597,8 @@ func TestLandRecheckLandsNothing(t *testing.T) {
 	if got := remoteBranchCommit(t, remote, "main"); got != before {
 		t.Errorf("main moved to %s on a re-check, want %s: a re-check lands nothing", got, before)
 	}
-	if !slices.ContainsFunc(bodies, func(s string) bool { return strings.Contains(s, `"outcome":"ready"`) }) {
-		t.Errorf("completions %q, want the ready outcome", bodies)
+	if !slices.ContainsFunc(rec.bodies(), func(s string) bool { return strings.Contains(s, `"outcome":"ready"`) }) {
+		t.Errorf("completions %q, want the ready outcome", rec.bodies())
 	}
 }
 
@@ -595,13 +614,13 @@ func TestLandBatchReportsProgress(t *testing.T) {
 	pushToMain(t, remote, "README.md", "# another engineer's seed\n")
 	members := []engine.LandMember{a, b, c, d}
 	r, dir := batchRun(t, remote, engine.GateAuto, "", members...)
-	var bodies []string
-	r.client = capturingClient(&bodies)
+	var rec bodyRecorder
+	r.client = rec.client()
 	if _, errMsg, _ := batchLoop(r, dir); errMsg != "" {
 		t.Fatalf("the batch stopped: %s", errMsg)
 	}
 	var progress []string
-	for _, b := range bodies {
+	for _, b := range rec.bodies() {
 		if strings.Contains(b, `"members":[`) && !strings.Contains(b, `"result"`) {
 			progress = append(progress, b)
 		}

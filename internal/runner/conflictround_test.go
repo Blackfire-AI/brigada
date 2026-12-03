@@ -149,7 +149,7 @@ func cleanMergeRun(t *testing.T, remote, branch string, task int64, check string
 	markers := t.TempDir()
 	workerBody := "echo ran > '" + markers + "/worker-ran'\n" +
 		fakeResultScript(`{"status":"done","summary":"the worker ran","branch":"`+branch+`"}`)
-	var bodies []string
+	var rec bodyRecorder
 	r := &jobRun{
 		cfg: &Config{
 			StateDir: t.TempDir(), Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -157,7 +157,7 @@ func cleanMergeRun(t *testing.T, remote, branch string, task int64, check string
 			Agents:   []api.Agent{{Adapter: "fake", Harness: "fake", Model: "fake-1", Family: "testfam", Classes: []string{"implement"}}},
 			Adapters: []adapter.Adapter{&fake.Adapter{Script: writeWorkerScript(t, workerBody)}},
 		},
-		client: capturingClient(&bodies),
+		client: rec.client(),
 		grant: &api.JobGrant{
 			JobID: task, TaskID: task, Attempt: 1, RepoURL: remote, BaseRef: "main",
 			Kind: string(engine.KindFix), Branch: branch, ConflictRef: "main", CheckCmd: check,
@@ -167,6 +167,7 @@ func cleanMergeRun(t *testing.T, remote, branch string, task int64, check string
 	r.execute(context.Background())
 	var res WorkerResult
 	found := false
+	bodies := rec.bodies()
 	for _, b := range bodies {
 		if !strings.Contains(b, `"result"`) {
 			continue

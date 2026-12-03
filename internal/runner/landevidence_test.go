@@ -85,12 +85,13 @@ func TestLandReadyMovedHeadIsNotReady(t *testing.T) {
 			git(t, mover, "-c", "user.name=m", "-c", "user.email=m@brigada.invalid", "commit", "-qm", "move main")
 			a := batchMember(t, remote, 1, "main", nil, map[string]string{"a.txt": "a\n"})
 			r, dir := batchRun(t, remote, engine.GateAuto, "", a)
-			var bodies []string
-			r.client = capturingClient(&bodies)
+			var rec bodyRecorder
+			r.client = rec.client()
 			r.grant.LandReady, r.cfg.CheckTimeout = ".brigada/land-ready.sh", 30*time.Second
 			if r.runLandReady(context.Background(), dir) {
 				t.Fatal("the gate let the landing go on though main moved under the command")
 			}
+			bodies := rec.bodies()
 			if !slices.ContainsFunc(bodies, func(s string) bool {
 				return strings.Contains(s, `\"outcome\":\"not ready\"`) && strings.Contains(s, "moved while land_ready ran") &&
 					strings.Contains(s, `\"exit\":`+exit)
