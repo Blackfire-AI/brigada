@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/prompt"
 )
@@ -161,6 +162,185 @@ func TestReReviewAfterConflictRoundJudgesTheMergedHead(t *testing.T) {
 	if rr == nil || rr.JobID != j.ID || rr.ReviewSince != "m1" {
 		t.Fatalf("re-review grant = %+v, want since the merged head m1", rr)
 	}
+}
+
+// conflictRoundMerged leases the queued conflict round as the author and
+// completes it done: the runner had merged m1 into the branch and the merge
+// left a.go unmerged. The review it queues is left for the test.
+func (e *env) conflictRoundMerged(author int64) {
+	e.t.Helper()
+	g := e.authorLease(author)
+	if g == nil || g.Kind != KindFix {
+		e.t.Fatalf("author leased %+v, want the conflict round; events %v", g, e.eventKinds())
+	}
+	c := Completion{
+		Result:      `{"status":"done","summary":"resolved the merge","branch":"task/1-1","head":"h3","merged_head":"m1","merge_conflicts":["a.go"]}`,
+		CheckResult: passCheck,
+		SessionID:   authorSession,
+	}
+	if ans := e.complete(g, c); ans != AnsOK {
+		e.t.Fatalf("complete the conflict round: %s", ans)
+	}
+}
+
+// approveReReview leases the queued re-review as the reviewer and approves it
+// in its own session, which lands the task and lets its landing conflict.
+func (f *reReviewFixture) approveReReview() {
+	f.e.t.Helper()
+	g := f.reviewerLease()
+	if g == nil || g.Kind != KindReview {
+		f.e.t.Fatalf("reviewer leased %+v, want the re-review", g)
+	}
+	c := Completion{Result: `{"verdict":"approve","findings":"` + substantiveFindings + `"}`, SessionID: reviewerSession}
+	if ans := f.e.complete(g, c); ans != AnsOK {
+		f.e.t.Fatalf("approve the re-review: %s", ans)
+	}
+}
+
+// newestReview is the task's newest review job, whatever queued it.
+func (e *env) newestReview() *jobRow {
+	e.t.Helper()
+	var j *jobRow
+	id := e.int("SELECT COALESCE(MAX(id), 0) FROM jobs WHERE task_id = ? AND kind = 'review'", e.task)
+	if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+		var err error
+		j, err = loadJobTx(tx, id)
+		return err
+	}); err != nil || j == nil {
+		e.t.Fatalf("read the newest review job %d: %v", id, err)
+	}
+	return j
+}
+
+// wantMergeLine asserts a review's prompt names the conflict round's merged
+// head m1 and the path it left unmerged (§7.1) — or, with named false, that
+// it names no merge and is the review prompt as it has always been.
+func wantMergeLine(t *testing.T, j *jobRow, named bool) {
+	t.Helper()
+	if has := strings.Contains(j.Prompt, "<conflict-merge>"); has != named {
+		t.Errorf("the review prompt names a conflict merge = %t, want %t:\n%s", has, named, j.Prompt)
+	}
+	if !named {
+		return
+	}
+	for _, want := range []string{"Merged head: m1", "Unmerged paths the merge left: a.go"} {
+		if !strings.Contains(j.Prompt, want) {
+			t.Errorf("the review prompt lacks %q:\n%s", want, j.Prompt)
+		}
+	}
+}
+
+// TestFreshReviewAfterConflictRoundNamesTheMergedHead: a conflict round on a
+// task with no changes verdict standing (§7.1) — approved work whose landing
+// conflicted — is followed by a fresh review, not a re-review, and that
+// prompt names the merged head and the merge's unmerged paths just as the
+// merged re-review of the same round does.
+func TestFreshReviewAfterConflictRoundNamesTheMergedHead(t *testing.T) {
+	e := newEnv(t)
+	author := e.agented("author", "anthropic", "implement")
+	reviewer := e.agented("reviewer", "google", "implement", "review")
+	e.runToDone(author, reviewer)
+	e.landConflict(author)
+	e.conflictRoundMerged(author)
+
+	j := e.newestReview()
+	if j.Mode != ModeFresh || strings.Contains(j.Prompt, "re-review") || !strings.Contains(j.Prompt, "<task-spec>") {
+		t.Fatalf("review after the conflict round = %s, prompt %.120s; want a fresh full review", j.Mode, j.Prompt)
+	}
+	wantMergeLine(t, j, true)
+}
+
+// TestFreshReviewOverAFailedReReviewNamesTheMergedHead: the fresh review that
+// stands in for a re-review the task cannot have (§7) keeps the merged head a
+// conflict round since the verdict put in it (§7.1). The re-review job that
+// cooled, failed or could not resume sits above the round and must not hide
+// it: with the reviewer gone the review is fresh as it is queued, and a
+// re-review whose session the CLI no longer holds is requeued fresh.
+func TestFreshReviewOverAFailedReReviewNamesTheMergedHead(t *testing.T) {
+	t.Run("the reviewer is cooling as the round ends", func(t *testing.T) {
+		f := changesRound(t, nil)
+		f.fixDone("h2")
+		f.approveReReview()
+		f.e.landConflict(f.author)
+		f.e.agented("other", "moonshot", "review")
+		f.e.exec("UPDATE agents SET cooling_until = ? WHERE id = ?",
+			fmtTime(f.e.clock.Now().Add(30*time.Minute)), f.e.agentOf(f.reviewer))
+		f.e.conflictRoundMerged(f.author)
+
+		j := f.e.newestReview()
+		if j.Mode != ModeFresh {
+			t.Fatalf("review mode = %s, want the fresh review a cooling reviewer leaves", j.Mode)
+		}
+		wantMergeLine(t, j, true)
+	})
+	t.Run("the re-review cannot resume its session", func(t *testing.T) {
+		f := changesRound(t, nil)
+		f.fixDone("h2")
+		f.approveReReview()
+		f.e.landConflict(f.author)
+		f.e.conflictRoundMerged(f.author)
+		g := f.reviewerLease()
+		if g == nil || g.Kind != KindReview || g.Mode != ModeSession {
+			t.Fatalf("reviewer leased %+v, want the merged re-review", g)
+		}
+		f.e.complete(g, Completion{Error: "reviewer CLI failed (resume_failed): no conversation found", ErrorKind: "resume_failed"})
+
+		j := f.e.newestReview()
+		if j.Mode != ModeFresh || j.ID == g.JobID {
+			t.Fatalf("requeued review = %s, want a fresh review of its own", j.Mode)
+		}
+		wantMergeLine(t, j, true)
+	})
+}
+
+// TestReviewWithoutConflictRoundNamesNoMerge: a task that never had a
+// conflict round gets exactly today's prompt (§7.1) — the first review, and
+// the fresh review a retried re-review turns into.
+func TestReviewWithoutConflictRoundNamesNoMerge(t *testing.T) {
+	f := changesRound(t, nil)
+	first := f.e.newestReview()
+	if !strings.Contains(first.Prompt, "<task-spec>") {
+		t.Fatalf("the first review prompt is no review prompt:\n%.200s", first.Prompt)
+	}
+	wantMergeLine(t, first, false)
+
+	f.fixDone("h2")
+	f.e.agented("other", "moonshot", "review")
+	g := f.reviewerLease()
+	if ans := f.e.complete(g, Completion{Result: "{}"}); ans != AnsOK {
+		t.Fatalf("answer the re-review with no verdict: %s", ans)
+	}
+	retry := f.secondReview()
+	if retry.Mode != ModeFresh {
+		t.Fatalf("retry mode = %s, want the fresh review a retried re-review is", retry.Mode)
+	}
+	wantMergeLine(t, retry, false)
+}
+
+// TestRestartAfterConflictRoundNamesNoMergedHead: a conflict round is its
+// attempt's (§7.1). The round's own review names the merged head, and the
+// first review of a restarted task names none: the round that ended sits
+// below the restart's work job, and a stale merged head says nothing about
+// the branch rebuilt on a new base.
+func TestRestartAfterConflictRoundNamesNoMergedHead(t *testing.T) {
+	e := newEnv(t)
+	author := e.agented("author", "anthropic", "implement")
+	reviewer := e.agented("reviewer", "google", "implement", "review")
+	e.runToDone(author, reviewer)
+	e.landConflict(author)
+	e.conflictRoundMerged(author)
+	wantMergeLine(t, e.newestReview(), true)
+
+	if _, err := e.eng.RestartTaskStopRunning(e.ctx, e.project, e.task, "start over"); err != nil {
+		t.Fatalf("restart the task: %v; events %v", err, e.eventKinds())
+	}
+	e.runWork(author, doneOn("task/1-1-r1", passCheck))
+
+	j := e.newestReview()
+	if j.Mode != ModeFresh {
+		t.Fatalf("the restarted attempt's review mode = %s, want a fresh review", j.Mode)
+	}
+	wantMergeLine(t, j, false)
 }
 
 // TestConflictRoundsSpentPark: the round's merged head is stored on its

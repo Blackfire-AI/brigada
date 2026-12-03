@@ -13,7 +13,9 @@ import (
 // A re-review (§7) is the review that follows a fix round which answered a
 // changes verdict: it resumes the session of the reviewer that wrote the
 // verdict, on the same agent, and is shown the fix round alone. Every way
-// it cannot be had falls back to the fresh review a first review is.
+// it cannot be had falls back to the fresh review a first review is, which
+// keeps the merged head the round named when a conflict round merged since
+// that verdict (§7.1).
 
 // pickResumed is the pick the job_agent_picked and task_reviewing events
 // record for a re-review: the agent and the session were the previous
@@ -96,6 +98,48 @@ func priorChangesReviewTx(tx *sql.Tx, taskID int64) (*priorReview, error) {
 		return &priorReview{id: r.id, agent: r.agent, session: stored.SessionID, head: head.Head}, nil
 	}
 	return nil, nil
+}
+
+// conflictMergeSinceTx finds the conflict round merged into the task's
+// branch since its last verdict (§7.1) — the one a fresh review of the task
+// names. It measures from the attempt's latest review that ended done
+// carrying a verdict, approve or changes, and from the attempt's work job
+// when it carries none, as the re-review's lookup does: a failed, cancelled
+// or unresumed re-review job sits above the round and says nothing about the
+// change, so it must not hide the merge from the fresh review that replaces
+// it, while a restart starts a new attempt whose rounds are not its own. Nil
+// when no conflict round merged since.
+func conflictMergeSinceTx(tx *sql.Tx, taskID int64) (*conflictMerge, error) {
+	var lastWork int64
+	if err := tx.QueryRow("SELECT COALESCE(MAX(id), 0) FROM jobs WHERE task_id = ? AND kind = 'work'", taskID).Scan(&lastWork); err != nil {
+		return nil, fmt.Errorf("read the latest work job of task %d: %w", taskID, err)
+	}
+	rows, err := tx.Query(`SELECT id, COALESCE(result, '') FROM jobs
+		WHERE task_id = ? AND kind = 'review' AND status = ? AND id > ? ORDER BY id DESC`, taskID, statusDone, lastWork)
+	if err != nil {
+		return nil, fmt.Errorf("list the reviews of task %d: %w", taskID, err)
+	}
+	since := lastWork
+	for rows.Next() {
+		var id int64
+		var result string
+		if err := rows.Scan(&id, &result); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("list the reviews of task %d: %w", taskID, err)
+		}
+		var stored storedResult
+		var v verdictBlock
+		if json.Unmarshal([]byte(result), &stored) != nil || json.Unmarshal([]byte(stored.Result), &v) != nil ||
+			(v.Verdict != verdictApprove && v.Verdict != verdictChanges) {
+			continue
+		}
+		since = id
+		break
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("list the reviews of task %d: %w", taskID, err)
+	}
+	return mergeSinceReviewTx(tx, taskID, since)
 }
 
 // resumedReview is the placement of a re-review.
@@ -221,7 +265,8 @@ func reReviewPrompt(wr workerResultFields, checkJSON, base, branch string, rr *r
 // stands, with the meta the job records beside it: the one a retry or a
 // requeue of a re-review asks, since the re-review's own prompt is
 // meant for the session it resumes. It is composed as queueReviewTx
-// composes a first review's, from the task's latest work or fix job.
+// composes a first review's, from the task's latest work or fix job, and
+// names the conflict round's merged head the same way (§7.1).
 func freshReviewPromptTx(tx *sql.Tx, taskID int64) (string, string, error) {
 	var authorPrompt, checkJSON string
 	if err := tx.QueryRow(`SELECT prompt, COALESCE(check_result, '') FROM jobs
@@ -239,6 +284,13 @@ func freshReviewPromptTx(tx *sql.Tx, taskID int64) (string, string, error) {
 	guidance, meta, err := taskReviewerGuidanceTx(tx, taskID)
 	if err != nil {
 		return "", "", err
+	}
+	merge, err := conflictMergeSinceTx(tx, taskID)
+	if err != nil {
+		return "", "", err
+	}
+	if merge != nil {
+		guidance = append(guidance, prompt.WithConflictMerge(merge.head, merge.unmerged))
 	}
 	return prompt.ComposeReviewPrompt(spec, prompt.WorkerFeedback(authorPrompt), checkJSON, base, branch, guidance...), meta, nil
 }

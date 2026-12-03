@@ -1264,6 +1264,18 @@ func (e *Engine) queueReviewTx(tx *sql.Tx, job *jobRow, wr workerResultFields, c
 	if err != nil {
 		return err
 	}
+	// A fresh review of a branch a conflict round merged into (§7.1) names
+	// the merged head and the merge's unmerged paths, as the merged
+	// re-review it stands in for would have; a re-review says it itself.
+	if resumed == nil {
+		merge, err := conflictMergeSinceTx(tx, job.TaskID)
+		if err != nil {
+			return err
+		}
+		if merge != nil {
+			reviewGuidance = append(reviewGuidance, prompt.WithConflictMerge(merge.head, merge.unmerged))
+		}
+	}
 	// The one-live-job-per-key rule is free here: the work job went
 	// terminal earlier in this completion's transaction. A review spends
 	// none of the task's rounds (§7 caps the review loop's fix rounds,
