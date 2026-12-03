@@ -32,6 +32,6 @@ tasks:
     base: ""
     tier: light
     effort: low
-    state: running
-    branch: "brigada/task-332"
+    state: reviewing
+    branch: "brigada/task-332-r1"
     rounds: 0
