@@ -4,7 +4,7 @@ The outcome record (§8) teaches brigada which agent to give a task. A **retro**
 
 The split is principle §1.1's. The engine selects the tasks and enforces what a retro may touch; the foreman decides whether one runs; a worker writes the change; a reviewer judges it against the same evidence.
 
-**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` class, no retro prompt, check or application, and no table. The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §6.1, §6.3, §7, §8, §9, §11, §12.2, §12.3, §13.1) describe this design, and each names §14.
+**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` class, no retro prompt, check or application, and no table. The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §6.1, §6.3, §7, §8, §9, §11, §12.2, §12.3, §13.1, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
 
 ## 14.1 Flagged tasks and the offer
 
@@ -15,7 +15,7 @@ In this section a task has **settled** when it has landed, or has been cancelled
 - two or more fix rounds in one attempt (`task_fix_round`), for failed checks and review `changes` alike;
 - `task_out_of_rounds`;
 - a tier or effort step (`task_tier_bumped`, `task_effort_bumped`);
-- a restart the foreman asked for (`task_restart`);
+- a restart the foreman asked for: a `task_restarted` whose caller is the foreman's `task_restart` (§12.2). An automatic restart flags nothing by itself;
 - a `needs_help` (`task_needs_help`);
 - discoveries (`task_discoveries`);
 - a spent conflict round or a failed landing (`task_land_failed`).
@@ -72,11 +72,11 @@ After the tasks come the effect lines: for each of the last three applied retros
 
 **Gates and rules.** The class rule holds a retro plan at the plan gate until the project lists `retro` in `approval_classes` (§6.3); `approval_protected_paths` and the land and push gates apply as written. A project that wants to read every retro before it lands sets a rule, as for any work.
 
-**Placement and outcomes.** A retro's jobs are placed and scored as an `implement` task's are (§8); their outcomes are kept out of the outcome record, whose classes they would distort.
+**Placement and outcomes.** A retro's jobs are placed and scored as an `implement` task's are (§8): for eligibility, ranking and tiers the class asked of an agent is `implement` for its work and fix jobs and `review` for its reviews, so an agent need not offer a class named `retro`; their outcomes are kept out of the outcome record, whose classes they would distort.
 
 ## 14.4 Applying a landed retro
 
-A landed change to an instruction file otherwise waits for an explicit import (§5.9). A retro's does not: the land job's completion (§12.3) carries, for a landed retro member, read by the runner from the landed commit and never by the engine from a path, the text of each role file the retro changed and the skills as an import sends them (§5.10). When it records the landing the engine validates them as an import's and stores them with the source `retro`, the landed commit and the digest of the text each replaced, and records `retro_applied` with the old and new digests. Tasks created afterwards resolve the new texts; a created task keeps its own (§5.9).
+A landed change to an instruction file otherwise waits for an explicit import (§5.9). A retro's does not: the land job's completion (§12.3) carries, for a landed retro member, read by the runner from the landed commit and never by the engine from a path, the text of each role file the retro changed and the skills as an import sends them (§5.10). When it records the landing the engine validates them as an import's and stores them with the source `retro` (shown as `(retro <commit>)`, §13.1), the landed commit and the digest of the text each replaced, and records `retro_applied` with the old and new digests. Tasks created afterwards resolve the new texts; a created task keeps its own (§5.9).
 
 A text that fails validation there leaves the store as it was: the landing stands, `retro_apply_failed` wakes the foreman with the reason, and `status` flags the role or skill as `changed since import`.
 

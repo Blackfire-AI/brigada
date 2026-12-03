@@ -132,7 +132,7 @@ The retro key `retro_min_tasks` is designed as a schema 1 key and not built (§1
 
 The batch-landing key `land_batch_max` is a schema 1 key: an integer from 1 to 20, default 5, the most members one land job lands (§6.3, §7.1); with 1 brigada lands one task per land job. It is imported and shown like the other land settings.
 
-`brigada project import [--repo URL] [--file PATH] [--yes]` reads the file in the client and sends its bytes; the store records the hash of the last import and, per key, the value it set. A key whose stored value is still that import's counts as imported; any other stored value is a local override, and `project set` always makes a key local. `project show` prints `(default)`, `(set)` for a local override, or `(imported <hash>)`.
+`brigada project import [--repo URL] [--file PATH] [--yes]` reads the file in the client and sends its bytes; the store records the hash of the last import and, per key, the value it set. A key whose stored value is still that import's counts as imported; any other stored value is a local override, and `project set` always makes a key local. `project show` prints `(default)`, `(set)` for a local override, or `(imported <hash>)`. In the retro's design (§14.4, not built) a role text or skill a landed retro stored prints `(retro <commit>)`.
 
 `status` flags a file whose hash differs from the last import, reading the file in the client and changing nothing.
 
