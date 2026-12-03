@@ -254,6 +254,68 @@ func TestSquashConflictReportsFilesAndLeavesTheTree(t *testing.T) {
 	}
 }
 
+// TestSquashHonoursUnionMergeAttribute: the three-way apply reads the
+// target's committed .gitattributes (§7.1), so a file the project marks
+// merge=union takes both sides' additions where the same patch without
+// the attribute conflicts.
+func TestSquashHonoursUnionMergeAttribute(t *testing.T) {
+	const changelog = "# Changelog\n\n## Unreleased\n\n- old entry\n"
+	land := func(t *testing.T, attributes bool) (string, string, error) {
+		dir := newRepo(t)
+		if attributes {
+			write(t, dir, ".gitattributes", "CHANGELOG.md merge=union\n")
+		}
+		write(t, dir, "CHANGELOG.md", changelog)
+		git(t, dir, "add", "-A")
+		git(t, dir, "commit", "-qm", "add the changelog")
+		base := head(t, dir)
+		taskBranch(t, dir, "brigada/task-10", "main", "", map[string]string{
+			"CHANGELOG.md": strings.Replace(changelog, "## Unreleased\n", "## Unreleased\n\n- the task's entry\n", 1),
+		})
+		// Another task landed first, adding its own entry at the same spot.
+		write(t, dir, "CHANGELOG.md", strings.Replace(changelog, "## Unreleased\n", "## Unreleased\n\n- the landed entry\n", 1))
+		git(t, dir, "commit", "-qam", "another task's entry")
+
+		patch, err := Diff(context.Background(), dir, base, "brigada/task-10", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, _ := Message(Task{ID: 10, Title: "Add an entry", Branch: "brigada/task-10", Head: base, Spec: "Add it."})
+		res, err := Squash(context.Background(), dir, 10, msg, patch, nil)
+		data, _ := os.ReadFile(filepath.Join(dir, "CHANGELOG.md"))
+		return res.SHA, string(data), err
+	}
+
+	t.Run("without the attribute the additions conflict", func(t *testing.T) {
+		_, _, err := land(t, false)
+		var conflict *Conflict
+		if !errors.As(err, &conflict) {
+			t.Fatalf("the squash must conflict without the attribute, got %v", err)
+		}
+		if len(conflict.Files) != 1 || conflict.Files[0] != "CHANGELOG.md" {
+			t.Fatalf("the conflict must name CHANGELOG.md alone, got %v", conflict.Files)
+		}
+	})
+
+	t.Run("merge=union keeps both entries", func(t *testing.T) {
+		sha, data, err := land(t, true)
+		if err != nil {
+			t.Fatalf("the squash must apply under merge=union: %v", err)
+		}
+		if sha == "" {
+			t.Fatal("the squash must commit")
+		}
+		for _, entry := range []string{"- the landed entry\n", "- the task's entry\n", "- old entry\n"} {
+			if !strings.Contains(data, entry) {
+				t.Errorf("CHANGELOG.md lost %q:\n%s", entry, data)
+			}
+		}
+		if strings.Contains(data, "<<<<<<<") {
+			t.Errorf("CHANGELOG.md has conflict markers:\n%s", data)
+		}
+	})
+}
+
 // TestMessageWorkerCommitMessage: the worker's own commit_message (§5.4)
 // is the message's subject and body in place of the built ones — subject
 // its first line under the same bound, body indented so no line of it
