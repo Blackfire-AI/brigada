@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 53
-title: "#104 notification delivery off the engine's main loop"
+title: "runner: treat .forgejo and .gitea CI directories as benign"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-10-27T12:38:01.533592Z
-updated: 2026-10-27T13:22:16.902046Z
+state: reviewing
+created: 2026-12-03T05:50:20.349910182Z
+updated: 2026-12-03T05:50:20.349910182Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,16 +19,19 @@ updated: 2026-10-27T13:22:16.902046Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1).
 tasks:
-  - id: 197
-    name: "notify-async"
-    title: "#104 notification delivery off lifecycle.Run's main loop; bounded exec and flush"
+  - id: 297
+    name: "forgejo-gitea-benign"
+    title: "runner: .forgejo and .gitea are benign dot directories (Refs revizor task 268 incident)"
     class: "implement"
     deps: []
     base: ""
-    tier: heavy
-    effort: medium
-    state: done
-    branch: "brigada/task-197-r1"
+    tier: light
+    effort: low
+    state: pending
+    branch: ""
     rounds: 0
