@@ -98,6 +98,36 @@ func TestLandProgressSurvivesALostLease(t *testing.T) {
 	}
 }
 
+// TestLandProgressKeepsAConflict: a member's conflict outcome (§7.1
+// conflict rounds) is progress the engine keeps, and the next lease
+// settles it: the member's conflict round starts, nothing parked.
+func TestLandProgressKeepsAConflict(t *testing.T) {
+	e, tasks, g := leasedBatch(t)
+	entries := progressEntries(t,
+		landMemberResult{TaskID: tasks[1], Outcome: landMemberConflict,
+			Record: &landRecord{TargetBranch: "main", Commit: "c0", ConflictFiles: []string{"README.md"}, ConflictRef: "main"}})
+	if ans, err := e.eng.LandProgress(e.ctx, g.LeaseOwner, g.JobID, g.LeaseID, entries); err != nil || ans != AnsOK {
+		t.Fatalf("report the conflict progress: %s, %v", ans, err)
+	}
+	if r := e.str("SELECT outcome FROM land_batch_progress WHERE job_id = ? AND task_id = ?", g.JobID, tasks[1]); r != landMemberConflict {
+		t.Errorf("the stored outcome = %q, want conflict", r)
+	}
+	e.expireLease()
+	g2 := e.leaseGit(e.runner1)
+	if g2 == nil || g2.JobID != g.JobID {
+		t.Fatalf("leased %+v, want batch %d again", g2, g.JobID)
+	}
+	if s := e.str("SELECT state FROM tasks WHERE id = ?", tasks[1]); s != taskRunning {
+		t.Errorf("the conflicting member is %s, want running for its conflict round", s)
+	}
+	if p, ok := e.taskEvent(tasks[1], evTaskConflictRound); !ok || p.Ref != "main" {
+		t.Errorf("the conflicting member's task_conflict_round = %+v (%v), want the ref", p, ok)
+	}
+	if _, parked := e.taskEvent(tasks[1], evTaskLandFailed); parked {
+		t.Error("the conflicting member recorded task_land_failed, want its round instead")
+	}
+}
+
 // TestLandProgressRefusesAForeignMember: a progress entry for a task the
 // batch does not own, or one with no outcome or intent, refuses the
 // report naming it, and records nothing.

@@ -1,0 +1,9 @@
+-- 0094_land_progress_conflict: a batch member's squash conflict (§7.1
+-- conflict rounds) settles with the outcome `conflict` beside `parked`
+-- and `dropped`, carrying its files and the published ref its squash was
+-- attempted on. The progress row keeps that outcome as it occurs, so a
+-- lost runner's next lease preserves it. SQLite cannot alter a CHECK in
+-- place; Go edits the land_batch_progress outcome CHECK in the
+-- migration's transaction (widenLandProgressConflictCheck), leaving every
+-- row, index and foreign key reference untouched, as 0071 did for the
+-- tasks state.

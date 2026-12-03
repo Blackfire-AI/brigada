@@ -125,8 +125,8 @@ type planActuals struct {
 // input plus output tokens, dollars, and wall time — each nil when no
 // job's harness reported the counter, the budget rule's convention
 // (planSpendTx sums only what the harness reported) — and the restarts
-// and fix/review rounds its jobs spent, which the engine records itself
-// and so always knows.
+// and fix/review rounds its jobs spent (conflict rounds left out, §7.1),
+// which the engine records itself and so always knows.
 func planActualsTx(tx *sql.Tx, plan int64) (planActuals, error) {
 	var a planActuals
 	var tokens sql.NullInt64

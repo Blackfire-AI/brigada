@@ -57,7 +57,11 @@ type landRecordJSON struct {
 	PushCmd       string   `json:"push_cmd,omitempty"`
 	AfterLandErr  string   `json:"after_land_error,omitempty"`
 	ConflictFiles []string `json:"conflict_files,omitempty"`
-	CheckLog      string   `json:"check_log,omitempty"`
+	// ConflictRef is the published ref the squash was attempted on (§7.1
+	// conflict rounds): the land target, or the waiting ref under the ask
+	// and never gates. Set beside ConflictFiles when the landing conflicted.
+	ConflictRef string `json:"conflict_ref,omitempty"`
+	CheckLog    string `json:"check_log,omitempty"`
 	// Predecessor is the target's head the landing's push moved from,
 	// set when it pushed to the target (§7.1: the publication's link).
 	Predecessor string `json:"predecessor,omitempty"`
@@ -278,6 +282,7 @@ type landOutcome struct {
 	pushCmd      string
 	afterErr     string
 	conflict     []string
+	conflictRef  string
 	pushRejected bool
 	pushErr      string
 	predecessor  string
@@ -292,6 +297,7 @@ func (o *landOutcome) record() landRecordJSON {
 		PushCmd:       o.pushCmd,
 		AfterLandErr:  o.afterErr,
 		ConflictFiles: o.conflict,
+		ConflictRef:   o.conflictRef,
 		CheckLog:      o.checkLog,
 		Predecessor:   o.predecessor,
 	}
@@ -386,6 +392,12 @@ func (r *jobRun) landAttempt(ctx context.Context, dir string) (*landOutcome, err
 	o.commit = commit
 	if conflict != nil {
 		o.conflict = conflict
+		// The round names the published ref the squash was attempted on
+		// (§7.1): the target, or the waiting stack under ask and never.
+		o.conflictRef = grant.LandTarget
+		if onto == landWaitRef(grant.LandTarget) {
+			o.conflictRef = onto
+		}
 		return o, nil
 	}
 	failed, output, err := r.landCheck(ctx, dir, fmt.Sprintf("job-%d-check.log", grant.JobID), "")

@@ -13,7 +13,9 @@ import (
 // A re-review (§7) is the review that follows a fix round which answered a
 // changes verdict: it resumes the session of the reviewer that wrote the
 // verdict, on the same agent, and is shown the fix round alone. Every way
-// it cannot be had falls back to the fresh review a first review is.
+// it cannot be had falls back to the fresh review a first review is, which
+// keeps the merged head the round named when a conflict round merged since
+// that verdict (§7.1).
 
 // pickResumed is the pick the job_agent_picked and task_reviewing events
 // record for a re-review: the agent and the session were the previous
@@ -23,6 +25,7 @@ const pickResumed = "resumed"
 // priorReview is the review a re-review answers: the task's latest changes
 // verdict after its latest work job.
 type priorReview struct {
+	id      int64  // the review job
 	agent   int64  // the agent the review ran on; 0 for an agent-less runner
 	session string // the harness session the review ended on; "" when unknown
 	head    string // the branch head the review judged, from its author's result; "" when unknown
@@ -92,9 +95,51 @@ func priorChangesReviewTx(tx *sql.Tx, taskID int64) (*priorReview, error) {
 		if json.Unmarshal([]byte(authored), &author) == nil {
 			_ = json.Unmarshal([]byte(author.Result), &head)
 		}
-		return &priorReview{agent: r.agent, session: stored.SessionID, head: head.Head}, nil
+		return &priorReview{id: r.id, agent: r.agent, session: stored.SessionID, head: head.Head}, nil
 	}
 	return nil, nil
+}
+
+// conflictMergeSinceTx finds the conflict round merged into the task's
+// branch since its last verdict (§7.1) — the one a fresh review of the task
+// names. It measures from the attempt's latest review that ended done
+// carrying a verdict, approve or changes, and from the attempt's work job
+// when it carries none, as the re-review's lookup does: a failed, cancelled
+// or unresumed re-review job sits above the round and says nothing about the
+// change, so it must not hide the merge from the fresh review that replaces
+// it, while a restart starts a new attempt whose rounds are not its own. Nil
+// when no conflict round merged since.
+func conflictMergeSinceTx(tx *sql.Tx, taskID int64) (*conflictMerge, error) {
+	var lastWork int64
+	if err := tx.QueryRow("SELECT COALESCE(MAX(id), 0) FROM jobs WHERE task_id = ? AND kind = 'work'", taskID).Scan(&lastWork); err != nil {
+		return nil, fmt.Errorf("read the latest work job of task %d: %w", taskID, err)
+	}
+	rows, err := tx.Query(`SELECT id, COALESCE(result, '') FROM jobs
+		WHERE task_id = ? AND kind = 'review' AND status = ? AND id > ? ORDER BY id DESC`, taskID, statusDone, lastWork)
+	if err != nil {
+		return nil, fmt.Errorf("list the reviews of task %d: %w", taskID, err)
+	}
+	since := lastWork
+	for rows.Next() {
+		var id int64
+		var result string
+		if err := rows.Scan(&id, &result); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("list the reviews of task %d: %w", taskID, err)
+		}
+		var stored storedResult
+		var v verdictBlock
+		if json.Unmarshal([]byte(result), &stored) != nil || json.Unmarshal([]byte(stored.Result), &v) != nil ||
+			(v.Verdict != verdictApprove && v.Verdict != verdictChanges) {
+			continue
+		}
+		since = id
+		break
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("list the reviews of task %d: %w", taskID, err)
+	}
+	return mergeSinceReviewTx(tx, taskID, since)
 }
 
 // resumedReview is the placement of a re-review.
@@ -102,6 +147,47 @@ type resumedReview struct {
 	agent   int64
 	harness string
 	since   string // the head the previous review judged
+	// merge is the conflict round merged into the branch since that
+	// review, nil when none was: the re-review then judges the whole
+	// change against its merged head (§7.1).
+	merge *conflictMerge
+}
+
+// conflictMerge is a conflict round's merge as the re-review names it
+// (§7.1): the head of the conflict ref the runner merged, and the paths
+// the merge left unmerged for the author, none for a clean merge.
+type conflictMerge struct {
+	head     string
+	unmerged []string
+}
+
+// mergeSinceReviewTx finds the conflict round merged into the task's
+// branch after the review job reviewID (§7.1): the newest done fix job of
+// round conflict_rounds above it whose result names a merged head. A
+// since-diff from that review's head would carry the target's own
+// changes, so the re-review judges against the merged head instead. Nil
+// when no conflict round ran since the review.
+func mergeSinceReviewTx(tx *sql.Tx, taskID, reviewID int64) (*conflictMerge, error) {
+	var head, result string
+	err := tx.QueryRow(`SELECT merged_head, COALESCE(result, '') FROM jobs
+		WHERE task_id = ? AND kind = 'fix' AND round = ? AND status = ? AND id > ?
+			AND COALESCE(merged_head, '') <> ''
+		ORDER BY id DESC LIMIT 1`, taskID, roundConflict, statusDone, reviewID).Scan(&head, &result)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read the conflict round of task %d since review %d: %w", taskID, reviewID, err)
+	}
+	m := &conflictMerge{head: head}
+	var stored storedResult
+	var fields struct {
+		MergeConflicts []string `json:"merge_conflicts"`
+	}
+	if json.Unmarshal([]byte(result), &stored) == nil && json.Unmarshal([]byte(stored.Result), &fields) == nil {
+		m.unmerged = fields.MergeConflicts
+	}
+	return m, nil
 }
 
 // resumedReviewTx decides whether the review that follows the author job
@@ -157,20 +243,30 @@ func (e *Engine) resumedReviewTx(tx *sql.Tx, job *jobRow, excludeFamily string, 
 	case !qualifies:
 		return nil, "the previous reviewer's agent no longer qualifies for this change", nil
 	}
-	return &resumedReview{agent: prior.agent, harness: harness, since: prior.head}, "", nil
+	merge, err := mergeSinceReviewTx(tx, job.TaskID, prior.id)
+	if err != nil {
+		return nil, "", err
+	}
+	return &resumedReview{agent: prior.agent, harness: harness, since: prior.head, merge: merge}, "", nil
 }
 
 // reReviewPrompt composes the re-review's prompt from the fix round's
-// result: its summary, and the check the runner ran on the round.
-func reReviewPrompt(wr workerResultFields, checkJSON, base, branch, since string) string {
-	return prompt.ComposeReReviewPrompt(wr.Summary, checkJSON, base, branch, since)
+// result: its summary, and the check the runner ran on the round. After a
+// conflict round it is the merged-head case (§7.1): the whole change
+// against the merged head, naming it and the merge's unmerged paths.
+func reReviewPrompt(wr workerResultFields, checkJSON, base, branch string, rr *resumedReview) string {
+	if rr.merge != nil {
+		return prompt.ComposeMergedReReviewPrompt(wr.Summary, checkJSON, base, branch, rr.merge.head, rr.merge.unmerged)
+	}
+	return prompt.ComposeReReviewPrompt(wr.Summary, checkJSON, base, branch, rr.since)
 }
 
 // freshReviewPromptTx is the prompt of a fresh review of the task as it
 // stands, with the meta the job records beside it: the one a retry or a
 // requeue of a re-review asks, since the re-review's own prompt is
 // meant for the session it resumes. It is composed as queueReviewTx
-// composes a first review's, from the task's latest work or fix job.
+// composes a first review's, from the task's latest work or fix job, and
+// names the conflict round's merged head the same way (§7.1).
 func freshReviewPromptTx(tx *sql.Tx, taskID int64) (string, string, error) {
 	var authorPrompt, checkJSON string
 	if err := tx.QueryRow(`SELECT prompt, COALESCE(check_result, '') FROM jobs
@@ -189,6 +285,13 @@ func freshReviewPromptTx(tx *sql.Tx, taskID int64) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
+	merge, err := conflictMergeSinceTx(tx, taskID)
+	if err != nil {
+		return "", "", err
+	}
+	if merge != nil {
+		guidance = append(guidance, prompt.WithConflictMerge(merge.head, merge.unmerged))
+	}
 	return prompt.ComposeReviewPrompt(spec, prompt.WorkerFeedback(authorPrompt), checkJSON, base, branch, guidance...), meta, nil
 }
 
@@ -205,13 +308,22 @@ func retryPromptTx(tx *sql.Tx, job *jobRow) (string, string, error) {
 }
 
 // reReviewLeaseTx reads what a re-review's lease needs from the store: the
-// session of the review it resumes and the head that review judged. Zero
-// values when the task has no such review — the lease then resumes
-// nothing.
+// session of the review it resumes and the head the runner's diff file
+// starts from — the head that review judged, or, when a conflict round
+// merged the land target into the branch since (§7.1), the merged head,
+// so the file holds the whole change against it. Zero values when the
+// task has no such review — the lease then resumes nothing.
 func reReviewLeaseTx(tx *sql.Tx, j *jobRow) (session, since string, err error) {
 	prior, err := priorChangesReviewTx(tx, j.TaskID)
 	if err != nil || prior == nil {
 		return "", "", err
+	}
+	merge, err := mergeSinceReviewTx(tx, j.TaskID, prior.id)
+	if err != nil {
+		return "", "", err
+	}
+	if merge != nil {
+		return prior.session, merge.head, nil
 	}
 	return prior.session, prior.head, nil
 }

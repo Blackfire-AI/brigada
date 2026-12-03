@@ -5,6 +5,10 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Conflict rounds: a landing that conflicts no longer parks its task straight away. The task goes back to its author for a fix round of its own budget — 2 per attempt, counted apart from the fix and review rounds — and before the worker runs, the runner merges the head of the published ref the squash was attempted on (the land target, or the waiting ref under the `ask` and `never` gates) into the task's branch, leaving the conflicts for the worker to resolve and stage; a clean merge is committed and published with no worker run. The check runs, and the review judges the whole change against the merged head the job records (`merged_head`, migration 0095, beside the grant's `conflict_ref`). A batch member that conflicts settles with its own `conflict` outcome (migration 0094) and starts its round the same way. A conflict once the rounds are spent, or one whose report names no ref, parks the task at `needs_foreman` as before, with no escalation step, and the foreman's way on is `task_restart` (issue #291).
+
 ### Fixed
 
 - An opencode model that does not offer the variant a job's effort maps to (`low` maps to `minimal`) refused the run with "Variant unavailable", and the failure spent a task restart and counted against the agent, which kept failing every such job. The runner now runs the job again at once without the variant, at the model's default effort (issue #284).

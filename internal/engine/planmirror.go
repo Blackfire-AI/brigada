@@ -302,7 +302,8 @@ func readPlanSnapshotTx(tx *sql.Tx, planID int64) (planSnapshot, error) {
 	}
 
 	// Rounds are counted as the cap counts them (roundCapReached): the fix
-	// jobs that spent a round since the task's latest restart. The open
+	// jobs that spent a fix or review round since the task's latest
+	// restart, conflict rounds left out (§7.1). The open
 	// question is the latest task_needs_help of a task still parked, with
 	// no answer or restart after it.
 	rows, err := tx.Query(`SELECT t.id, t.name, t.title, t.class, t.state, COALESCE(t.branch, ''),

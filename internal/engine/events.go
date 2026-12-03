@@ -54,6 +54,7 @@ const (
 	evTaskDone                = "task_done"                  // the task is finished (§6.1)
 	evTaskCheckFailed         = "task_check_failed"          // the check failed; a fix round answers it, or the task waits for the foreman (§3)
 	evTaskFixRound            = "task_fix_round"             // a fix round is queued on the author's session (§3)
+	evTaskConflictRound       = "task_conflict_round"        // a land conflict queued a conflict round on the author's session; wakes no one (§7.1)
 	evTaskFixRetry            = "task_fix_retry"             // a fix round's transient CLI failure was retried, on the author's session or another agent (§3)
 	evTaskInfraRetry          = "task_infra_retry"           // a work, fix or review job's infrastructure failure was requeued on the infra backoff; no round, restart or wake is spent (§5.1)
 	evTaskPublishRetry        = "task_publish_retry"         // a work or fix job's publish failure was requeued once, leasable at once; no round, restart or wake is spent (§5.4)
@@ -204,9 +205,12 @@ type eventPayload struct {
 	ToolGrants []string `json:"tool_grants,omitempty"`
 	Classes    []string `json:"classes,omitempty"`
 	Paths      []string `json:"paths,omitempty"`
-	Agent      int64    `json:"agent,omitempty"`
-	Score      float64  `json:"score,omitempty"`
-	Pick       string   `json:"pick,omitempty"`
+	// Ref is the published ref a conflict round merges (§7.1): the land
+	// target, or the waiting ref, its landing's squash conflicted on.
+	Ref   string  `json:"ref,omitempty"`
+	Agent int64   `json:"agent,omitempty"`
+	Score float64 `json:"score,omitempty"`
+	Pick  string  `json:"pick,omitempty"`
 	// Placement is how a review job's picked reviewer relates to its
 	// author (issue #126): cross_family, same_family, same_agent — or
 	// unknown when the author's family is not known. Computed at the

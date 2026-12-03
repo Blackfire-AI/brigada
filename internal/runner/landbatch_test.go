@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -101,11 +102,12 @@ func commitCount(t *testing.T, remote, ref string) string {
 	return strings.TrimSpace(git(t, "", "--git-dir", strings.TrimPrefix(remote, "file://"), "rev-list", "--count", ref))
 }
 
-// TestLandBatchMiddleConflictParksAlone: the middle member's diff
-// conflicts with the target, so it parks alone with its files, its
-// dependent in the batch drops to wait, and the independent members land
-// in one push, each its own commit in batch order.
-func TestLandBatchMiddleConflictParksAlone(t *testing.T) {
+// TestLandBatchMiddleConflictAlone: the middle member's diff conflicts
+// with the target, so it reports the outcome conflict alone with its
+// files and the published ref its squash was attempted on, its dependent
+// in the batch drops to wait, and the independent members land in one
+// push, each its own commit in batch order.
+func TestLandBatchMiddleConflictAlone(t *testing.T) {
 	remote := newRemote(t)
 	a := batchMember(t, remote, 1, "main", nil, map[string]string{"a.txt": "a\n"})
 	b := batchMember(t, remote, 2, "main", nil, map[string]string{"README.md": "# b's seed\n"})
@@ -119,9 +121,12 @@ func TestLandBatchMiddleConflictParksAlone(t *testing.T) {
 	if errMsg != "" {
 		t.Fatalf("the batch stopped: %s", errMsg)
 	}
-	wantOutcomes(t, settled, members, "1:landed", "2:parked", "3:dropped", "4:landed")
+	wantOutcomes(t, settled, members, "1:landed", "2:conflict", "3:dropped", "4:landed")
 	if files := settled[2].Record.ConflictFiles; len(files) != 1 || files[0] != "README.md" {
 		t.Errorf("the conflict's files = %v, want README.md", files)
+	}
+	if ref := settled[2].Record.ConflictRef; ref != "main" {
+		t.Errorf("the conflict's ref = %q, want the land target main", ref)
 	}
 	if settled[3].BlockedBy != 2 || settled[3].Record != nil {
 		t.Errorf("the dependent = %+v, want dropped behind task 2 with nothing recorded", settled[3])
@@ -246,7 +251,7 @@ func TestLandBatchEnvironmentFailureStopsTheBatch(t *testing.T) {
 	if !strings.Contains(strings.ToLower(errMsg), "could not read from remote repository") {
 		t.Errorf("the batch error = %q, want git's transport failure", errMsg)
 	}
-	wantOutcomes(t, settled, members, "1:parked", "2:dropped", "3:-")
+	wantOutcomes(t, settled, members, "1:conflict", "2:dropped", "3:-")
 }
 
 // TestLandBatchLostRunnerResumes: a runner lost before its push leaves
@@ -475,15 +480,32 @@ func batchLoop(r *jobRun, dir string) (map[int64]landMemberJSON, string, string)
 	return settled, errMsg, kind
 }
 
-// capturingClient answers every call ok and keeps each request body.
-func capturingClient(bodies *[]string) *api.Client {
+// bodyRecorder answers every call ok and keeps each request body. A whole
+// job heartbeats from its own goroutine while it completes, so the appends
+// are guarded and every reader takes a copy under the same mutex.
+type bodyRecorder struct {
+	mu   sync.Mutex
+	list []string
+}
+
+// client is the capturing client for the calls made through it.
+func (rec *bodyRecorder) client() *api.Client {
 	return api.NewClientWithHTTPClient(&http.Client{Transport: usageTransport(func(req *http.Request) (*http.Response, error) {
 		if req.Body != nil {
 			b, _ := io.ReadAll(req.Body)
-			*bodies = append(*bodies, string(b))
+			rec.mu.Lock()
+			rec.list = append(rec.list, string(b))
+			rec.mu.Unlock()
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"answer":"ok"}`)), Header: make(http.Header)}, nil
 	})}, "test-token")
+}
+
+// bodies is a copy of the request bodies recorded so far.
+func (rec *bodyRecorder) bodies() []string {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return slices.Clone(rec.list)
 }
 
 // TestLandBatchMixedGateHoldsOnlyTheUnreleased (§7.1 "Deciding a batch
@@ -544,12 +566,13 @@ func TestLandBatchMixedGateHoldsOnlyTheUnreleased(t *testing.T) {
 	// No gate released: the command's hold is the batch's, the job done.
 	a.SkipLandReady, b.SkipLandReady, c.SkipLandReady = false, false, false
 	r3, dir3 := batchRun(t, remote, engine.GateAuto, "", a, b, c)
-	var bodies []string
-	r3.client = capturingClient(&bodies)
+	var rec bodyRecorder
+	r3.client = rec.client()
 	r3.grant.LandReady, r3.cfg.CheckTimeout = ".brigada/land-ready.sh", 30*time.Second
 	if r3.runLandBatchReady(context.Background(), dir3, map[int64]landMemberJSON{}) {
 		t.Fatal("an unreleased batch's gate let it go on; want the batch held")
 	}
+	bodies := rec.bodies()
 	if !slices.ContainsFunc(bodies, func(s string) bool { return strings.Contains(s, `"outcome":"held"`) }) {
 		t.Errorf("completions %q, want the batch's held outcome", bodies)
 	}
@@ -563,8 +586,8 @@ func TestLandRecheckLandsNothing(t *testing.T) {
 	remote := landReadyRemote(t, "exit 0\n")
 	a := batchMember(t, remote, 1, "main", nil, map[string]string{"a.txt": "a\n"})
 	r, _ := batchRun(t, remote, engine.GateAuto, "", a)
-	var bodies []string
-	r.client = capturingClient(&bodies)
+	var rec bodyRecorder
+	r.client = rec.client()
 	r.grant.LandBatch, r.grant.LandMembers = false, nil
 	r.grant.Branch, r.grant.BaseRef, r.grant.ApprovedHead, r.grant.LandMessage = a.Branch, a.BaseRef, a.ApprovedHead, a.Message
 	r.grant.LandReady, r.grant.LandRecheck = ".brigada/land-ready.sh", true
@@ -574,8 +597,8 @@ func TestLandRecheckLandsNothing(t *testing.T) {
 	if got := remoteBranchCommit(t, remote, "main"); got != before {
 		t.Errorf("main moved to %s on a re-check, want %s: a re-check lands nothing", got, before)
 	}
-	if !slices.ContainsFunc(bodies, func(s string) bool { return strings.Contains(s, `"outcome":"ready"`) }) {
-		t.Errorf("completions %q, want the ready outcome", bodies)
+	if !slices.ContainsFunc(rec.bodies(), func(s string) bool { return strings.Contains(s, `"outcome":"ready"`) }) {
+		t.Errorf("completions %q, want the ready outcome", rec.bodies())
 	}
 }
 
@@ -591,19 +614,19 @@ func TestLandBatchReportsProgress(t *testing.T) {
 	pushToMain(t, remote, "README.md", "# another engineer's seed\n")
 	members := []engine.LandMember{a, b, c, d}
 	r, dir := batchRun(t, remote, engine.GateAuto, "", members...)
-	var bodies []string
-	r.client = capturingClient(&bodies)
+	var rec bodyRecorder
+	r.client = rec.client()
 	if _, errMsg, _ := batchLoop(r, dir); errMsg != "" {
 		t.Fatalf("the batch stopped: %s", errMsg)
 	}
 	var progress []string
-	for _, b := range bodies {
+	for _, b := range rec.bodies() {
 		if strings.Contains(b, `"members":[`) && !strings.Contains(b, `"result"`) {
 			progress = append(progress, b)
 		}
 	}
 	joined := strings.Join(progress, "\n")
-	for _, want := range []string{`"task_id":2,"outcome":"parked"`, `"task_id":3,"outcome":"dropped","blocked_by":2`,
+	for _, want := range []string{`"task_id":2,"outcome":"conflict"`, `"task_id":3,"outcome":"dropped","blocked_by":2`,
 		`"intent":"target","position":1`, `"intent":"target","position":2`} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("progress reports %s lack %s", joined, want)

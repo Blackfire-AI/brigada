@@ -123,6 +123,25 @@ func taskRunningTx(tx *sql.Tx, j *jobRow, now time.Time) error {
 	return err
 }
 
+// taskConflictRoundTx takes a done task back to running for its conflict
+// round (§6.1, §7.1): the one edge from done into the work cycle, taken
+// by the land rule's conflict. The task keeps its attempt, its branch and
+// its history; the round's fix job goes on to reviewing and done as any
+// fix round does.
+func taskConflictRoundTx(tx *sql.Tx, taskID int64, now time.Time) error {
+	res, err := tx.Exec(`UPDATE tasks SET state = ?, updated_at = ? WHERE id = ? AND state = ?`,
+		taskRunning, fmtTime(now), taskID, taskDone)
+	if err != nil {
+		return fmt.Errorf("return task %d to running for its conflict round: %w", taskID, err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("return task %d to running for its conflict round: %w", taskID, err)
+	} else if n == 0 {
+		return fmt.Errorf("return task %d to running for its conflict round: the task is not done", taskID)
+	}
+	return nil
+}
+
 // taskAfterCompletionTx moves a task's state after one of its jobs
 // completed (§3, §6.1, §7), inside the completion's own transaction:
 //
@@ -226,6 +245,19 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 		if _, err := tx.Exec(`UPDATE tasks SET branch = ?, updated_at = ? WHERE id = ?`,
 			job.Branch, fmtTime(now), job.TaskID); err != nil {
 			return fmt.Errorf("record the branch of task %d: %w", job.TaskID, err)
+		}
+	}
+	// A conflict round's result names the head of the conflict ref the
+	// runner merged (§7.1): kept on the job, so the review after the
+	// round can name the merged head it judges against.
+	if job.ConflictRef != "" {
+		var mh struct {
+			MergedHead string `json:"merged_head"`
+		}
+		if json.Unmarshal([]byte(c.Result), &mh) == nil && mh.MergedHead != "" {
+			if _, err := tx.Exec(`UPDATE jobs SET merged_head = ? WHERE id = ?`, mh.MergedHead, job.ID); err != nil {
+				return fmt.Errorf("record the merged head of job %d: %w", job.ID, err)
+			}
 		}
 	}
 	// The task's real changed paths (§6.3, §7.1) follow the work that
@@ -1232,6 +1264,18 @@ func (e *Engine) queueReviewTx(tx *sql.Tx, job *jobRow, wr workerResultFields, c
 	if err != nil {
 		return err
 	}
+	// A fresh review of a branch a conflict round merged into (§7.1) names
+	// the merged head and the merge's unmerged paths, as the merged
+	// re-review it stands in for would have; a re-review says it itself.
+	if resumed == nil {
+		merge, err := conflictMergeSinceTx(tx, job.TaskID)
+		if err != nil {
+			return err
+		}
+		if merge != nil {
+			reviewGuidance = append(reviewGuidance, prompt.WithConflictMerge(merge.head, merge.unmerged))
+		}
+	}
 	// The one-live-job-per-key rule is free here: the work job went
 	// terminal earlier in this completion's transaction. A review spends
 	// none of the task's rounds (§7 caps the review loop's fix rounds,
@@ -1250,7 +1294,7 @@ func (e *Engine) queueReviewTx(tx *sql.Tx, job *jobRow, wr workerResultFields, c
 		// The reviewer's session holds the spec, the findings and the
 		// diff it read: the prompt says what changed since (§7).
 		params.Mode = ModeSession
-		params.Prompt = reReviewPrompt(wr, checkJSON, base, branch, resumed.since)
+		params.Prompt = reReviewPrompt(wr, checkJSON, base, branch, resumed)
 		params.PromptMeta = marshalPromptMeta(promptMeta{Template: prompt.ReReviewTemplateVersion})
 		params.Harness, params.RequireAgent = resumed.harness, resumed.agent
 	}

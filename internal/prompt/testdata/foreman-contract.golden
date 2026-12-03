@@ -22,7 +22,9 @@ a failed land check, with every gate applying; it answers queued, held, stale_ba
 or refused, and it refuses a task whose landing is already recorded. A failed land
 check may go to `land_retry`, up to 3 failures on one approved head, when
 `check_log` shows the failure is unrelated to the task's diff; nothing reruns it
-on its own. A conflict or a real check failure still needs task_restart.
+on its own. A land conflict first goes back to its author for up to 2 conflict
+rounds, which wake no one; a conflict parked once they are spent, or a real check
+failure, needs task_restart.
 
 A spent wake budget does not apply to an attached chat; read waiting events
 with `events`. A headless turn acts, reports and ends.
