@@ -55,7 +55,7 @@ tasks:
     base: "prompts"
     continue: "prompts"
     effort: medium
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 331
@@ -67,6 +67,6 @@ tasks:
     continue: "engine"
     tier: heavy
     effort: medium
-    state: reviewing
+    state: done
     branch: "brigada/task-331"
     rounds: 0
