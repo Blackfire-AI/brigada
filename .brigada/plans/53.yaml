@@ -5,9 +5,9 @@
 plan: 53
 title: "runner: treat .forgejo and .gitea CI directories as benign"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: done
 created: 2026-12-03T05:50:20.349910182Z
-updated: 2026-12-03T05:50:43.962071673Z
+updated: 2026-12-03T05:57:10.032825036Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
