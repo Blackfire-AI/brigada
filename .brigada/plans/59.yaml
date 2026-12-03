@@ -33,7 +33,7 @@ tasks:
     tier: light
     effort: medium
     skills: ["bugfix"]
-    state: running
+    state: reviewing
     branch: "brigada/task-333"
     rounds: 1
   - id: 334
