@@ -44,7 +44,7 @@ tasks:
     continue: "runner"
     tier: heavy
     effort: medium
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 330
