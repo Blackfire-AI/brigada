@@ -1,10 +1,10 @@
 # 14. Retro: learning from the record
 
-The outcome record (§8) teaches brigada which agent to give a task. A **retro** teaches the project's own texts: it reads the record of the tasks that went badly and changes the role instructions (§5.9) and the task skills (§5.10), so the next worker, reviewer, foreman and plan reviewer are told what the last ones had to find out. It is an ordinary task with a prompt of its own: checked, reviewed by another family (§7), landed (§7.1) and held by the same gates and rules (§6.3).
+The outcome record (§8) teaches brigada which agent to give a task. A **retro** teaches the project's own texts: it reads the record of the tasks that went badly and changes the role instructions (§5.9) and the task skills (§5.10), so the next worker, reviewer, foreman and plan reviewer are told what the last ones had to find out. It is an `implement` task (§6.1) with the `retro` field set and a prompt of its own, so everything the class carries applies to it unchanged: fix rounds, the review, the landing and its batch, the dependency and `wait_landed` barriers and `land_retry`. It is checked, reviewed by another family (§7), landed (§7.1) and held by the same gates and rules (§6.3).
 
 The split is principle §1.1's. The engine selects the tasks and enforces what a retro may touch; the foreman decides whether one runs; a worker writes the change; a reviewer judges it against the same evidence.
 
-**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` class, no retro prompt, check or application, no table, and no caller on `task_restarted` (§9). The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §5.10, §6.1, §6.3, §7, §8, §9, §10, §11, §12.2, §12.3, §13.1, §16, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
+**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` task field, no retro prompt, check or application, no table, and no caller on `task_restarted` (§9). The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §5.10, §6.1, §6.3, §7, §8, §9, §10, §11, §12.2, §12.3, §13.1, §16, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
 
 ## 14.1 Flagged tasks and the offer
 
@@ -24,13 +24,13 @@ A failure that is not the work's flags nothing: a transient error, a quota limit
 
 Counting says where the trouble was; only the text says why. The flags therefore select what is read and are shown to nobody as a view of their own.
 
-**The cursor.** Each project keeps a retro cursor in the order tasks settled. Tasks at or before it have been offered and are never offered again.
+**The cursor.** Each project keeps a retro cursor in the order tasks settled. Tasks at or before it have been given to a retro and are never offered again.
 
-**The offer.** When a plan closes, the engine counts the flagged tasks after the cursor. When the count reaches `retro_min_tasks` (§6.3), no retro task is open and the foreman can be woken (§4.3, §4.4), it records a `retro_offered` event and wakes the foreman with it, in the wake that plan's close causes. The offer holds the oldest flagged tasks after the cursor, at most 12, and moves the cursor to the last of them; the rest wait for the next offer. The event gives one line per task: id, title, skills and flags. With `retro_min_tasks` at 0, the default, nothing is counted and no offer is made. When the foreman is limited or out of budget no offer is made and the cursor stays, so the next plan's close counts again.
+**The offer.** When a plan closes, the engine counts the flagged tasks after the cursor. When the count reaches `retro_min_tasks` (§6.3), no retro task is open and the foreman can be woken (§4.3, §4.4), it records a `retro_offered` event and wakes the foreman with it, in the wake that plan's close causes. The offer holds the oldest flagged tasks after the cursor, at most 12; the rest wait for the next offer. The event gives one line per task: id, title, skills and flags. With `retro_min_tasks` at 0, the default, nothing is counted and no offer is made. When the foreman is limited or out of budget no offer is made and the cursor stays, so the next plan's close counts again.
 
 A retro plan's own close counts like any other, so a backlog larger than one offer is worked off one retro after another, each built on the texts the one before it landed.
 
-**The foreman decides.** It answers an offer with `plan_create` holding one task of class `retro` (§6.1), or does nothing. The engine binds a retro task to the open offer. `plan_create` refuses one when no offer is open, when the offer already has a task, and when the task names a check, deps, skills, extra repositories or tool grants or shares its plan with another task; `plan_amend` never adds one. The spec is the foreman's own words on what to look at; it never needs to repeat the evidence. An offer no task was bound to lapses when the next plan closes (`retro_lapsed`).
+**The foreman decides.** It answers an offer with `plan_create` holding one task with `retro` set (§6.1), or does nothing. The engine binds a retro task to the open offer and moves the cursor to the offer's last task then, whatever becomes of the retro. `plan_create` refuses one when no offer is open, when the offer already has a task, and when the task names a check, deps, skills, extra repositories or tool grants or shares its plan with another task; `plan_amend` never adds one. The spec is the foreman's own words on what to look at; it never needs to repeat the evidence. An offer no task was bound to lapses when the next plan closes (`retro_lapsed`) and leaves the cursor where it was, so its tasks are counted again at that close and no evidence is lost to an unanswered offer.
 
 ## 14.2 The retro's prompts
 
@@ -47,7 +47,7 @@ A task's share is bounded at 6144 bytes and a cut is marked in place; the tasks'
 
 After the tasks come the effect lines: for each of the last three applied retros, its commit, the texts it changed, and the counts of settled tasks and of flagged ones among the tasks created between it and the retro after it (or now). Each effect line is bounded at 512 bytes, its list of texts cut with a marker. They let a retro see whether an earlier rule helped.
 
-**No role text, no skills.** A retro's work, fix and review prompts carry none of the project's role texts and no skill as instructions (§5.9, §5.10): those are what the retro changes, and its worker and reviewer read them as files in the checkout. The per-prompt bounds of §5.9 therefore have nothing to count in a retro's prompt.
+**No role text, no skills.** A retro's work, fix and review prompts carry none of the project's role texts and no skill as instructions (§5.9, §5.10): those are what the retro changes, and its worker and reviewer read them as files in the checkout. The per-prompt bounds of §5.9 therefore have nothing to count in a retro's prompt, whose bound is the evidence's own, below.
 
 **The worker's contract** is a template in the binary (`internal/prompt`), like every contract (§5.9), and no file changes it:
 
@@ -64,15 +64,15 @@ After the tasks come the effect lines: for each of the last three applied retros
 
 ## 14.3 What the engine enforces
 
-**The listed files** are the engine's to name, never the worker's or the foreman's: the role files of the project's stored `instructions` map, less a role under a local override, and `<skills_dir>/*/SKILL.md`. A skill's `scripts/` and `references/` (§5.10) are not listed: a retro writes procedure, never something a worker runs, so a skill it adds is its `SKILL.md` alone and a rule it writes may point only at a script that already exists. The lease grant of a retro's work and fix jobs carries the list, and so does a retro member's entry in the land grant (§12.3).
+**The listed files** are the engine's to name, never the worker's or the foreman's: the role files of the project's stored `instructions` map, less a role under a local override, and the pattern `<skills_dir>/*/SKILL.md`, matched as a pattern and not against the skills the store holds, so a new skill's file is listed. A skill's `scripts/` and `references/` (§5.10) are not listed: a retro writes procedure, never something a worker runs, so a skill it adds is its `SKILL.md` alone and a rule it writes may point only at a script that already exists. The lease grant of a retro's work and fix jobs carries the list, and so does a retro member's entry in the land grant (§12.3).
 
 **Scope check.** Before the project's check, the runner runs the retro's own on a retro work or fix job (§5.5): every path the branch changes against its base is a listed file; each role text and each `SKILL.md` passes the import's validation (§5.9, §5.10: the byte bounds, UTF-8, no NUL, the skill's frontmatter). A failure is a failed check whose output names the path and the rule, and takes the ordinary fix round (§3). A retro task names no check (§14.1), so its check is the project's `default_check` and `check_command` never holds a retro.
 
 **At the landing** the land job runs the path part again on the squashed commit and refuses a member that fails it: the member's outcome is `parked` (§12.3) with the paths named, nothing of it lands, and `task_land_failed` goes to the foreman (§7.1). `.brigada/project.yaml`, and with it `default_check`, the gates and the rules, is never a listed file: a retro cannot change what decides whether work is good.
 
-**Gates and rules.** The class rule holds a retro plan at the plan gate until the project lists `retro` in `approval_classes` (§6.3); `approval_protected_paths` and the land and push gates apply as written. A project that wants to read every retro before it lands lists its role files and `skills_dir` in `approval_protected_paths`, which a retro's diff trips by construction, or sets `gate_land: ask`.
+**Gates and rules.** A retro is an `implement` task, so the class rule never holds it; `retro_min_tasks` is the project's yes to retros. `approval_protected_paths` and the plan, land and push gates apply as written. A project that wants to read every retro before it lands lists its role files and `skills_dir` in `approval_protected_paths`, which a retro's diff trips by construction, or sets `gate_land: ask`.
 
-**Placement and outcomes.** A retro's jobs are placed and scored as an `implement` task's are (§8): for eligibility, ranking and tiers the class asked of an agent is `implement` for its work and fix jobs and `review` for its reviews, so an agent need not offer a class named `retro`; their outcomes are kept out of the outcome record, whose classes they would distort.
+**Placement and outcomes.** A retro's jobs are placed and scored as an `implement` task's are (§8): its class is `implement`; their outcomes are kept out of the outcome record, whose classes they would distort.
 
 ## 14.4 Applying a landed retro
 
