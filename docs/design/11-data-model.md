@@ -16,7 +16,7 @@
 - `agents` (runner, adapter, harness, model, family, account, quota_scope, classes, permission, health, cooling until)
 - `outcomes` (per project, agent, class and skill count: attempts and successes, the quality history of §8; a retro's jobs are designed to record none, §14.3)
 - `class_cooldown` (per agent and class, added by migration 0082: the consecutive contract-failure streak, the cooldown expiry and the backoff step of the class-scoped reliability cooldown (§8); a substantive verdict resets the row, and `agents.cooling_until` stays the quota-scope clock)
-- retro offers (designed, not built, so no migration yet, §14: one row per offer: project, the offered tasks with their flags, the bound retro task or the lapse, and the applied commit; the retro cursor is kept per project beside them, set when an offer is bound and by a recovery; the evidence is no row of its own, composed from events and messages into each job's prompt, §14.1, §14.2)
+- retro offers (designed, not built, so no migration yet, §14: one row per offer: project, the offered tasks with their flags, the bound retro task or the lapse, and the applied commit; the retro cursor is kept per project beside them, set when an offer is bound, and by a recovery that had no snapshot; the evidence is no row of its own, composed from events and messages into each job's prompt, §14.1, §14.2)
 - `events` (append-only)
 - `messages`
 - `questions`
