@@ -28,8 +28,8 @@ import (
 var ErrLandProgressRefused = errors.New("land progress refused")
 
 // landProgressEntry is one member's progress as the runner reports it:
-// a settled outcome — parked or dropped, with its member result — or the
-// pre-push intent.
+// a settled outcome — parked, conflict or dropped, with its member result
+// — or the pre-push intent.
 type landProgressEntry struct {
 	landMemberResult
 	ApprovedHead string `json:"approved_head,omitempty"`
@@ -42,7 +42,7 @@ type landProgressEntry struct {
 
 // landProgress is one member's stored progress.
 type landProgress struct {
-	outcome string           // 'parked', 'dropped' or '' while unsettled
+	outcome string           // 'parked', 'conflict', 'dropped' or '' while unsettled
 	result  landMemberResult // the settled outcome as reported
 	intent  string           // 'target', 'waiting' or '' before the push
 	// approvedHead is the head the member's pre-push attempt squashed —
@@ -104,7 +104,7 @@ func (e *Engine) landProgressTx(tx *sql.Tx, owner, jobID int64, leaseID string, 
 			return "", fmt.Errorf("%w: land batch %d reports progress for task %d, which it does not own", ErrLandProgressRefused, job.ID, p.TaskID)
 		}
 		switch {
-		case p.Outcome == landMemberParked || p.Outcome == landMemberDropped:
+		case p.Outcome == landMemberParked || p.Outcome == landMemberConflict || p.Outcome == landMemberDropped:
 			b, err := json.Marshal(p.landMemberResult)
 			if err != nil {
 				return "", fmt.Errorf("encode the progress of task %d: %w", p.TaskID, err)
@@ -129,7 +129,7 @@ func (e *Engine) landProgressTx(tx *sql.Tx, owner, jobID int64, leaseID string, 
 				return "", fmt.Errorf("record the publication intent of task %d in land batch %d: %w", p.TaskID, job.ID, err)
 			}
 		default:
-			return "", fmt.Errorf("%w: land batch %d reports task %d with outcome %q and intent %q: want parked, dropped or a publication intent",
+			return "", fmt.Errorf("%w: land batch %d reports task %d with outcome %q and intent %q: want parked, conflict, dropped or a publication intent",
 				ErrLandProgressRefused, job.ID, p.TaskID, p.Outcome, p.Intent)
 		}
 	}
@@ -170,7 +170,7 @@ func landBatchProgressTx(tx *sql.Tx, job int64) (map[int64]landProgress, error) 
 func (e *Engine) settleUnreportedTx(tx *sql.Tx, mj *jobRow, prog map[int64]landProgress, c Completion, now time.Time) (requeued bool, err error) {
 	p, ok := prog[mj.TaskID]
 	switch {
-	case ok && p.outcome == landMemberParked:
+	case ok && (p.outcome == landMemberParked || p.outcome == landMemberConflict):
 		return false, e.landMemberOutcomeTx(tx, mj, p.result, nil, now)
 	case ok && p.outcome == landMemberDropped:
 		return true, nil // waits, done, for its dependency's landing (§6.3)

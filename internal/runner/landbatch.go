@@ -38,6 +38,10 @@ const (
 	landMemberLanded  = "landed"
 	landMemberParked  = "parked"
 	landMemberDropped = "dropped"
+	// landMemberConflict is a squash conflict (§7.1 conflict rounds): the
+	// member's own files and the published ref its squash was attempted on,
+	// for the engine to send to its conflict round.
+	landMemberConflict = "conflict"
 	// A mixed batch's gate answer for a member subject to it (§7.1
 	// "Deciding a batch hold").
 	landMemberHeld     = engine.OutcomeLandHeld
@@ -449,8 +453,18 @@ func (r *jobRun) landBatchAttempt(ctx context.Context, dir string, settled map[i
 			continue
 		}
 		if conflict != nil {
-			settled[m.TaskID] = landMemberJSON{TaskID: m.TaskID, Outcome: landMemberParked,
-				Record: &landRecordJSON{TargetBranch: target, Commit: last, ConflictFiles: conflict}}
+			// A squash conflict settles the member alone with the outcome
+			// conflict (§7.1): its files and the published ref the batch
+			// lands on — the target, or the waiting stack under ask and
+			// never — for its conflict round. A mid-stack head is a local
+			// commit that never leaves the clone, so the round names the
+			// ref, not a commit.
+			ref := target
+			if onto == wait {
+				ref = wait
+			}
+			settled[m.TaskID] = landMemberJSON{TaskID: m.TaskID, Outcome: landMemberConflict,
+				Record: &landRecordJSON{TargetBranch: target, Commit: last, ConflictFiles: conflict, ConflictRef: ref}}
 			r.reportLandProgress(ctx, settled[m.TaskID])
 			r.landResetTo(ctx, dir, last)
 			continue

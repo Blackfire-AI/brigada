@@ -87,6 +87,13 @@ type workspace struct {
 	// base could not be read, and the guard does not ask.
 	baseRef    string
 	baseCommit string
+	// conflictHead is the head of the grant's conflict ref the runner
+	// merged into the worktree before the worker (§7.1 conflict rounds);
+	// "" when the job is no conflict round. conflictClean is whether that
+	// merge left no unmerged path: the runner committed the two-parent
+	// merge itself and no worker runs.
+	conflictHead  string
+	conflictClean bool
 }
 
 // prepareWorkspace materializes the workspace for a leased job (§5.1):
@@ -213,6 +220,16 @@ func prepareWorkspace(ctx context.Context, cfg *Config, grant *api.JobGrant) (*w
 	if leaseFromStart {
 		w.leaseSHA = w.base // the head the worktree really started from
 	}
+	// A conflict round (§7.1) merges the published ref its landing
+	// conflicted on into the worktree before the worker starts, leaving
+	// the conflicts in place for the worker to resolve and stage. A clean
+	// merge is committed here and runs no worker at all.
+	if isFixJob(grant) && grant.ConflictRef != "" {
+		if err := w.mergeConflictRef(ctx, cfg, grant); err != nil {
+			w.discardLocked(ctx)
+			return nil, err
+		}
+	}
 	named := baseRef
 	if grant.SeedBranch != "" && start == grant.SeedBranch {
 		named = start // the seeded attempt is told the branch it carries on
@@ -298,6 +315,77 @@ const landWaitPrefix = "refs/brigada/land/"
 // itself when it is not a waiting ref.
 func landTargetOf(ref string) string {
 	return strings.TrimPrefix(ref, landWaitPrefix)
+}
+
+// mergeConflictRef performs a conflict round's pre-worker merge (§7.1):
+// it fetches the published ref the landing's squash conflicted on and
+// merges its head into the worktree's branch, no commit, honouring the
+// worktree's committed .gitattributes as the squash does — a merge=union
+// file takes both sides' additions instead of conflicting. Conflicts are
+// left in place, unstaged, for the worker to resolve and stage; the
+// runner stages nothing. A merge that leaves no unmerged path is
+// committed here as the two-parent merge git records, and the job runs
+// no worker (conflictClean): it goes straight to its check. The merged
+// head is kept for the job's result.
+func (w *workspace) mergeConflictRef(ctx context.Context, cfg *Config, grant *api.JobGrant) error {
+	ref := grant.ConflictRef
+	if strings.HasPrefix(ref, landWaitPrefix) {
+		holds, err := w.remoteRefHeld(ctx, ref)
+		if err != nil {
+			return &infraError{err}
+		}
+		if holds {
+			if out, err := w.git(ctx, "--git-dir", w.mirror, "fetch", "origin", "+"+ref+":"+ref); err != nil {
+				return &infraError{fmt.Errorf("fetch the ref %s from %s: %w", ref, redactURL(w.repoURL), trimCmdError(out, err))}
+			}
+		} else {
+			// The waiting landings were pushed: the target holds them now,
+			// and it is what the landing will squash onto (§7.1), as a
+			// waiting base falls back to the target.
+			target := landTargetOf(ref)
+			if cfg != nil && cfg.Log != nil {
+				cfg.Log.WarnContext(ctx, "conflict ref is gone from the remote (its landings were pushed?); merging the land target branch",
+					"job_id", grant.JobID, "task_id", grant.TaskID, "conflict_ref", ref, "target_branch", target)
+			}
+			ref = "refs/heads/" + target
+		}
+	} else {
+		ref = "refs/heads/" + ref
+	}
+	out, err := w.git(ctx, "-C", w.dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	if err != nil {
+		return fmt.Errorf("read the conflict ref %s: %w", grant.ConflictRef, trimCmdError(out, err))
+	}
+	head := strings.TrimSpace(string(out))
+	w.conflictHead = head
+	if out, err := w.git(ctx, "-C", w.dir, "merge", "--no-commit", "--no-ff", head); err != nil {
+		unmerged, uerr := w.unmergedPaths(ctx)
+		if uerr != nil {
+			return uerr
+		}
+		if len(unmerged) > 0 {
+			return nil // the conflicts are the worker's to resolve (§7.1)
+		}
+		return fmt.Errorf("merge %s (%s) into %s: %w", grant.ConflictRef, head, w.branch, trimCmdError(out, err))
+	}
+	// A clean merge is committed and published with no worker run (§7.1).
+	// An already-up-to-date branch merges nothing and commits nothing; the
+	// job still goes straight to its check.
+	merging, err := w.merging(ctx)
+	if err != nil {
+		return err
+	}
+	if merging {
+		msg := fmt.Sprintf("brigada runner: merge %s into %s", grant.ConflictRef, w.branch)
+		if out, err := w.git(ctx, "-C", w.dir, "commit", "-m", msg); err != nil {
+			return fmt.Errorf("commit the clean merge of %s: %w", grant.ConflictRef, trimCmdError(out, err))
+		}
+		if out, err := w.git(ctx, "-C", w.dir, "rev-parse", "HEAD"); err == nil {
+			w.base = strings.TrimSpace(string(out)) // the merge is the job's start head
+		}
+	}
+	w.conflictClean = true
+	return nil
 }
 
 // remoteRefHeld reports whether the remote holds exactly ref: false when

@@ -68,6 +68,11 @@ type WorkerResult struct {
 	// a later re-review can ask for the fix round's diff alone. The
 	// runner sets it; a worker's own block never carries it.
 	Head string `json:"head,omitempty"`
+	// MergedHead is the head of the conflict ref the runner merged into
+	// the worktree before the worker (§7.1 conflict rounds): the head the
+	// review judges the whole change against. The runner sets it; a
+	// worker's own block never carries it.
+	MergedHead string `json:"merged_head,omitempty"`
 	// ChangedPaths is the task's real changed paths, base...branch
 	// (§6.3, §7.1): what the land gate's protected-path rule matches,
 	// recorded with the work job's result. The runner sets it; a

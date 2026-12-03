@@ -417,8 +417,12 @@ type LandMember struct {
 // The outcomes a batch completion reports per member (§12.3).
 const (
 	landMemberLanded  = "landed"  // published: the record carries its own commit and push state
-	landMemberParked  = "parked"  // its own content failure: conflict, failed check, moved head, rejected push
+	landMemberParked  = "parked"  // its own content failure: failed check, moved head, rejected push
 	landMemberDropped = "dropped" // skipped to wait: a dependency in the batch parked or dropped
+	// landMemberConflict is a squash conflict (§7.1 conflict rounds): the
+	// member's files and the published ref its squash was attempted on. It
+	// settles as a parked conflict does until the conflict round is built.
+	landMemberConflict = "conflict"
 	// The land_ready gate's answers for one member of a mixed batch (§7.1
 	// "Deciding a batch hold"): the command ran for the members without a
 	// released gate, and its answer settles those members alone while the
@@ -575,7 +579,7 @@ func (e *Engine) landBatchGrantMembersTx(tx *sql.Tx, j *jobRow, now time.Time) (
 		if p, ok := prog[id]; ok && !drop && p.outcome != "" {
 			if l, err := landingTx(tx, id); err != nil {
 				return nil, err
-			} else if l == nil && p.outcome == landMemberParked {
+			} else if l == nil && (p.outcome == landMemberParked || p.outcome == landMemberConflict) {
 				if err := e.landMemberOutcomeTx(tx, memberJob(j, id), p.result, nil, now); err != nil {
 					return nil, err
 				}
@@ -840,8 +844,9 @@ func spendLandSkipTx(tx *sql.Tx, ids ...int64) error {
 
 // landMemberOutcomeTx applies one member's own outcome (§7.1): landed is
 // its landing record, written once; parked is its own land failure with
-// its conflicting files, its check log or its reason; dropped leaves it
-// done to wait for the member it depends on, nothing recorded.
+// its check log or its reason; conflict is its squash conflict, settled
+// as a parked conflict is until the conflict round is built; dropped
+// leaves it done to wait for the member it depends on, nothing recorded.
 func (e *Engine) landMemberOutcomeTx(tx *sql.Tx, mj *jobRow, r landMemberResult, gate *landGateEvidence, now time.Time) error {
 	switch r.Outcome {
 	case landMemberLanded:
@@ -857,7 +862,7 @@ func (e *Engine) landMemberOutcomeTx(tx *sql.Tx, mj *jobRow, r landMemberResult,
 			return e.needsForemanTx(tx, mj, evTaskLandFailed, eventPayload{Reason: boundNote(err.Error())}, now)
 		}
 		return e.landSucceededTx(tx, mj, *r.Record, now)
-	case landMemberParked:
+	case landMemberParked, landMemberConflict:
 		switch {
 		case r.Record != nil && len(r.Record.ConflictFiles) > 0:
 			return e.landConflictTx(tx, mj, *r.Record, now)

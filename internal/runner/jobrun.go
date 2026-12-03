@@ -212,6 +212,13 @@ func (r *jobRun) execute(ctx context.Context) {
 // runJob is the job after the workspace exists: the worker, then the
 // push, the check and the completion — everything the heartbeats cover.
 func (r *jobRun) runJob(ctx context.Context, ws *workspace, kill <-chan struct{}) {
+	// A conflict round's clean merge (§7.1) runs no worker: the runner
+	// committed the two-parent merge before the worker would start, and
+	// the job goes straight to its check.
+	if ws.conflictClean {
+		r.finishCleanMerge(ctx, ws)
+		return
+	}
 	ad, model, err := r.cfg.agentFor(r.grant)
 	if err != nil {
 		// The lease named an agent this runner does not offer — a stale
@@ -723,9 +730,10 @@ const stoppedRunEventsKept = 20
 // work round's, so nothing is pushed for one.
 func (r *jobRun) finishStopped(ctx context.Context, ws *workspace, why *stop) {
 	res := WorkerResult{
-		Status:   why.Outcome,
-		Reason:   why.Reason,
-		Progress: r.recentProgress(stoppedRunEventsKept),
+		Status:     why.Outcome,
+		Reason:     why.Reason,
+		Progress:   r.recentProgress(stoppedRunEventsKept),
+		MergedHead: ws.conflictHead,
 	}
 	if !isReviewJob(r.grant) && ws.holdsWork(ctx) {
 		if err := r.guardBranch(ctx, ws); err != nil {
@@ -816,60 +824,8 @@ func (r *jobRun) finish(ctx context.Context, ad adapter.Adapter, ws *workspace, 
 	result.Head = "" // the runner's to say, as the extra repositories' commits are
 	result.ChangedPaths = nil
 	if result.Status == statusDone {
-		if err := r.guardBranch(ctx, ws); err != nil {
-			r.finishWithBranchGuardError(ctx, ws, err)
+		if !r.finishDone(ctx, ws, &result, &comp) {
 			return
-		}
-		if err := ws.ensurePushed(ctx); err != nil {
-			if r.gone(ctx, "pushing the branch") {
-				return
-			}
-			r.finishWithPublishError(ctx, err)
-			return
-		}
-		if head, err := ws.worktreeHead(ctx); err == nil {
-			result.Head = head
-		}
-		// The task's changed paths (§6.3, §7.1) are the runner's to say
-		// too: recorded so the land gate's protected-path rule matches
-		// what the work really touched. A failure to read them is a
-		// warning, never the job's — the gate falls back to its proxy.
-		if paths, err := ws.changedPaths(ctx, r.grant.BaseRef); err != nil {
-			r.cfg.Log.WarnContext(ctx, "record the task's changed paths", "job_id", r.grant.JobID, "err", err)
-		} else {
-			result.ChangedPaths = paths
-		}
-		if result.Branch == "" {
-			result.Branch = ws.branch
-		}
-		if r.grant.CheckCmd != "" {
-			// The worker may have changed a lock file or a script the
-			// setup calls, so it runs again before the check (§5.7); it
-			// never replaces the shared cache entry now.
-			if why := r.runSetup(ctx, ws.dir, false); why != "" {
-				if r.gone(ctx, "running the setup before the check") {
-					return
-				}
-				r.finishWithSetupError(ctx, why)
-				return
-			}
-			if r.gone(ctx, "running the setup before the check") {
-				return
-			}
-			check := runCheckIn(ctx, ws.dir, r.grant.CheckCmd, r.cfg.CheckTimeout, r.cfg.commandEnv(r.extraEnvVars()...))
-			if r.gone(ctx, "running the check") {
-				// The check was cut short by the run ending, not by the
-				// check: a killed check's exit code says nothing.
-				return
-			}
-			comp.CheckResult = check.JSON()
-			if err := r.saveRecord(ctx, "check_log", fmt.Sprintf("job-%d-check.log", r.grant.JobID), []byte(check.Log)); err != nil {
-				r.cfg.Log.WarnContext(ctx, "save check log", "job_id", r.grant.JobID, "err", err)
-			}
-			if check.Failed() {
-				// §5.5: a failed check is the job's outcome, not a footnote.
-				result.Status = statusCheckFail
-			}
 		}
 	} else if result.Status == statusFailed {
 		note, gone := r.salvageRun(ctx, ws, false)
@@ -884,7 +840,108 @@ func (r *jobRun) finish(ctx context.Context, ad adapter.Adapter, ws *workspace, 
 		}
 	}
 	// The commit each extra repository resolved to is the runner's to say
-	// (§5.8); a worker's own claim is replaced.
+	// (§5.8); a worker's own claim is replaced. The conflict round's merged
+	// head (§7.1) is the runner's to say too.
+	result.ExtraRepos = r.extraCommits
+	result.MergedHead = ws.conflictHead
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		r.finishWithError(ctx, "encode the result block: "+err.Error())
+		return
+	}
+	comp.Result = string(encoded)
+	r.deliver(ctx, comp)
+}
+
+// finishDone publishes a done run's worktree and runs its check (§5.4,
+// §5.5): the branch guard, the lease push, the head and changed paths the
+// runner records, then the setup and the check. It is the done path of a
+// worker's finish and of a conflict round's clean merge alike. ok is false
+// when the job was completed with an error or the run stopped being ours —
+// the caller then delivers nothing more.
+func (r *jobRun) finishDone(ctx context.Context, ws *workspace, result *WorkerResult, comp *api.Completion) bool {
+	if err := r.guardBranch(ctx, ws); err != nil {
+		r.finishWithBranchGuardError(ctx, ws, err)
+		return false
+	}
+	if err := ws.ensurePushed(ctx); err != nil {
+		if r.gone(ctx, "pushing the branch") {
+			return false
+		}
+		r.finishWithPublishError(ctx, err)
+		return false
+	}
+	if head, err := ws.worktreeHead(ctx); err == nil {
+		result.Head = head
+	}
+	// The task's changed paths (§6.3, §7.1) are the runner's to say
+	// too: recorded so the land gate's protected-path rule matches
+	// what the work really touched. A failure to read them is a
+	// warning, never the job's — the gate falls back to its proxy.
+	if paths, err := ws.changedPaths(ctx, r.grant.BaseRef); err != nil {
+		r.cfg.Log.WarnContext(ctx, "record the task's changed paths", "job_id", r.grant.JobID, "err", err)
+	} else {
+		result.ChangedPaths = paths
+	}
+	if result.Branch == "" {
+		result.Branch = ws.branch
+	}
+	if r.grant.CheckCmd != "" {
+		// The worker may have changed a lock file or a script the
+		// setup calls, so it runs again before the check (§5.7); it
+		// never replaces the shared cache entry now.
+		if why := r.runSetup(ctx, ws.dir, false); why != "" {
+			if r.gone(ctx, "running the setup before the check") {
+				return false
+			}
+			r.finishWithSetupError(ctx, why)
+			return false
+		}
+		if r.gone(ctx, "running the setup before the check") {
+			return false
+		}
+		check := runCheckIn(ctx, ws.dir, r.grant.CheckCmd, r.cfg.CheckTimeout, r.cfg.commandEnv(r.extraEnvVars()...))
+		if r.gone(ctx, "running the check") {
+			// The check was cut short by the run ending, not by the
+			// check: a killed check's exit code says nothing.
+			return false
+		}
+		comp.CheckResult = check.JSON()
+		if err := r.saveRecord(ctx, "check_log", fmt.Sprintf("job-%d-check.log", r.grant.JobID), []byte(check.Log)); err != nil {
+			r.cfg.Log.WarnContext(ctx, "save check log", "job_id", r.grant.JobID, "err", err)
+		}
+		if check.Failed() {
+			// §5.5: a failed check is the job's outcome, not a footnote.
+			result.Status = statusCheckFail
+		}
+	}
+	return true
+}
+
+// finishCleanMerge completes a conflict round whose pre-worker merge was
+// clean (§7.1): the runner committed the two-parent merge itself, so no
+// worker runs — the job goes straight to its check, and the merge commit
+// is the head the result reports and the review then judges. The merged
+// head rides the result so the engine still counts the round.
+func (r *jobRun) finishCleanMerge(ctx context.Context, ws *workspace) {
+	if why := r.prepareExtras(ctx); why != "" {
+		if !r.gone(ctx, "checking out the extra repositories") {
+			r.finishWithSetupError(ctx, why)
+		}
+		return
+	}
+	if r.gone(ctx, "checking out the extra repositories") {
+		return
+	}
+	result := WorkerResult{
+		Status:     statusDone,
+		Summary:    fmt.Sprintf("merged %s cleanly into %s; no worker run", r.grant.ConflictRef, ws.branch),
+		MergedHead: ws.conflictHead,
+	}
+	comp := api.Completion{SessionID: r.sessionIDOf()}
+	if !r.finishDone(ctx, ws, &result, &comp) {
+		return
+	}
 	result.ExtraRepos = r.extraCommits
 	encoded, err := json.Marshal(result)
 	if err != nil {

@@ -436,6 +436,38 @@ func TestLandBatchCompletionSettlesEachMember(t *testing.T) {
 	}
 }
 
+// TestLandBatchConflictOutcomeSettlesAsPark: a member's conflict outcome
+// (§7.1 conflict rounds) carries its files and the published ref its
+// squash was attempted on, and settles as a parked conflict does until the
+// conflict round is built — the task parks with its files named, its
+// dependent waits, and the rest land.
+func TestLandBatchConflictOutcomeSettlesAsPark(t *testing.T) {
+	e, tasks, g := leasedBatch(t)
+	c := batchResult(t, "",
+		landedResult(tasks[0], "c0"),
+		landMemberResult{TaskID: tasks[1], Outcome: landMemberConflict,
+			Record: &landRecord{TargetBranch: "main", Commit: "c0", ConflictFiles: []string{"README.md"}, ConflictRef: "main"}},
+		landMemberResult{TaskID: tasks[2], Outcome: landMemberDropped, BlockedBy: tasks[1]},
+		landedResult(tasks[3], "c3"))
+	if ans := e.complete(g, c); ans != AnsOK {
+		t.Fatalf("complete the batch: %s", ans)
+	}
+	if state := e.str("SELECT state FROM tasks WHERE id = ?", tasks[1]); state != taskNeedsForeman {
+		t.Errorf("the conflicting member is %s, want needs_foreman", state)
+	}
+	if p, ok := e.taskEvent(tasks[1], evTaskLandFailed); !ok || !strings.Contains(p.Reason, "README.md") {
+		t.Errorf("the conflicting member's land failure = %+v (%v), want its file", p, ok)
+	}
+	if state := e.str("SELECT state FROM tasks WHERE id = ?", tasks[2]); state != taskDone {
+		t.Errorf("the dropped member is %s, want done, waiting", state)
+	}
+	for _, id := range []int64{tasks[0], tasks[3]} {
+		if n := e.int("SELECT COUNT(*) FROM landings WHERE task_id = ?", id); n != 1 {
+			t.Errorf("landings of task %d = %d, want 1", id, n)
+		}
+	}
+}
+
 // TestLandBatchCompletionRefusesABadMemberList: a completion that leaves
 // a member unsettled without an error, reports one twice or reports a
 // task the batch does not own is refused, nothing settled.

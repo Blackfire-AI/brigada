@@ -37,7 +37,12 @@ type landRecord struct {
 	PushCmd       string   `json:"push_cmd,omitempty"`
 	AfterLandErr  string   `json:"after_land_error,omitempty"`
 	ConflictFiles []string `json:"conflict_files,omitempty"`
-	CheckLog      string   `json:"check_log,omitempty"`
+	// ConflictRef is the published ref the squash was attempted on (§7.1
+	// conflict rounds): the land target, or the waiting ref under the ask
+	// and never gates. Decoded beside ConflictFiles; the conflict round's
+	// fix grant names it.
+	ConflictRef string `json:"conflict_ref,omitempty"`
+	CheckLog    string `json:"check_log,omitempty"`
 	// Predecessor is the target head the landing's push moved from (§7.1),
 	// set when it pushed to the target; Gate the land_ready evidence.
 	Predecessor string            `json:"predecessor,omitempty"`

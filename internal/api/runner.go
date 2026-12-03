@@ -490,6 +490,11 @@ type jobGrant struct {
 	// the diff file then holds the branch's commits since it. Empty for
 	// every other job.
 	ReviewSince string `json:"review_since,omitempty"`
+	// ConflictRef is, for a conflict round's fix job (§7.1), the published
+	// ref the landing's squash conflicted on: the runner fetches it and
+	// merges its head into the worktree before the worker starts. Empty for
+	// every other job.
+	ConflictRef string `json:"conflict_ref,omitempty"`
 	// SeedBranch is the branch a stop-running restart's fresh work job
 	// starts its worktree from (§5.6): the stopped run's pushed branch,
 	// whose head the worktree is built at instead of BaseRef's. Empty for
@@ -608,6 +613,7 @@ func jobGrantOf(g *engine.LeaseGrant) *jobGrant {
 		ExtraRepos:      g.ExtraRepos,
 		ReviewBranch:    g.ReviewBranch,
 		ReviewSince:     g.ReviewSince,
+		ConflictRef:     g.ConflictRef,
 		SeedBranch:      g.SeedBranch,
 		Branch:          g.Branch,
 		ApprovedHead:    g.ApprovedHead,

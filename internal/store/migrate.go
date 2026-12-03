@@ -165,6 +165,7 @@ var schemaEdits = map[int]func(ctx context.Context, tx *sql.Tx) error{
 	79: widenTaskBranchSweepChecks,
 	84: widenLandSyncChecks,
 	89: widenLandBatchCheck,
+	94: widenLandProgressConflictCheck,
 }
 
 // jobsPairingCheck is the CHECK 0001 put on jobs: foreman jobs have no
@@ -309,6 +310,20 @@ const jobsPairingCheckBatch = "CHECK ((kind = 'foreman') = (task_id IS NULL) OR 
 
 func widenLandBatchCheck(ctx context.Context, tx *sql.Tx) error {
 	return editTableCheckEither(ctx, tx, "jobs", []string{jobsPairingCheckSync, jobsPairingCheckSweep, jobsPairingCheckPlanReview, jobsPairingCheckRelaxed, jobsPairingCheck}, jobsPairingCheckBatch)
+}
+
+// The outcome CHECK 0093 put on land_batch_progress, and the one that
+// also admits a member's squash conflict (§7.1 conflict rounds).
+const (
+	landProgressOutcomeCheck         = "CHECK (outcome IN ('', 'parked', 'dropped'))"
+	landProgressOutcomeCheckConflict = "CHECK (outcome IN ('', 'parked', 'conflict', 'dropped'))"
+)
+
+// widenLandProgressConflictCheck lets a progress row hold a member's
+// conflict outcome, by the same in-place edit 0071 used for the tasks
+// state.
+func widenLandProgressConflictCheck(ctx context.Context, tx *sql.Tx) error {
+	return editTableCheck(ctx, tx, "land_batch_progress", landProgressOutcomeCheck, landProgressOutcomeCheckConflict)
 }
 
 // editTableCheckEither is editTableCheck over the wordings an earlier

@@ -90,6 +90,12 @@ type LeaseGrant struct {
 	// resumes judged: the runner's diff file holds the commits since it.
 	// Empty for every other job.
 	ReviewSince string
+	// ConflictRef is, for a conflict round's fix job (§7.1), the published
+	// ref the landing's squash conflicted on — the land target, or the
+	// waiting ref under the ask and never gates: the runner fetches it and
+	// merges its head into the worktree before the worker starts. Empty for
+	// every other job.
+	ConflictRef string
 	// SeedBranch is, for a restart's work job that a stop-running
 	// restart seeded (§5.6), the stopped run's pushed branch: the
 	// worktree starts at its head instead of BaseRef's, while BaseRef

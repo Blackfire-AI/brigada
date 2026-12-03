@@ -101,11 +101,12 @@ func commitCount(t *testing.T, remote, ref string) string {
 	return strings.TrimSpace(git(t, "", "--git-dir", strings.TrimPrefix(remote, "file://"), "rev-list", "--count", ref))
 }
 
-// TestLandBatchMiddleConflictParksAlone: the middle member's diff
-// conflicts with the target, so it parks alone with its files, its
-// dependent in the batch drops to wait, and the independent members land
-// in one push, each its own commit in batch order.
-func TestLandBatchMiddleConflictParksAlone(t *testing.T) {
+// TestLandBatchMiddleConflictAlone: the middle member's diff conflicts
+// with the target, so it reports the outcome conflict alone with its
+// files and the published ref its squash was attempted on, its dependent
+// in the batch drops to wait, and the independent members land in one
+// push, each its own commit in batch order.
+func TestLandBatchMiddleConflictAlone(t *testing.T) {
 	remote := newRemote(t)
 	a := batchMember(t, remote, 1, "main", nil, map[string]string{"a.txt": "a\n"})
 	b := batchMember(t, remote, 2, "main", nil, map[string]string{"README.md": "# b's seed\n"})
@@ -119,9 +120,12 @@ func TestLandBatchMiddleConflictParksAlone(t *testing.T) {
 	if errMsg != "" {
 		t.Fatalf("the batch stopped: %s", errMsg)
 	}
-	wantOutcomes(t, settled, members, "1:landed", "2:parked", "3:dropped", "4:landed")
+	wantOutcomes(t, settled, members, "1:landed", "2:conflict", "3:dropped", "4:landed")
 	if files := settled[2].Record.ConflictFiles; len(files) != 1 || files[0] != "README.md" {
 		t.Errorf("the conflict's files = %v, want README.md", files)
+	}
+	if ref := settled[2].Record.ConflictRef; ref != "main" {
+		t.Errorf("the conflict's ref = %q, want the land target main", ref)
 	}
 	if settled[3].BlockedBy != 2 || settled[3].Record != nil {
 		t.Errorf("the dependent = %+v, want dropped behind task 2 with nothing recorded", settled[3])
@@ -246,7 +250,7 @@ func TestLandBatchEnvironmentFailureStopsTheBatch(t *testing.T) {
 	if !strings.Contains(strings.ToLower(errMsg), "could not read from remote repository") {
 		t.Errorf("the batch error = %q, want git's transport failure", errMsg)
 	}
-	wantOutcomes(t, settled, members, "1:parked", "2:dropped", "3:-")
+	wantOutcomes(t, settled, members, "1:conflict", "2:dropped", "3:-")
 }
 
 // TestLandBatchLostRunnerResumes: a runner lost before its push leaves
@@ -603,7 +607,7 @@ func TestLandBatchReportsProgress(t *testing.T) {
 		}
 	}
 	joined := strings.Join(progress, "\n")
-	for _, want := range []string{`"task_id":2,"outcome":"parked"`, `"task_id":3,"outcome":"dropped","blocked_by":2`,
+	for _, want := range []string{`"task_id":2,"outcome":"conflict"`, `"task_id":3,"outcome":"dropped","blocked_by":2`,
 		`"intent":"target","position":1`, `"intent":"target","position":2`} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("progress reports %s lack %s", joined, want)

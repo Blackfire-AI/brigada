@@ -806,6 +806,12 @@ func TestRunnerLandJobConflict(t *testing.T) {
 	if !strings.Contains(rec, "work.txt") {
 		t.Errorf("the landing record does not name the conflicting file: %s", rec)
 	}
+	// The conflict round names the published ref the squash was attempted
+	// on (§7.1): the land target under auto. The record rides the result as
+	// an escaped JSON string.
+	if !strings.Contains(rec, `\"conflict_ref\":\"main\"`) {
+		t.Errorf("the landing record does not name the conflict ref main: %s", rec)
+	}
 }
 
 // TestRunnerLandRefusesAMovedHead (§7.1): a result branch that moved

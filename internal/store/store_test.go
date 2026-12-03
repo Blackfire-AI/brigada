@@ -1024,6 +1024,7 @@ func TestSchemaEditsMatchTheirMigrations(t *testing.T) {
 		79: "task_branch_sweep",
 		84: "land_sync",
 		89: "land_batch",
+		94: "land_progress_conflict",
 	}
 	migs, err := allMigrations()
 	if err != nil {

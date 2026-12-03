@@ -110,6 +110,11 @@ func TestLandBatchProgressMigration(t *testing.T) {
 	}
 	exec(t, s.db, `INSERT INTO land_batch_progress (job_id, task_id, outcome, result, intent, position, updated_at)
 		VALUES (?, ?, 'parked', '{}', 'target', 1, ?)`, job, task, ts)
+	// 0094 widens the outcome CHECK to admit a member's squash conflict
+	// (§7.1 conflict rounds).
+	task2 := insertTask(t, s.db, insertPlan(t, s.db, project))
+	exec(t, s.db, `INSERT INTO land_batch_progress (job_id, task_id, outcome, result, updated_at)
+		VALUES (?, ?, 'conflict', '{}', ?)`, job, task2, ts)
 	for name, q := range map[string]string{
 		"outcome": `UPDATE land_batch_progress SET outcome = 'landed'`,
 		"intent":  `UPDATE land_batch_progress SET intent = 'elsewhere'`,
