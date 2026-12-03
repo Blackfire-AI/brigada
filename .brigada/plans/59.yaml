@@ -5,9 +5,9 @@
 plan: 59
 title: "#291 follow-up: merged-head line on a fresh review after a conflict round"
 repo: "github.com/Blackfire-AI/brigada"
-state: reviewing
+state: active
 created: 2026-12-03T17:46:26.964245055Z
-updated: 2026-12-03T17:54:20.625354627Z
+updated: 2026-12-03T17:58:12.757155424Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
