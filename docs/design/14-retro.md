@@ -4,7 +4,7 @@ The outcome record (§8) teaches brigada which agent to give a task. A **retro**
 
 The split is principle §1.1's. The engine selects the tasks and enforces what a retro may touch; the foreman decides whether one runs; a worker writes the change; a reviewer judges it against the same evidence.
 
-**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` class, no retro prompt, check or application, and no table. The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §6.1, §6.3, §7, §8, §9, §11, §10, §12.2, §12.3, §13.1, §16, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
+**Not built.** This section is the design of the retro and none of it is built: no `retro_min_tasks` key (a `project.yaml` naming it is refused as an unknown key), no flag, offer or cursor, no `retro` class, no retro prompt, check or application, and no table. The lines other sections carry about a retro (§3, §5.3, §5.5, §5.9, §6.1, §6.3, §7, §8, §9, §10, §11, §12.2, §12.3, §13.1, §16, and the glossary) describe this design, and each names §14. product.md says nothing of a retro until it is built.
 
 ## 14.1 Flagged tasks and the offer
 
