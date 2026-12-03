@@ -5,12 +5,17 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-04
+
+Adds conflict rounds: a landing that conflicts sends its task back to its author for up to two rounds on its own branch, with the published head merged in before the worker runs, instead of parking it for a restart. Two store migrations (0094 and 0095): once a 1.6.0 engine has opened the store, an older binary refuses it. Restart the engine and runner after you upgrade.
+
 ### Added
 
 - Conflict rounds: a landing that conflicts no longer parks its task straight away. The task goes back to its author for a fix round of its own budget — 2 per attempt, counted apart from the fix and review rounds — and before the worker runs, the runner merges the head of the published ref the squash was attempted on (the land target, or the waiting ref under the `ask` and `never` gates) into the task's branch, leaving the conflicts for the worker to resolve and stage; a clean merge is committed and published with no worker run. The check runs, and the review judges the whole change against the merged head the job records (`merged_head`, migration 0095, beside the grant's `conflict_ref`). A batch member that conflicts settles with its own `conflict` outcome (migration 0094) and starts its round the same way. A conflict once the rounds are spent, or one whose report names no ref, parks the task at `needs_foreman` as before, with no escalation step, and the foreman's way on is `task_restart` (issue #291).
 
 ### Fixed
 
+- The runner refused new files under `.forgejo/` and `.gitea/` as hidden configuration, so a job that added a CI workflow such as `.forgejo/workflows/deploy.yml` failed. Both directories are now treated like `.github/`, `.gitlab/` and `.circleci/`; env files and key names under them are still refused.
 - An opencode model that does not offer the variant a job's effort maps to (`low` maps to `minimal`) refused the run with "Variant unavailable", and the failure spent a task restart and counted against the agent, which kept failing every such job. The runner now runs the job again at once without the variant, at the model's default effort (issue #284).
 
 ## [1.5.0] - 2026-12-03
