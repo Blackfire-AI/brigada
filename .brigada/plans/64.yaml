@@ -5,9 +5,9 @@
 plan: 64
 title: "Retro: turn the record of troubled tasks into instruction and skill changes (#295)"
 repo: "github.com/Blackfire-AI/brigada"
-state: needs_foreman
+state: active
 created: 2026-12-04T08:24:23.290384149Z
-updated: 2026-12-04T10:04:03.982024262Z
+updated: 2026-12-04T10:04:16.19695177Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
