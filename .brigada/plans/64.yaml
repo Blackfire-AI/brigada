@@ -79,8 +79,8 @@ tasks:
     continue: "retro-task"
     tier: heavy
     effort: medium
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-362"
     rounds: 0
   - id: 363
     name: "prompts"
