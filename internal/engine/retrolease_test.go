@@ -2,6 +2,7 @@ package engine
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -159,5 +160,55 @@ func TestImportRecordsRoleFiles(t *testing.T) {
 	}
 	if n := e.int("SELECT COUNT(*) FROM role_instructions WHERE project_id = ? AND role = ? AND path <> ''", e.project, RoleReviewer); n != 0 {
 		t.Errorf("the dropped reviewer still names a file")
+	}
+}
+
+// TestRetroPathCheckParksTheMember: a retro member the landing's path
+// check refused, here for .brigada/project.yaml, comes back parked with
+// the paths named (§12.3, §14.3): nothing of it lands, the task waits for
+// the foreman with task_land_failed naming the paths, whose remedy is
+// task_restart, and the other members of the batch land.
+func TestRetroPathCheckParksTheMember(t *testing.T) {
+	e, tasks, blocker := landBatchEnv(t)
+	e.exec("UPDATE tasks SET retro = 1 WHERE id = ?", tasks[1])
+	if ans, err := e.eng.Cancel(e.ctx, blocker); err != nil || ans != AnsOK {
+		t.Fatalf("cancel the stand-in batch: %s, %v", ans, err)
+	}
+	e.formBatch()
+	plain := e.agented("plain", "anthropic", "implement")
+	if g := e.leaseGit(plain); g != nil {
+		t.Fatalf("a runner without retro leased the batch holding a retro: job %d", g.JobID)
+	}
+	g := e.leaseGit(e.retroAgented("knows-retros", "anthropic", "implement"))
+	if g == nil || !g.LandBatch {
+		t.Fatalf("leased %+v, want the batch grant", g)
+	}
+	for _, m := range g.LandMembers {
+		if (m.TaskID == tasks[1]) != (len(m.RetroFiles) > 0) {
+			t.Errorf("member %d carries listed files %q; want them on the retro alone", m.TaskID, m.RetroFiles)
+		}
+	}
+	why := "the landing's path check refused it: the retro changes 1 path(s) outside its listed files: .brigada/project.yaml (a retro changes only its listed files); nothing of it landed"
+	c := batchResult(t, "",
+		landedResult(tasks[0], "c0"),
+		landMemberResult{TaskID: tasks[1], Outcome: landMemberParked, Reason: why},
+		landedResult(tasks[2], "c2"),
+		landedResult(tasks[3], "c3"))
+	if ans := e.complete(g, c); ans != AnsOK {
+		t.Fatalf("complete the batch: %s", ans)
+	}
+	if n := e.int("SELECT COUNT(*) FROM landings WHERE task_id = ?", tasks[1]); n != 0 {
+		t.Errorf("the refused retro has %d landing records, want none", n)
+	}
+	if state := e.str("SELECT state FROM tasks WHERE id = ?", tasks[1]); state != taskNeedsForeman {
+		t.Errorf("the refused retro is %s, want needs_foreman", state)
+	}
+	if p, ok := e.taskEvent(tasks[1], evTaskLandFailed); !ok || !strings.Contains(p.Reason, ProjectConfigPath) {
+		t.Errorf("the refused retro's land failure = %+v (%v), want the path named", p, ok)
+	}
+	for _, id := range []int64{tasks[0], tasks[2], tasks[3]} {
+		if n := e.int("SELECT COUNT(*) FROM landings WHERE task_id = ?", id); n != 1 {
+			t.Errorf("landings of task %d = %d, want 1", id, n)
+		}
 	}
 }

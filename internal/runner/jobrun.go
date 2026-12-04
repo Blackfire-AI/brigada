@@ -889,6 +889,31 @@ func (r *jobRun) finishDone(ctx context.Context, ws *workspace, result *WorkerRe
 	if result.Branch == "" {
 		result.Branch = ws.branch
 	}
+	// A retro's scope check runs before the project's check (§14.3): a
+	// path outside its listed files is a failed check naming the paths
+	// and the rule, the project's check does not run, and the job takes
+	// the ordinary fix round. A pass rides ahead of the project's check
+	// result, which the reviewer gets (§14.2).
+	var scope *CheckResult
+	if len(r.grant.RetroFiles) > 0 {
+		res, err := r.retroScopeCheck(ctx, ws)
+		if err != nil {
+			r.finishWithError(ctx, "the retro's scope check could not list the branch's paths: "+err.Error())
+			return false
+		}
+		if res.Failed() {
+			comp.CheckResult = res.JSON()
+			if err := r.saveRecord(ctx, "check_log", fmt.Sprintf("job-%d-check.log", r.grant.JobID), []byte(res.Log)); err != nil {
+				r.cfg.Log.WarnContext(ctx, "save check log", "job_id", r.grant.JobID, "err", err)
+			}
+			result.Status = statusCheckFail
+			return true
+		}
+		scope = &res
+		if r.grant.CheckCmd == "" {
+			comp.CheckResult = res.JSON()
+		}
+	}
 	if r.grant.CheckCmd != "" {
 		// The worker may have changed a lock file or a script the
 		// setup calls, so it runs again before the check (§5.7); it
@@ -908,6 +933,9 @@ func (r *jobRun) finishDone(ctx context.Context, ws *workspace, result *WorkerRe
 			// The check was cut short by the run ending, not by the
 			// check: a killed check's exit code says nothing.
 			return false
+		}
+		if scope != nil {
+			check = withScope(*scope, check)
 		}
 		comp.CheckResult = check.JSON()
 		if err := r.saveRecord(ctx, "check_log", fmt.Sprintf("job-%d-check.log", r.grant.JobID), []byte(check.Log)); err != nil {

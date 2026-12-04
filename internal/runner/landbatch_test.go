@@ -31,6 +31,9 @@ func batchMember(t *testing.T, remote string, task int64, base string, deps []in
 	scratch := t.TempDir()
 	git(t, "", "clone", "-q", "--branch", base, remote, scratch)
 	for name, content := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(scratch, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(scratch, name), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}

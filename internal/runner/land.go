@@ -382,6 +382,7 @@ func (r *jobRun) landAttempt(ctx context.Context, dir string) (*landOutcome, err
 		approvedHead: grant.ApprovedHead,
 		msg:          grant.LandMessage,
 		basePruned:   basePruned,
+		retroFiles:   grant.RetroFiles,
 	})
 	if err != nil {
 		return nil, err
@@ -472,6 +473,9 @@ type landSquashSpec struct {
 	approvedHead string
 	msg          *engine.LandMessage
 	basePruned   bool
+	// retroFiles are the member's listed files when it is a retro
+	// (§14.3): its squashed commit must change none but them.
+	retroFiles []string
 }
 
 // landSquashOnto squashes one landing's own diff onto the clone's HEAD,
@@ -618,6 +622,19 @@ func (r *jobRun) landSquashOnto(ctx context.Context, dir, onto string, s landSqu
 		// An empty patch made no commit (§7.1): the record names the
 		// head it was squashed onto, for the landing is already entirely
 		// there.
+	}
+	// A retro's squashed commit is held to its listed files (§14.3): a
+	// path outside them refuses the member, its attempt discarded back to
+	// onto, and nothing of it lands.
+	if len(s.retroFiles) > 0 {
+		refusal, err := r.landPathCheck(ctx, dir, onto, commit, s.retroFiles)
+		if err != nil {
+			return "", nil, "", err
+		}
+		if refusal != "" {
+			r.landResetTo(ctx, dir, onto)
+			return "", nil, refusal, nil
+		}
 	}
 	return commit, nil, "", nil
 }

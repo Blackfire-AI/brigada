@@ -442,6 +442,7 @@ func (r *jobRun) landBatchAttempt(ctx context.Context, dir string, settled map[i
 			approvedHead: m.ApprovedHead,
 			msg:          m.Message,
 			basePruned:   pruned[m.TaskID],
+			retroFiles:   m.RetroFiles,
 		})
 		if err != nil {
 			return nil, err
