@@ -191,6 +191,6 @@ tasks:
     continue: "text-validation"
     tier: heavy
     effort: medium
-    state: reviewing
+    state: done
     branch: "brigada/task-372-r1"
     rounds: 0
