@@ -123,10 +123,9 @@ tasks:
     deps: ["store", "setting"]
     base: ""
     effort: medium
-    state: needs_foreman
+    state: ready
     branch: "brigada/task-366-r3"
     rounds: 1
-    question: "§16 item 13 open point: what should `brigada project import` do with a skill a retro added (source retro, empty replaced digest) that the working copy does not have? Today the import replaces the whole skill set, so a working copy that has not pulled the retro deletes the skill. Recommended: apply §14.4's ancestry rule to the missing file. If HEAD lacks the retro's commit, the skill is behind: keep it and report `behind retro <commit>`. If HEAD has the commit, the user deleted it or reverted t"
   - id: 367
     name: "surfaces"
     title: "#295 part 7a: retro in status, history and the plan-done notification"
