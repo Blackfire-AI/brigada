@@ -135,7 +135,7 @@ tasks:
     effort: medium
     skills: ["surface-parity"]
     wait_landed: true
-    state: reviewing
+    state: done
     branch: "brigada/task-367-r2"
     rounds: 0
   - id: 368
@@ -145,7 +145,7 @@ tasks:
     deps: ["surfaces"]
     base: "surfaces"
     effort: medium
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 369
