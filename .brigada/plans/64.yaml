@@ -5,9 +5,9 @@
 plan: 64
 title: "Retro: turn the record of troubled tasks into instruction and skill changes (#295)"
 repo: "github.com/Blackfire-AI/brigada"
-state: needs_foreman
+state: reviewing
 created: 2026-12-04T08:24:23.290384149Z
-updated: 2026-12-04T11:31:34.804130283Z
+updated: 2026-12-04T11:32:13.839015918Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -175,11 +175,9 @@ tasks:
     name: "text-validation"
     title: "#295 part 5a3: retro scope check validates the texts (§14.3)"
     class: "implement"
-    deps: ["texts"]
+    deps: ["texts", "scope-check"]
     base: "texts"
-    tier: heavy
     effort: medium
-    skills: ["bugfix"]
     wait_landed: true
     state: pending
     branch: ""
