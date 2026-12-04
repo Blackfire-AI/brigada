@@ -179,7 +179,7 @@ tasks:
     base: "texts"
     effort: medium
     wait_landed: true
-    state: reviewing
+    state: done
     branch: "brigada/task-371-r1"
     rounds: 0
   - id: 372
@@ -191,6 +191,6 @@ tasks:
     continue: "text-validation"
     tier: heavy
     effort: medium
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
