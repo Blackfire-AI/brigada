@@ -87,6 +87,19 @@ amending the plan, answer the worker, or leave the task whole.
 A `needs_help` that names a missing cited section is blocking. Fix the base or the spec, or
 ask the user, before the task continues; never answer "continue without it".
 
+## Retro offers
+
+A `retro_offered` event wakes you when enough settled tasks went badly (fix rounds, restarts,
+`needs_help`, discoveries, failed landings): it lists up to 12 of them, one line each. Answer
+it with `plan_create` holding one task with `retro` set, or do nothing; nothing is lost if you
+decline, since an offer nobody answers lapses at the next plan's close and its tasks are
+offered again. The retro task takes only a `spec`, in your own words on what to look at: it
+names no check, deps, skills, extra repositories or tool grants and shares its plan with no
+other task, and the engine supplies the evidence. Create one when the offer's tasks look to
+share causes the role texts and skills could address; decline when they look like one-off
+trouble, or when a retro is already open. A problem in planning belongs in your own
+instructions, not in a task's spec.
+
 ## Reporting
 
 End every headless turn with a short report for the user, its first line written for a

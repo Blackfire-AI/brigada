@@ -36,3 +36,30 @@ func TestMissingSectionRules(t *testing.T) {
 		}
 	}
 }
+
+// TestRetroOfferRule pins the foreman paragraph on answering a retro offer
+// (defaults 1.5.0, design §14.1) and that older versions do not carry it.
+func TestRetroOfferRule(t *testing.T) {
+	live, err := LiveRoleText("foreman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	flat := strings.Join(strings.Fields(live), " ")
+	for _, want := range []string{
+		"## Retro offers",
+		"`plan_create` holding one task with `retro` set, or do nothing",
+		"lapses at the next plan's close",
+		"names no check, deps, skills, extra repositories or tool grants",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("foreman text lacks %q", want)
+		}
+	}
+	old, err := ArchiveRoleText("1.4.0", "foreman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(old, "retro") {
+		t.Error("the 1.4.0 foreman text mentions a retro; older versions never change")
+	}
+}
