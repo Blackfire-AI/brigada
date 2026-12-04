@@ -179,8 +179,8 @@ tasks:
     base: "texts"
     effort: medium
     wait_landed: true
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-371-r1"
     rounds: 0
   - id: 372
     name: "e2e2"
