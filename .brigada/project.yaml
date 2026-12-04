@@ -9,3 +9,4 @@ instructions:
   worker: .brigada/instructions/worker.md
   reviewer: .brigada/instructions/reviewer.md
 skills_dir: .brigada/skills
+retro_min_tasks: 5
