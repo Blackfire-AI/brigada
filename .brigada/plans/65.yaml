@@ -5,9 +5,9 @@
 plan: 65
 title: "Fix #298: conflict round merges a stale brigada/ land target"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: done
 created: 2026-12-04T13:12:45.004806409Z
-updated: 2026-12-04T13:13:33.832970617Z
+updated: 2026-12-04T13:23:38.883142183Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
