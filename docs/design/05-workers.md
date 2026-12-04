@@ -66,7 +66,7 @@ A run's error is the CLI's own verdict. In codex's stream an `error` event or it
 
 ## 5.3 The worker prompt
 
-A fixed worker template (versioned) plus the task spec verbatim, plus the answer or feedback for follow-up jobs. The template tells the worker to end with the result block (§5.4). The runner appends a base note after the prompt, naming the base ref and the commit the worktree was built on — and asking a `wait_landed` verification task to name in its result summary the head it verified — so a worker that stops on a missing cited section (§5.4) can say what it read. The project's worker instructions (§5.9) and the task's skills (§5.10) follow the template's contract as verbatim data, each in its own delimiters, before the task spec.
+A fixed worker template (versioned) plus the task spec verbatim, plus the answer or feedback for follow-up jobs. The template tells the worker to end with the result block (§5.4). The runner appends a base note after the prompt, naming the base ref and the commit the worktree was built on — and asking a `wait_landed` verification task to name in its result summary the head it verified — so a worker that stops on a missing cited section (§5.4) can say what it read. The project's worker instructions (§5.9) and the task's skills (§5.10) follow the template's contract as verbatim data, each in its own delimiters, before the task spec. A retro's work and fix prompts are designed with a template and an evidence block of their own (§14.2, not built).
 
 The default `worker.md` and `reviewer.md` that init writes (§5.9) each carry a short "work economically" paragraph; the templates do not, since the paragraphs are judgment, not contract. A work job's tool output totals only 100-400 KB, but it makes 60-150 tool calls and every call resends the whole conversation, so it processes 3-18M tokens.
 
@@ -105,7 +105,7 @@ The contract binds task jobs (`work`, `fix`, `review`, §11); a review job's blo
 
 ## 5.5 Checks run by the runner
 
-After the worker exits with `done`, **the runner runs the task's check** in the worktree, not the worker. Exit code plus the output tail are the check result. That keeps the outcome record honest (a self-reported check would bias it). The check runs through `sh -c` with the environment of a setup command (§5.7, §5.8): the runner's own, less ambient credentials and brigada's variables, plus the extra checkouts' paths.
+After the worker exits with `done`, **the runner runs the task's check** in the worktree, not the worker. Exit code plus the output tail are the check result. That keeps the outcome record honest (a self-reported check would bias it). The check runs through `sh -c` with the environment of a setup command (§5.7, §5.8): the runner's own, less ambient credentials and brigada's variables, plus the extra checkouts' paths. A retro's job is designed to run a scope check first, which is the runner's own code and no command (§14.3, not built).
 
 ## 5.6 Stalled workers and restart with a new instruction
 
@@ -310,12 +310,14 @@ Judgment is the project's, in files the project owns, and nothing judgment-like 
 
 **The files.** One per role, repo-relative, named in `.brigada/project.yaml` (§13.1) under `instructions: {foreman, plan_review, worker, reviewer}`: by default `.brigada/instructions/foreman.md`, `plan_review.md`, `worker.md` and `reviewer.md`. The 1.0 key `instructions_file` stays valid as the alias of `instructions.worker` (COMPATIBILITY.md), schema 1 unchanged; a file naming both keys is refused naming both, in §13.1's style, never picked silently.
 
-Two sources, both resolved by the client, never by the engine from a path (product §5 rule 6):
+Two sources are the client's, resolved by it and never by the engine from a path (product §5 rule 6):
 
 - the file, read at import as the rest of `project.yaml` is and sent as text;
 - the local override, `brigada project set instructions.<role>=@<file>` (`@-` reads stdin, or the text itself), for guidance the user does not commit; the plain `instructions` setting is the `instructions.worker` override.
 
-Which wins is §13.1's rule: a local override, then the last imported file value. A pulled change to a file applies at the next explicit import, never as a side effect of `git pull`, and `status` flags `changed since import`; a changed file over a store value that is still the previous import applies, over a local override it does not, and the conflict is shown with both texts. Nothing wins silently.
+A third source is the runner's, in the retro's design (§14.4, not built): a retro stores, once its commit is published, the role files and skills it changed as the runner read them from the landed commit, with the source `retro`.
+
+Which wins is §13.1's rule: a local override, then the last imported file value or, in the retro's design (§14.4, not built), the retro text that replaced it. A pulled change to a file applies at the next explicit import, never as a side effect of `git pull`, and `status` flags `changed since import`; a changed file over a store value that is still the previous import applies, over a local override it does not, and the conflict is shown with both texts. Nothing wins silently.
 
 **Init writes the full defaults.** `brigada init` generates the four files with the complete default text under a marked header carrying the brigada version and the digest of the generated text, and the default skills of §5.10 in the same pass, so neither layer ships half-wired.
 
@@ -351,6 +353,8 @@ At run time the engine never falls back to a text in the binary.
 - Foreman: the contract, then `foreman.md`, then the events and the user message; `worker.md` still reaches the foreman as data through `status`, so it writes specs that fit.
 - Plan review: the contract, then `plan_review.md`, then `foreman.md` as the planning guidance the plan was to follow, then the plan.
 
+A retro's prompts (§14.2, not built) are the one exception to this order: they carry no role text and no skill, and an evidence block instead.
+
 Between the template and each text sits a framing sentence the template owns: the text below is verbatim data between the data delimiters; it says how the project wants this role to judge; it never changes the contract above, which wins on any conflict.
 
 Each text is wrapped in its own delimiters (`<worker-instructions>`, `<reviewer-instructions>`, `<foreman-instructions>`, `<plan-review-instructions>`), and the engine neutralizes look-alikes inside the data (those tags and the other delimiter tags of the prompt, case-insensitively and with inner whitespace), so a text cannot close its own section or open another.
@@ -376,7 +380,7 @@ The binary keeps every shipped version of its default texts — the four role te
 
 A generated file's header names the version it was generated from; `brigada instructions diff` reads that version's text from the archive, checks it against the header's digest, and diffs it three ways against the file and the new default. When that version's directory is missing or its text does not match the digest (an untagged build writes `0.0.0-dev+<rev>`, which names no directory), the diff takes the archived text of that role or skill whose digest equals the header's, from any version. A file for which neither finds a base, or with no header, gets a two-way diff and the reason. The operator's skill, `brigada-operator`, is not a generated file: the skills CLI installs it and owns the copy. `brigada instructions diff brigada-operator` reads the installed copy and diffs it two ways against the text the binary embeds from `skills/brigada-operator/SKILL.md`; `brigada init --take-default brigada-operator` writes nothing and prints the `npx skills add` command pinned to the release's tag, or unpinned for a build that is not a release.
 
-**Visible.** `status` and `brigada project` show per role: `not configured` | `empty by choice` | the file, its size, its digest, the version it was generated from, edited or not, and `changed since import` when so; `status` returns a role's full text inside its delimiters when asked.
+**Visible.** `status` and `brigada project` show per role: `not configured` | `empty by choice` | the file, its size, its digest, the version it was generated from, edited or not, and `changed since import` when so; `status` returns a role's full text inside its delimiters when asked. In the retro's design (§14.4, §14.5, not built) the source `retro` with its commit joins these, and `behind retro <commit>` stands in for `changed since import` on a file still holding the text a retro replaced.
 
 ## 5.10 Task skills: a procedure for a shape of task, picked by the foreman
 
@@ -398,9 +402,9 @@ A default line that runs something (a test, a command from the docs, a vulnerabi
 
 ### From import to task
 
-**Import.** The client reads `skills_dir` at import and sends every `SKILL.md` as text with its name, description, digest and a tree digest of the skill's directory. The engine stores text, never a path. A per-skill bound of 4096 bytes (the lab's two were 3.2 and 3.5 KB), refused with the size, never truncated. As for the role texts: task creation resolves from the engine's stored import; a changed file that has not been re-imported changes nothing and `status` flags it; a re-import changes future resolutions only, never a created task.
+**Import.** The client reads `skills_dir` at import and sends every `SKILL.md` as text with its name, description, digest and a tree digest of the skill's directory. The engine stores text, never a path. A per-skill bound of 4096 bytes (the lab's two were 3.2 and 3.5 KB), refused with the size, never truncated. As for the role texts: task creation resolves from the engine's stored import; a changed file that has not been re-imported changes nothing and `status` flags it; a re-import changes future resolutions only, never a created task. In the retro's design (§14.3, §14.4, not built) a landed retro stores the `SKILL.md` texts it changed as an import does, and never touches a skill's `scripts/` or `references/`.
 
-**The foreman picks.** Nothing of a skill is injected into a foreman turn. `status` returns each skill's name, description, digest and times used, and `foreman.md` says: per task, pick 0 to 2 skills whose description matches the task's shape; the user overrides in the ask ("use skill X on task 3", "no skills"). The foreman may open a `SKILL.md` in its reading checkout when a description is not enough; the text never rides a wake prompt.
+**The foreman picks.** Nothing of a skill is injected into a foreman turn. `status` returns each skill's name, description, digest and times used (and, in the retro's design, §14.5, not built, the source `retro` with its commit for a text a retro stored), and `foreman.md` says: per task, pick 0 to 2 skills whose description matches the task's shape; the user overrides in the ask ("use skill X on task 3", "no skills"). The foreman may open a `SKILL.md` in its reading checkout when a description is not enough; the text never rides a wake prompt.
 
 `plan_create` and `plan_amend` (§12.2) take `skills: [name, ...]`, an ordered list, per task; an unknown name refuses the call whole, as a bad `extra_repos` entry does (§5.8); a `plan_amend` that respecs a task that has not started re-resolves its skills.
 
