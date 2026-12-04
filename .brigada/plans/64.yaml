@@ -5,9 +5,9 @@
 plan: 64
 title: "Retro: turn the record of troubled tasks into instruction and skill changes (#295)"
 repo: "github.com/Blackfire-AI/brigada"
-state: needs_foreman
+state: reviewing
 created: 2026-12-04T08:24:23.290384149Z
-updated: 2026-12-04T08:28:01.593413396Z
+updated: 2026-12-04T08:28:17.550761139Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -120,8 +120,8 @@ tasks:
     name: "import"
     title: "#295 part 6: client import — digest and ancestry rule, behind retro"
     class: "implement"
-    deps: ["store"]
-    base: "store"
+    deps: ["store", "setting"]
+    base: ""
     effort: medium
     state: pending
     branch: ""
@@ -145,7 +145,6 @@ tasks:
     deps: ["surfaces"]
     base: "surfaces"
     effort: medium
-    skills: ["docs-change"]
     state: pending
     branch: ""
     rounds: 0
