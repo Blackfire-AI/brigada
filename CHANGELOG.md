@@ -5,6 +5,10 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-04
+
+Adds the retro: with `retro_min_tasks` set, brigada offers the foreman a retro once enough troubled tasks have settled, and a landed retro changes the project's role files and skills. It is experimental and off by default. Four store migrations (0096 to 0099): once a 1.7.0 engine has opened the store, an older binary refuses it. Update the runners with the engine and restart both after you upgrade.
+
 ### Added
 
 - The retro: brigada learns from the tasks that went badly. With `retro_min_tasks` set, a closing plan whose flagged tasks (fix rounds, restarts, `needs_help`, discoveries, failed landings) reach that count makes the foreman an offer; the foreman answers with a one-task retro plan, whose worker reads the evidence and edits only the project's role files and skills, held to that scope by a runner check and by the landing. A landed retro's texts apply when its commit is published, source `retro`, and `brigada project import` says `behind retro <commit>` for a working copy that has not pulled it. Defaults 1.5.0 adds to `foreman.md` the paragraph on answering an offer. Store migrations 0096 to 0099: once an engine with them has opened the store, an older binary refuses it. A runner now advertises the `retro` capability; update runners with the engine, since retro jobs lease only to one that does (issue #295).
