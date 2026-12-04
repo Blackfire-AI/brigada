@@ -322,8 +322,10 @@ func landTargetOf(ref string) string {
 }
 
 // mergeConflictRef performs a conflict round's pre-worker merge (§7.1):
-// it fetches the published ref the landing's squash conflicted on and
-// merges its head into the worktree's branch, no commit, honouring the
+// it fetches the published ref the landing's squash conflicted on — a
+// waiting ref, or the branch by name, so the head the remote holds is
+// the one merged and never the mirror's older copy — and merges its
+// head into the worktree's branch, no commit, honouring the
 // worktree's committed .gitattributes as the squash does — a merge=union
 // file takes both sides' additions instead of conflicting. Conflicts are
 // left in place, unstaged, for the worker to resolve and stage; the
@@ -351,9 +353,17 @@ func (w *workspace) mergeConflictRef(ctx context.Context, cfg *Config, grant *ap
 				cfg.Log.WarnContext(ctx, "conflict ref is gone from the remote (its landings were pushed?); merging the land target branch",
 					"job_id", grant.JobID, "task_id", grant.TaskID, "conflict_ref", ref, "target_branch", target)
 			}
+			if err := w.fetchBranch(ctx, target); err != nil {
+				return err
+			}
 			ref = "refs/heads/" + target
 		}
 	} else {
+		// The mirror keeps no brigada/ branch current (materializeMirror
+		// excludes them), so the head the remote holds is fetched by name.
+		if err := w.fetchBranch(ctx, ref); err != nil {
+			return err
+		}
 		ref = "refs/heads/" + ref
 	}
 	out, err := w.git(ctx, "-C", w.dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
