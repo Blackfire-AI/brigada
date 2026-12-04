@@ -32,8 +32,8 @@ tasks:
     base: ""
     effort: medium
     skills: ["schema-migration"]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-358-r2"
     rounds: 0
   - id: 359
     name: "setting"
