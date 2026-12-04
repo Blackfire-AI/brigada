@@ -145,9 +145,9 @@ tasks:
     deps: ["surfaces"]
     base: "surfaces"
     effort: medium
-    state: reviewing
+    state: running
     branch: "brigada/task-368"
-    rounds: 0
+    rounds: 1
   - id: 369
     name: "e2e"
     title: "#295 part 8: retro end-to-end test, close §14 (Closes #295)"
