@@ -101,8 +101,8 @@ tasks:
     base: "recover"
     tier: heavy
     effort: medium
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-364"
     rounds: 0
   - id: 365
     name: "apply"
