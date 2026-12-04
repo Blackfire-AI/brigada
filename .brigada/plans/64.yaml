@@ -123,9 +123,9 @@ tasks:
     deps: ["store", "setting"]
     base: ""
     effort: medium
-    state: reviewing
+    state: running
     branch: "brigada/task-366-r3"
-    rounds: 0
+    rounds: 1
   - id: 367
     name: "surfaces"
     title: "#295 part 7a: retro in status, history and the plan-done notification"
