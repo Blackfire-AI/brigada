@@ -740,6 +740,7 @@ The file is flat: `key: value` lines, no nesting except the `instructions` map o
 | `after_land` | command | none | A repo-relative command the runner runs after a successful land; its failure is reported, never undone. |
 | `land_ready` | command | none | A repo-relative command path the land job runs before landing and the push phase runs before its push: exit 0 lands, exit 1 holds and is re-checked every 10 minutes until the command exits 0 or `brigada land approve` releases it, anything else waits and retries. `scripts/land-ready.sh` is one for the staging branch's CI. |
 | `land_batch_max` | integer from 1 to 20 | `5` | The most landings one land job lands as a stack with one push ([section 5](#5-finishing-the-land-job)). `1` lands one task per job. |
+| `retro_min_tasks` | whole number | `0` (off) | Stored and shown for the retro offer, which is not built yet, so it changes nothing today; `0` or a negative value is off. |
 | `setup` | command | none | The environment step run before the worker and the check ([section 7](#7-plans-checks-and-reviews)). |
 | `setup_cache_key_files` | list of repo-relative files | none (no cache) | Files whose contents key the setup cache. |
 | `setup_timeout_minutes` | positive integer | `15` | How long `setup` may run. |
@@ -1579,6 +1580,7 @@ Every key that `brigada project set` and `project show` know, with each default 
 | `after_land` | `none` | yes |
 | `land_ready` | `none` | yes |
 | `land_batch_max` | `5` | yes |
+| `retro_min_tasks` | `0` | yes |
 | `default_check` | `none` | yes |
 | `worker_tools` | `agent default` | yes |
 | `setup` | `none` | yes |

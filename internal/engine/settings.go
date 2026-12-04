@@ -86,6 +86,10 @@ const (
 	// The batch bound (§6.3, §7.1): at most this many landings in one land
 	// job; 1 lands one task per job.
 	SettingLandBatchMax = "land_batch_max"
+	// The retro offer's threshold (§6.3, §14.1): the count of flagged
+	// tasks no retro has taken at which a closing plan makes the foreman
+	// a retro offer. 0, the default, is off, as any negative value is.
+	SettingRetroMinTasks = "retro_min_tasks"
 )
 
 // The land_batch_max bounds and default (§6.3).
@@ -120,7 +124,7 @@ const (
 var SettingKeys = []string{SettingApprovalMaxTasks, SettingApprovalBudget, SettingApprovalClasses, SettingApprovalProtectedPaths,
 	SettingApprovalToolGrants, SettingGatePlan, SettingGateLand, SettingGatePush, SettingPlanReview, SettingPlanReviewTier, SettingPlanReviewEffort,
 	SettingApprovalTiers, SettingApprovalRestarted, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
-	SettingDefaultCheck, SettingWorkerTools, SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout,
+	SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools, SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout,
 	SettingExtraRepos, SettingForemanRotateTokens, SettingForemanWakesPerDay, SettingPlanFiles, SettingPlanFileBranch,
 	SettingBranchRetentionDays, SettingTracker, SettingTrackerURL, SettingInstructions}
 
@@ -233,7 +237,7 @@ func parseSettingValue(key, value string) (json.RawMessage, error) {
 	case SettingApprovalMaxTasks, SettingApprovalBudget, SettingApprovalClasses, SettingApprovalProtectedPaths, SettingApprovalToolGrants,
 		SettingGatePlan, SettingGateLand, SettingGatePush, SettingPlanReview, SettingPlanReviewTier, SettingPlanReviewEffort,
 		SettingApprovalTiers, SettingApprovalRestarted, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
-		SettingDefaultCheck, SettingWorkerTools,
+		SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools,
 		SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingExtraRepos, SettingForemanRotateTokens, SettingForemanWakesPerDay, SettingPlanFiles, SettingPlanFileBranch,
 		SettingBranchRetentionDays, SettingTracker, SettingTrackerURL, SettingInstructions:
 	default:
@@ -394,6 +398,14 @@ func parseKnownValue(key, value string) (json.RawMessage, error) {
 		if err != nil || n < 1 || n > maxLandBatchMax {
 			return nil, fmt.Errorf("%w: %s takes a whole number from 1 to %d, got %q",
 				ErrInvalidSetting, key, maxLandBatchMax, value)
+		}
+		return json.RawMessage(strconv.Itoa(n)), nil
+	}
+	if key == SettingRetroMinTasks {
+		n, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s takes a whole number of flagged tasks (0 = off, the default; negative = off too), got %q",
+				ErrInvalidSetting, key, value)
 		}
 		return json.RawMessage(strconv.Itoa(n)), nil
 	}
@@ -630,6 +642,11 @@ func settingsViewTx(tx *sql.Tx, project int64, repo string, wakeBudgetDefault in
 			}
 		case SettingLandBatchMax:
 			sv.Value = strconv.Itoa(defaultLandBatchMax)
+			if n, ok := rawInt(cur); has && ok {
+				sv.Value = strconv.Itoa(n)
+			}
+		case SettingRetroMinTasks:
+			sv.Value = "0"
 			if n, ok := rawInt(cur); has && ok {
 				sv.Value = strconv.Itoa(n)
 			}
