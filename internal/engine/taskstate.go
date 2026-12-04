@@ -265,10 +265,13 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 	// gate's protected-path rule matches the paths the work touched,
 	// not the spec's words. A later round of the same attempt reports
 	// them again, its done overwriting the earlier set whole.
+	var cp struct {
+		ChangedPaths []string `json:"changed_paths"`
+		// Unchanged is the runner's word that the done branch changes
+		// nothing against the base (§14.2).
+		Unchanged bool `json:"unchanged"`
+	}
 	if haveResult {
-		var cp struct {
-			ChangedPaths []string `json:"changed_paths"`
-		}
 		if json.Unmarshal([]byte(c.Result), &cp) == nil && cp.ChangedPaths != nil {
 			if b, err := json.Marshal(cp.ChangedPaths); err == nil {
 				if _, err := tx.Exec(`UPDATE tasks SET changed_paths = ?, updated_at = ? WHERE id = ?`,
@@ -278,7 +281,20 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 			}
 		}
 	}
+	// A retro that found nothing to change (§14.2) is a result: the
+	// engine retires it, with no review and no landing.
+	noChangeRetro := false
+	if haveResult && wr.Status == workerDone && cp.Unchanged {
+		retro, err := retroTaskTx(tx, job.TaskID)
+		if err != nil {
+			return err
+		}
+		noChangeRetro = retro
+	}
 	switch {
+	case noChangeRetro:
+		_, err := e.retireTx(tx, job.ProjectID, []int64{job.TaskID}, RetroNoChange, RetireByEngine, now)
+		return err
 	case !haveResult || (wr.Status != workerDone && wr.Status != workerCheckFailed && wr.Status != workerNeedsHelp):
 		// A failure the retry policy could not carry, a stopped run, or
 		// a block that never parsed: all

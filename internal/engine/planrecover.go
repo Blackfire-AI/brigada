@@ -235,6 +235,7 @@ func (e *Engine) applyPlanFileTx(tx *sql.Tx, project int64, repo, defaultBranch 
 		return "", "", fmt.Errorf("rebuild plan %d: %w", p.ID, err)
 	}
 
+	var evidenceLost []int64
 	for _, t := range p.Tasks {
 		state := t.State
 		switch state {
@@ -252,12 +253,22 @@ func (e *Engine) applyPlanFileTx(tx *sql.Tx, project int64, repo, defaultBranch 
 			return "", "", fmt.Errorf("read task %d: %w", t.ID, err)
 		}
 		if known {
-			_, err = tx.Exec("UPDATE tasks SET name = ?, title = ?, class = ?, state = ?, branch = NULLIF(?, ''), tier = ?, effective_tier = ?, effort = ?, effective_effort = ?, review_tier = ?, review_effort = ?, caps = ?, wait_landed = ?, tool_grants = ?, updated_at = ? WHERE id = ?",
-				t.Name, t.Title, t.Class, state, t.Branch, taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, taskCapsJSON(t.Caps), t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), fmtTime(p.Updated), t.ID)
+			// The store's retro mark stands: a file never unmarks a
+			// retro the snapshot holds (§14.1).
+			_, err = tx.Exec("UPDATE tasks SET name = ?, title = ?, class = ?, state = ?, branch = NULLIF(?, ''), tier = ?, effective_tier = ?, effort = ?, effective_effort = ?, review_tier = ?, review_effort = ?, caps = ?, wait_landed = ?, tool_grants = ?, retro = MAX(retro, ?), updated_at = ? WHERE id = ?",
+				t.Name, t.Title, t.Class, state, t.Branch, taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, taskCapsJSON(t.Caps), t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), t.Retro, fmtTime(p.Updated), t.ID)
 		} else {
-			_, err = tx.Exec(`INSERT INTO tasks (id, plan_id, name, title, spec, check_cmd, class, state, base_ref, branch, caps, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, created_at, updated_at)
-				VALUES (?, ?, ?, ?, '', NULL, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				t.ID, p.ID, t.Name, t.Title, t.Class, state, defaultBranch, t.Branch, taskCapsJSON(t.Caps), taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), fmtTime(p.Created), fmtTime(p.Updated))
+			_, err = tx.Exec(`INSERT INTO tasks (id, plan_id, name, title, spec, check_cmd, class, state, base_ref, branch, caps, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, retro, created_at, updated_at)
+				VALUES (?, ?, ?, ?, '', NULL, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				t.ID, p.ID, t.Name, t.Title, t.Class, state, defaultBranch, t.Branch, taskCapsJSON(t.Caps), taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), t.Retro, fmtTime(p.Created), fmtTime(p.Updated))
+			// A retro restored from its file alone lost its evidence
+			// (§14.1): without an approving review — any state short of
+			// done that has not settled — no fix round could be written
+			// nor review judged, so the engine retires it below. A done
+			// retro was approved and keeps its way to the landing.
+			if t.Retro && state != taskDone && state != taskCancelled && state != taskRetired {
+				evidenceLost = append(evidenceLost, t.ID)
+			}
 		}
 		if err != nil {
 			return "", "", fmt.Errorf("rebuild task %d: %w", t.ID, err)
@@ -311,10 +322,17 @@ func (e *Engine) applyPlanFileTx(tx *sql.Tx, project int64, repo, defaultBranch 
 		}
 	}
 
+	if len(evidenceLost) > 0 {
+		if _, err := e.retireTx(tx, project, evidenceLost, RetroEvidenceLost, RetireByEngine, now); err != nil {
+			return "", "", err
+		}
+		detail = fmt.Sprintf("; retro task %v retired: its evidence was lost", evidenceLost)
+	}
+
 	if exists {
-		action, detail = PlanUpdated, "the file was newer than the snapshot's plan"
+		action, detail = PlanUpdated, "the file was newer than the snapshot's plan"+detail
 	} else {
-		action, detail = PlanRebuilt, "absent from the store"
+		action, detail = PlanRebuilt, "absent from the store"+detail
 	}
 	if _, err := appendEventTx(tx, evPlanRecovered, project, 0, 0, eventPayload{Plan: p.ID, Status: action, Count: int64(len(p.Tasks))}, now); err != nil {
 		return "", "", err

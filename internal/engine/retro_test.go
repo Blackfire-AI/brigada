@@ -563,3 +563,64 @@ func TestRetroOutcomesStayOutOfTheRecord(t *testing.T) {
 		}
 	}
 }
+
+// TestRetroWithNoChangeIsRetiredByTheEngine: a retro whose done run
+// changed nothing is retired (§14.2, §6.2), the engine its caller and
+// retro_no_change its reason, with no review queued; an ordinary task
+// with no diff goes to its review as before.
+func TestRetroWithNoChangeIsRetiredByTheEngine(t *testing.T) {
+	unchanged := Completion{Result: `{"status":"done","summary":"nothing to change","unchanged":true}`, CheckResult: passCheck}
+	for _, retro := range []bool{true, false} {
+		e := newEnv(t)
+		author := e.agented("author", "anthropic", "implement")
+		tasks := nTasks(1)
+		if retro {
+			e.offerOpen(1)
+			tasks = []PlanTask{retroTask()}
+		}
+		task := e.createPlan(tasks).Tasks[0].TaskID
+		g := e.leaseAny(author)
+		if g == nil {
+			t.Fatal("no work job to lease")
+		}
+		if ans := e.complete(g, unchanged); ans != AnsOK {
+			t.Fatalf("complete: %s", ans)
+		}
+		state := e.str("SELECT state FROM tasks WHERE id = ?", task)
+		reviews := e.int("SELECT COUNT(*) FROM jobs WHERE task_id = ? AND kind = 'review'", task)
+		if !retro {
+			if state != taskReviewing || reviews != 1 {
+				t.Errorf("ordinary task: state %q, %d reviews; want reviewing with one", state, reviews)
+			}
+			continue
+		}
+		if state != taskRetired || reviews != 0 {
+			t.Errorf("retro: state %q, %d reviews; want retired with none", state, reviews)
+		}
+		evs := e.retroEvents(evTaskRetired)
+		if len(evs) != 1 || evs[0].Caller != RetireByEngine || evs[0].Reason != RetroNoChange {
+			t.Errorf("task_retired = %+v, want the engine's retro_no_change", evs)
+		}
+	}
+}
+
+// TestStartRetroCursors: after a recovery with no snapshot each
+// project's cursor starts at its newest task, and a cursor that stands
+// is left alone.
+func TestStartRetroCursors(t *testing.T) {
+	e := newEnv(t)
+	newest := e.addTask("{}")
+	if err := e.eng.StartRetroCursors(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.int("SELECT task_id FROM retro_cursors WHERE project_id = ?", e.project); got != newest {
+		t.Errorf("cursor at %d, want the newest task %d", got, newest)
+	}
+	e.addTask("{}")
+	if err := e.eng.StartRetroCursors(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.int("SELECT task_id FROM retro_cursors WHERE project_id = ?", e.project); got != newest {
+		t.Errorf("a standing cursor moved to %d", got)
+	}
+}

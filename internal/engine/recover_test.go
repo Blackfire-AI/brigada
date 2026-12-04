@@ -381,3 +381,73 @@ func TestSnapshotIsOptInAndOutsideTheStore(t *testing.T) {
 		}
 	}
 }
+
+// TestRecoverRetroFromPlanFileAlone: a retro the plan file alone
+// restores (§14.1) keeps its mark; one without an approving review is
+// retired by the engine for its lost evidence, one already done keeps
+// its way to the landing, and the mirror writes the mark back.
+func TestRecoverRetroFromPlanFileAlone(t *testing.T) {
+	r := newRecoverEnv(t)
+	at := time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC)
+	r.pushFile(planfile.Plan{ID: 70, Title: "retro", State: "active", Created: at, Updated: at,
+		Tasks: []planfile.Task{{ID: 701, Title: "r", Class: "implement", State: "ready", Retro: true}}})
+	r.pushFile(planfile.Plan{ID: 71, Title: "approved retro", State: "active", Created: at, Updated: at,
+		Tasks: []planfile.Task{{ID: 711, Title: "r", Class: "implement", State: "done", Retro: true}}})
+	res := r.recoverPlans()
+	if got := r.str("SELECT state FROM tasks WHERE id = 701"); got != taskRetired {
+		t.Errorf("unapproved retro state = %q, want retired", got)
+	}
+	payload := r.str("SELECT payload FROM events WHERE kind = ? AND task_id = 701", evTaskRetired)
+	if !strings.Contains(payload, `"caller":"engine"`) || !strings.Contains(payload, RetroEvidenceLost) {
+		t.Errorf("task_retired = %s, want the engine's retro_evidence_lost", payload)
+	}
+	if got := r.str("SELECT state FROM tasks WHERE id = 711"); got != taskDone {
+		t.Errorf("approved retro state = %q, want done", got)
+	}
+	if n := r.int("SELECT COUNT(*) FROM tasks WHERE id IN (701, 711) AND retro = 1"); n != 2 {
+		t.Errorf("restored retro marks = %d, want 2", n)
+	}
+	for _, p := range res {
+		if p.PlanID == 70 && !strings.Contains(p.Detail, "evidence was lost") {
+			t.Errorf("plan 70 detail = %q, want the retirement named", p.Detail)
+		}
+	}
+	if !taskByID(t, r.planSnapshot(71), 711).Retro {
+		t.Error("the mirror lost the retro mark")
+	}
+}
+
+// TestRecoverKeepsASnapshotsRetro: a retro the store holds — as a
+// snapshot restored it — goes on when a newer file of its plan applies:
+// its mark, its bound offer and the cursor stay as they were (§14.1).
+func TestRecoverKeepsASnapshotsRetro(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.offerOpen(2)
+	res := r.createPlan([]PlanTask{retroTask()})
+	task := res.Tasks[0].TaskID
+	cursor := r.str("SELECT task_id || '@' || settled_at FROM retro_cursors WHERE project_id = ?", r.project)
+	later := r.clock.Now().Add(time.Hour)
+	r.pushFile(planfile.Plan{ID: res.PlanID, Title: "retro", State: "active", Created: later, Updated: later,
+		Tasks: []planfile.Task{{ID: task, Title: "r", Class: "implement", State: "ready"}}})
+	r.recoverPlans()
+	if got := r.str("SELECT state || ' ' || retro FROM tasks WHERE id = ?", task); got != "ready 1" {
+		t.Errorf("retro after recovery = %q, want ready and still a retro", got)
+	}
+	if got := r.int("SELECT COALESCE(retro_task_id, 0) FROM retro_offers WHERE project_id = ?", r.project); got != task {
+		t.Errorf("offer bound to %d, want %d", got, task)
+	}
+	if got := r.str("SELECT task_id || '@' || settled_at FROM retro_cursors WHERE project_id = ?", r.project); got != cursor {
+		t.Errorf("cursor = %s, want %s unmoved", got, cursor)
+	}
+}
+
+func taskByID(t *testing.T, p planfile.Plan, id int64) planfile.Task {
+	t.Helper()
+	for _, x := range p.Tasks {
+		if x.ID == id {
+			return x
+		}
+	}
+	t.Fatalf("plan %d has no task %d", p.ID, id)
+	return planfile.Task{}
+}

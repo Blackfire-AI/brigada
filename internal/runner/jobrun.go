@@ -824,6 +824,7 @@ func (r *jobRun) finish(ctx context.Context, ad adapter.Adapter, ws *workspace, 
 
 	result.Head = "" // the runner's to say, as the extra repositories' commits are
 	result.ChangedPaths = nil
+	result.Unchanged = false
 	if result.Status == statusDone {
 		if !r.finishDone(ctx, ws, &result, &comp) {
 			return
@@ -883,7 +884,7 @@ func (r *jobRun) finishDone(ctx context.Context, ws *workspace, result *WorkerRe
 	if paths, err := ws.changedPaths(ctx, r.grant.BaseRef); err != nil {
 		r.cfg.Log.WarnContext(ctx, "record the task's changed paths", "job_id", r.grant.JobID, "err", err)
 	} else {
-		result.ChangedPaths = paths
+		recordChangedPaths(result, paths)
 	}
 	if result.Branch == "" {
 		result.Branch = ws.branch

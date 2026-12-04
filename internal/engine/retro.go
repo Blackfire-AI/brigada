@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,14 @@ import (
 // offer a closing plan makes the foreman, its lapse, and the cursor that
 // moves when a retro task binds the offer. The engine selects; the
 // foreman decides whether a retro runs.
+
+// The engine's own retirements of a retro (§14.1, §14.2, §6.2): the
+// caller recorded on task_retired, and its reasons.
+const (
+	RetireByEngine    = "engine"
+	RetroNoChange     = "retro_no_change"     // the retro ended done with no diff
+	RetroEvidenceLost = "retro_evidence_lost" // restored from a plan file alone, not yet approved
+)
 
 // retroOfferMax bounds one offer (§14.1): the oldest flagged tasks after
 // the cursor, at most this many; the rest wait for the next offer.
@@ -406,4 +415,24 @@ func retroTaskTx(tx *sql.Tx, taskID int64) (bool, error) {
 		return false, fmt.Errorf("read the retro mark of task %d: %w", taskID, err)
 	}
 	return retro, nil
+}
+
+// StartRetroCursors places each project's retro cursor after a recovery
+// that had no snapshot (§14.1): at the newest task the plan files
+// restored, the recovery's moment its place in the settled order. Those
+// tasks carry no events and so no flags; only what settles afterwards
+// is counted. A project that already has a cursor, or no task, is left
+// alone.
+func (e *Engine) StartRetroCursors(ctx context.Context) error {
+	return e.store.Update(ctx, func(tx *sql.Tx) error {
+		now := fmtTime(e.cfg.Now())
+		_, err := tx.Exec(`INSERT INTO retro_cursors (project_id, task_id, settled_at, updated_at)
+			SELECT p.project_id, MAX(t.id), ?, ? FROM tasks t JOIN plans p ON p.id = t.plan_id
+			WHERE NOT EXISTS (SELECT 1 FROM retro_cursors c WHERE c.project_id = p.project_id)
+			GROUP BY p.project_id`, now, now)
+		if err != nil {
+			return fmt.Errorf("start the retro cursors: %w", err)
+		}
+		return nil
+	})
 }

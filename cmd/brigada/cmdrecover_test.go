@@ -186,3 +186,91 @@ func TestRecoverUsageListed(t *testing.T) {
 		t.Errorf("usage does not list recover:\n%s", out.String())
 	}
 }
+
+// loseStore removes the fixture's store, as a lost disk would.
+func (f recoverFixture) loseStore(t *testing.T) {
+	t.Helper()
+	if err := os.Remove(filepath.Join(f.state, "store.db")); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(filepath.Join(f.state, "store.db-wal"))
+	os.Remove(filepath.Join(f.state, "store.db-shm"))
+}
+
+// TestRecoverRetroBySnapshot: a snapshot holds the whole store, so a
+// retro, its bound offer and the cursor come back as they were (§14.1).
+func TestRecoverRetroBySnapshot(t *testing.T) {
+	f := newRecoverFixture(t, false)
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(f.state, "store.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := "2026-10-12T12:00:00.000000000Z"
+	err = st.Update(ctx, func(tx *sql.Tx) error {
+		for _, q := range []string{
+			`INSERT INTO tasks (id, plan_id, title, spec, class, state, base_ref, retro, created_at, updated_at) VALUES (10, 1, 'retro', 'look', 'implement', 'running', 'main', 1, '` + seed + `', '` + seed + `')`,
+			`INSERT INTO retro_offers (project_id, tasks, offered_at, retro_task_id) VALUES (1, '[{"task_id":3,"flags":["needs_help"]}]', '` + seed + `', 10)`,
+			`INSERT INTO retro_cursors (project_id, task_id, settled_at, updated_at) VALUES (1, 3, '` + seed + `', '` + seed + `')`,
+		} {
+			if _, err := tx.Exec(q); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		_, err = engine.New(st, engine.Config{SnapshotDir: f.snaps}).SnapshotIfDue(ctx)
+	}
+	st.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.loseStore(t)
+
+	if code, out, errOut := f.recover(t); code != 0 {
+		t.Fatalf("recover exit %d\nstdout: %s\nstderr: %s", code, out, errOut)
+	}
+	if got := f.query(t, "SELECT retro || ' ' || state FROM tasks WHERE id = 10"); got != "1 running" {
+		t.Errorf("retro task = %q, want it as the snapshot held it", got)
+	}
+	if got := f.query(t, "SELECT retro_task_id FROM retro_offers"); got != "10" {
+		t.Errorf("offer bound to %q, want 10", got)
+	}
+	if got := f.query(t, "SELECT task_id FROM retro_cursors WHERE project_id = 1"); got != "3" {
+		t.Errorf("cursor at %q, want 3", got)
+	}
+}
+
+// TestRecoverRetroByPlanFileAlone: with no snapshot a retro the file
+// shows unapproved is retired for its lost evidence, no offer is
+// restored, and the cursor starts at the newest restored task (§14.1).
+func TestRecoverRetroByPlanFileAlone(t *testing.T) {
+	f := newRecoverFixture(t, false)
+	later := time.Now().UTC().Add(time.Hour)
+	f.pushPlan(t, planfile.Plan{ID: 5, Title: "retro", State: "active", Created: later, Updated: later,
+		Tasks: []planfile.Task{{ID: 50, Title: "r", Class: "implement", State: "ready", Retro: true}}})
+	f.pushPlan(t, planfile.Plan{ID: 6, Title: "work", State: "active", Created: later, Updated: later,
+		Tasks: []planfile.Task{{ID: 60, Title: "w", Class: "implement", State: "ready"}}})
+	f.loseStore(t)
+
+	code, out, errOut := f.recover(t, "--repo", f.remote)
+	if code != 0 {
+		t.Fatalf("recover exit %d\nstdout: %s\nstderr: %s", code, out, errOut)
+	}
+	if !strings.Contains(out, "evidence was lost") {
+		t.Errorf("output does not name the retired retro:\n%s", out)
+	}
+	if got := f.query(t, "SELECT state || ' ' || retro FROM tasks WHERE id = 50"); got != "retired 1" {
+		t.Errorf("retro task = %q, want retired and still a retro", got)
+	}
+	if got := f.query(t, "SELECT json_extract(payload, '$.reason') FROM events WHERE kind = 'task_retired' AND task_id = 50"); got != engine.RetroEvidenceLost {
+		t.Errorf("retire reason = %q", got)
+	}
+	if got := f.query(t, "SELECT COUNT(*) FROM retro_offers"); got != "0" {
+		t.Errorf("offers = %s, want none restored", got)
+	}
+	if got := f.query(t, "SELECT task_id FROM retro_cursors"); got != "60" {
+		t.Errorf("cursor at %q, want the newest restored task 60", got)
+	}
+}

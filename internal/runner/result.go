@@ -88,6 +88,18 @@ type WorkerResult struct {
 	// continuing from it. The runner sets it; a worker's own block never
 	// carries it.
 	Diffstat *Diffstat `json:"diffstat,omitempty"`
+	// Unchanged says a done run's branch changes nothing against the
+	// task's base: the changed paths were read and there were none. A
+	// retro that found nothing to change is retired on it (§14.2). The
+	// runner sets it; a worker's own block never carries it.
+	Unchanged bool `json:"unchanged,omitempty"`
+}
+
+// recordChangedPaths sets a done run's changed paths (§6.3, §7.1) and
+// its unchanged mark (§14.2), from the paths the runner read.
+func recordChangedPaths(result *WorkerResult, paths []string) {
+	result.ChangedPaths = paths
+	result.Unchanged = len(paths) == 0
 }
 
 // Diffstat is a branch's size against a base: files changed, lines

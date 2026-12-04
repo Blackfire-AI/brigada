@@ -109,6 +109,13 @@ func Recover(ctx context.Context, cfg RecoverConfig) (RecoverReport, error) {
 	if err != nil {
 		return rep, fmt.Errorf("recover: %w", err)
 	}
+	if rep.Snapshot == "" {
+		// No snapshot: no offer is restored, and each project's retro
+		// cursor starts at the newest restored task (§14.1).
+		if err := eng.StartRetroCursors(ctx); err != nil {
+			return rep, fmt.Errorf("recover: %w", err)
+		}
+	}
 	if rep.Epoch, err = eng.MarkRecovered(ctx); err != nil {
 		return rep, fmt.Errorf("recover: %w", err)
 	}
