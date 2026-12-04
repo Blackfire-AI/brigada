@@ -42,7 +42,7 @@ Stats sum known counters per agent and class from every job, including work, fix
 
 The config override `tier.<harness>/<model>` (same shape as `cost.`, §8.1) corrects the table for every agent of that harness/model, as `cost.` does. Because the tier is an attribute of the agent, like effort, the outcome record keeps its key (repo, class, agent); records earned under one tier stay attached to the agent when an override changes its label. `stats` and `capacity` (§12.2) show the tier beside each agent.
 
-A retro's jobs (§14.3, not built) are designed to be placed and scored as an `implement` task's and to add nothing to the outcome record.
+A retro's jobs (§14.3) are placed and scored as an `implement` task's and add nothing to the outcome record: neither the retro's end nor its reviews are counted.
 
 - **Fallback** (cap-0 rule): a task whose tier has eligible agents that are all cap-blocked waits in the queue (§8.1): a cheap wait beats a heavier model. A cap that is merely full waits, but an agent whose model cap or account cap is exactly 0 — or whose account is headroom-zeroed for a task job (§8.2) — can never run, so it counts as unavailable: a tier whose agents are all capped at 0 falls back as if it had no ready agent.
 

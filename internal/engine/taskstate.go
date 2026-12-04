@@ -1636,6 +1636,9 @@ func recordOutcomeTx(tx *sql.Tx, job *jobRow, now time.Time) error {
 	if err := resetClassCooldownTx(tx, job.AgentID, string(KindReview)); err != nil {
 		return err
 	}
+	if retro, err := retroTaskTx(tx, job.TaskID); err != nil || retro {
+		return err // a retro's review adds nothing to the record (§14.3)
+	}
 	_, err = tx.Exec(`INSERT INTO outcomes (project_id, agent_id, class, skills, attempts, successes, updated_at)
 		VALUES (?, ?, ?, ?, 1, 1, ?)
 		ON CONFLICT(project_id, agent_id, class, skills) DO UPDATE SET
@@ -1668,6 +1671,9 @@ func recordReviewFailureTx(tx *sql.Tx, job *jobRow, now time.Time) error {
 	if err := recordClassFailureTx(tx, job.AgentID, string(KindReview), now); err != nil {
 		return err
 	}
+	if retro, err := retroTaskTx(tx, job.TaskID); err != nil || retro {
+		return err // a retro's review adds nothing to the record (§14.3)
+	}
 	_, err = tx.Exec(`INSERT INTO outcomes (project_id, agent_id, class, skills, attempts, successes, updated_at)
 		VALUES (?, ?, ?, ?, 1, 0, ?)
 		ON CONFLICT(project_id, agent_id, class, skills) DO UPDATE SET
@@ -1689,12 +1695,20 @@ func recordReviewFailureTx(tx *sql.Tx, job *jobRow, now time.Time) error {
 // nobody to score and records nothing. The task's state guards the
 // count: a task already past its end (done, failed, cancelled, or parked
 // at needs_foreman by the same end) was counted once, so a second
-// processing of the same end adds nothing. It runs before the transition
+// processing of the same end adds nothing. A retro task counts nothing
+// (§14.3), and neither does its review (recordOutcomeTx,
+// recordReviewFailureTx). It runs before the transition
 // that moves the state, in that transition's transaction.
 func recordTaskOutcomeTx(tx *sql.Tx, job *jobRow, success bool, now time.Time) error {
 	var state, class string
-	if err := tx.QueryRow("SELECT state, class FROM tasks WHERE id = ?", job.TaskID).Scan(&state, &class); err != nil {
+	var retro bool
+	if err := tx.QueryRow("SELECT state, class, retro FROM tasks WHERE id = ?", job.TaskID).Scan(&state, &class, &retro); err != nil {
 		return fmt.Errorf("read task %d: %w", job.TaskID, err)
+	}
+	if retro {
+		// A retro's outcomes would distort the implement class's record
+		// (§14.3): its end counts nothing.
+		return nil
 	}
 	switch state {
 	case taskDone, taskFailed, taskCancelled, taskNeedsForeman:

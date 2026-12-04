@@ -293,6 +293,9 @@ func (e *Engine) amendPlanTx(tx *sql.Tx, project, plan int64, am PlanAmendment, 
 	// task's does (§5.9, §5.10), before anything is written.
 	addSnaps := make([]TaskInstructions, len(am.Add))
 	for i, t := range am.Add {
+		if t.Retro {
+			return AmendPlanResult{}, fmt.Errorf("added task %d %q: plan_amend never adds a retro task; a retro is the one task of a plan_create answering the open retro offer (§14.1)", i+1, t.Name)
+		}
 		if err := validateTaskTierEffort(t); err != nil {
 			return AmendPlanResult{}, fmt.Errorf("added task %d %q: %w", i+1, t.Name, err)
 		}

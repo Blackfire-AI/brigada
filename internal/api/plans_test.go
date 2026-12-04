@@ -632,3 +632,41 @@ func TestPlanAmendNoteRoundTrip(t *testing.T) {
 		t.Errorf("note on a cancelled task: err = %v, want the state named", err)
 	}
 }
+
+// TestPlanRetroRoundTrip: a task's retro mark crosses the client and the
+// endpoints to the engine (§14.1): plan_create with no open offer and
+// plan_amend adding a retro are both refused with the engine's words.
+func TestPlanRetroRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	st := openFreshStore(t, filepath.Join(t.TempDir(), "store.db"))
+	t.Cleanup(func() { st.Close() })
+	eng := engine.New(st, engine.Config{PlanReview: &planReviewOff})
+	if _, err := eng.SetProjectForeman(ctx, "https://example.invalid/retro.git", "claude", "sonnet"); err != nil {
+		t.Fatal(err)
+	}
+	tokens := filepath.Join(t.TempDir(), "tokens")
+	if err := os.WriteFile(tokens, []byte(tokenFileBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(ctx, st, eng, nil, tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewClientWithHTTPClient(&http.Client{Transport: funcTransport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, r)
+		return w.Result(), nil
+	})}, "foreman-secret-1")
+	_, err = c.CreatePlan(ctx, PlanCreate{Title: "retro", Tasks: []PlanTask{{Spec: "look", Retro: true}}}, "retro-plan")
+	if err == nil || !strings.Contains(err.Error(), "no retro offer is open") {
+		t.Errorf("retro plan_create = %v, want the no-offer refusal", err)
+	}
+	plan, err := c.CreatePlan(ctx, PlanCreate{Title: "work", Tasks: []PlanTask{{Spec: "build it"}}}, "work-plan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.AmendPlan(ctx, plan.PlanID, PlanAmend{Add: []PlanTask{{Spec: "look", Retro: true}}}, "retro-amend")
+	if err == nil || !strings.Contains(err.Error(), "never adds a retro") {
+		t.Errorf("retro plan_amend = %v, want it refused", err)
+	}
+}

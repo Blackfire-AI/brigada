@@ -40,7 +40,7 @@ Task jobs are keyed `task:<id>`: one live job per key makes duplicate job creati
 
 **Project foreman set.**
 
-- `plan_create` · `plan_amend` (both take a task's `skills`, §5.10, and `tool_grants`, §6.1; in the retro's design, not built, a task with `retro` set is taken by `plan_create` only as the one task of a plan answering an open retro offer, and `plan_amend` never adds one, §14.1; each `cancel` entry is a task by name or id, or `{task, reason}`)
+- `plan_create` · `plan_amend` (both take a task's `skills`, §5.10, and `tool_grants`, §6.1; a task with `retro` set is taken by `plan_create` only as the one task of a plan answering the open retro offer, naming no check, deps, skills, extra repositories or tool grants, and `plan_amend` never adds one, §14.1; each `cancel` entry is a task by name or id, or `{task, reason}`)
 - `plan_accept` (accept a plan its review parked, with a reason)
 - `task_restart` (a parked task's fresh attempt; with `stop_running`, also a task whose job is live: stopped keeping its branch, the fresh attempt seeded from it, §5.6)
 - `task_cancel` (takes an optional `reason`; a reason is expected on every cancel, from either tool, and is recorded verbatim on the task's `task_cancelled_by_amend` event, a cancel without one recorded as "no reason given", §6.2)

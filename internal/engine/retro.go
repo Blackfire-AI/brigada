@@ -329,3 +329,81 @@ func bindRetroOfferTx(tx *sql.Tx, project, retroTask int64, now time.Time) error
 	}
 	return nil
 }
+
+// refuseRetroPlanTx checks a plan that holds a retro task (§14.1): the
+// task is the plan's only one, an implement task naming no check, deps,
+// skills, extra repositories or tool grants, and the project has an open
+// offer for it to bind. A plan with no retro task passes.
+func refuseRetroPlanTx(tx *sql.Tx, project int64, tasks []PlanTask) error {
+	retro := -1
+	for i, t := range tasks {
+		if t.Retro {
+			retro = i
+			break
+		}
+	}
+	if retro < 0 {
+		return nil
+	}
+	if len(tasks) != 1 {
+		return fmt.Errorf("task %d is a retro, which shares its plan with no other task: a retro plan holds the retro alone (§14.1)", retro+1)
+	}
+	t := tasks[0]
+	if t.Class != "" && t.Class != "implement" {
+		return fmt.Errorf("the retro task has class %q: a retro is an implement task (§14)", t.Class)
+	}
+	var named []string
+	if t.Check != "" {
+		named = append(named, "a check")
+	}
+	if len(t.Deps) > 0 || t.Base != "" || t.Continue != "" {
+		named = append(named, "deps")
+	}
+	if len(t.Skills) > 0 {
+		named = append(named, "skills")
+	}
+	if t.ExtraRepos != nil {
+		named = append(named, "extra repositories")
+	}
+	if len(t.ToolGrants) > 0 {
+		named = append(named, "tool grants")
+	}
+	if len(named) > 0 {
+		return fmt.Errorf("the retro task names %s: a retro takes none — its check is the project's default_check, and the engine lists the files it may change (§14.1, §14.3)", strings.Join(named, ", "))
+	}
+	var open int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM retro_offers
+		WHERE project_id = ? AND retro_task_id IS NULL AND lapsed_at IS NULL`, project).Scan(&open); err != nil {
+		return fmt.Errorf("read the open retro offer of project %d: %w", project, err)
+	}
+	if open > 0 {
+		return nil
+	}
+	// No open offer: say whether the last one was already answered.
+	var bound sql.NullInt64
+	err := tx.QueryRow(`SELECT retro_task_id FROM retro_offers WHERE project_id = ? ORDER BY id DESC LIMIT 1`, project).Scan(&bound)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read the last retro offer of project %d: %w", project, err)
+	}
+	if bound.Valid {
+		return fmt.Errorf("the retro offer already has task %d: a retro answers an open offer, and this one is taken (§14.1)", bound.Int64)
+	}
+	return fmt.Errorf("no retro offer is open: a retro task answers the open offer a retro_offered event made (§14.1)")
+}
+
+// retroTaskTx reports whether the task is a retro (§14): its jobs are
+// kept out of the outcome record (§14.3). A job with no task is none.
+func retroTaskTx(tx *sql.Tx, taskID int64) (bool, error) {
+	if taskID == 0 {
+		return false, nil
+	}
+	var retro bool
+	err := tx.QueryRow("SELECT retro FROM tasks WHERE id = ?", taskID).Scan(&retro)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the retro mark of task %d: %w", taskID, err)
+	}
+	return retro, nil
+}

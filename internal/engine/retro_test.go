@@ -444,3 +444,122 @@ func TestRestartRecordsItsCaller(t *testing.T) {
 		t.Error("continue and stop_running combined were taken")
 	}
 }
+
+// offerOpen makes the project an open offer over n flagged tasks and
+// returns them oldest first.
+func (e *env) offerOpen(n int) []int64 {
+	e.t.Helper()
+	e.setSettings(`{"retro_min_tasks": 1}`)
+	ids := e.seedFlagged(n)
+	e.retroClose()
+	if _, ok := e.openOffer(); !ok {
+		e.t.Fatal("no offer opened")
+	}
+	return ids
+}
+
+func retroTask() PlanTask {
+	return PlanTask{Spec: "look at how the workers keep missing the docs", Retro: true}
+}
+
+// TestRetroPlanCreateBindsTheOffer: plan_create takes one retro task,
+// marks it, binds it to the open offer and moves the cursor to the
+// offer's last task (§14.1); a second retro finds the offer taken.
+func TestRetroPlanCreateBindsTheOffer(t *testing.T) {
+	e := newEnv(t)
+	ids := e.offerOpen(3)
+	res := e.createPlan([]PlanTask{retroTask()})
+	task := res.Tasks[0].TaskID
+	if got := e.int("SELECT retro FROM tasks WHERE id = ?", task); got != 1 {
+		t.Errorf("task retro = %d, want 1", got)
+	}
+	if got := e.int("SELECT COALESCE(retro_task_id, 0) FROM retro_offers WHERE project_id = ?", e.project); got != task {
+		t.Errorf("offer bound to %d, want task %d", got, task)
+	}
+	if got := e.int("SELECT task_id FROM retro_cursors WHERE project_id = ?", e.project); got != ids[2] {
+		t.Errorf("cursor at %d, want the offer's last task %d", got, ids[2])
+	}
+	if res.State != "active" || res.Tasks[0].JobID == 0 {
+		t.Errorf("retro plan = %+v, want active with its work queued", res)
+	}
+	_, err := e.eng.CreatePlan(e.ctx, e.project, "again", []PlanTask{retroTask()})
+	if err == nil || !strings.Contains(err.Error(), "already has task") {
+		t.Errorf("second retro = %v, want the offer named taken", err)
+	}
+}
+
+// TestRetroPlanCreateRefusals: each refusal of §14.1, with nothing
+// written, and plan_amend never adds a retro.
+func TestRetroPlanCreateRefusals(t *testing.T) {
+	e := newEnv(t)
+	_, err := e.eng.CreatePlan(e.ctx, e.project, "retro", []PlanTask{retroTask()})
+	if err == nil || !strings.Contains(err.Error(), "no retro offer is open") {
+		t.Errorf("retro with no offer = %v, want no open offer", err)
+	}
+	e.offerOpen(2)
+	with := func(f func(*PlanTask)) []PlanTask {
+		rt := retroTask()
+		f(&rt)
+		return []PlanTask{rt}
+	}
+	cases := []struct {
+		name  string
+		tasks []PlanTask
+		want  string
+	}{
+		{"shares its plan", []PlanTask{retroTask(), {Spec: "other work"}}, "shares its plan"},
+		{"another class", with(func(p *PlanTask) { p.Class = "answer" }), "implement task"},
+		{"a check", with(func(p *PlanTask) { p.Check = "make lint" }), "a check"},
+		{"deps", with(func(p *PlanTask) { p.Deps = []string{"1"} }), "deps"},
+		{"skills", with(func(p *PlanTask) { p.Skills = []string{"go"} }), "skills"},
+		{"extra repositories", with(func(p *PlanTask) { p.ExtraRepos = []ExtraRepo{} }), "extra repositories"},
+		{"tool grants", with(func(p *PlanTask) { p.ToolGrants = []string{"Bash(git add:*)"} }), "tool grants"},
+	}
+	plans := e.int("SELECT COUNT(*) FROM plans")
+	for _, c := range cases {
+		_, err := e.eng.CreatePlan(e.ctx, e.project, "retro", c.tasks)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err = %v, want %q named", c.name, err, c.want)
+		}
+	}
+	if got := e.int("SELECT COUNT(*) FROM plans"); got != plans {
+		t.Errorf("plans = %d after refusals, want %d", got, plans)
+	}
+	if n := e.int("SELECT COUNT(*) FROM retro_offers WHERE retro_task_id IS NOT NULL"); n != 0 {
+		t.Errorf("bound offers = %d after refusals, want none", n)
+	}
+
+	res := e.createPlan(nTasks(1))
+	_, err = e.eng.AmendPlan(e.ctx, e.project, res.PlanID, PlanAmendment{Add: []PlanTask{retroTask()}, Caller: "foreman"})
+	if err == nil || !strings.Contains(err.Error(), "never adds a retro") {
+		t.Errorf("amend adding a retro = %v, want it refused", err)
+	}
+	if n := e.int("SELECT COUNT(*) FROM tasks WHERE retro = 1"); n != 0 {
+		t.Errorf("retro tasks after the refused amend = %d, want none", n)
+	}
+}
+
+// TestRetroOutcomesStayOutOfTheRecord: a retro's work and review add
+// nothing to the outcome record (§14.3), where the same run of an
+// ordinary task counts.
+func TestRetroOutcomesStayOutOfTheRecord(t *testing.T) {
+	for _, retro := range []bool{false, true} {
+		e := newEnv(t)
+		author := e.agented("author", "anthropic", "implement")
+		reviewer := e.agented("reviewer", "google", "implement", "review")
+		tasks := nTasks(1)
+		if retro {
+			e.offerOpen(1)
+			tasks = []PlanTask{retroTask()}
+		}
+		res := e.createPlan(tasks)
+		e.runTaskToDone(res.Tasks[0].TaskID, author, reviewer)
+		n := e.int("SELECT COUNT(*) FROM outcomes WHERE class <> 'plan'")
+		if retro && n != 0 {
+			t.Errorf("retro outcome rows = %d, want none", n)
+		}
+		if !retro && n == 0 {
+			t.Error("an ordinary task recorded no outcome: the comparison proves nothing")
+		}
+	}
+}

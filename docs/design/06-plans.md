@@ -2,7 +2,7 @@
 
 ## 6.1 Task graph
 
-A plan is a DAG of tasks with dependencies. Task fields: title, spec, check, class (`implement` | `review` | `answer` | …), deps, repo and base ref, caps, tier and effort, skills (an ordered list of skill names, §5.10, resolved once at creation with their texts and digests), `wait_landed`, `retro` (designed, not built: it marks an implement task as a retro, §14), and tool grants (an allowlisted list of Claude Code permission patterns, below).
+A plan is a DAG of tasks with dependencies. Task fields: title, spec, check, class (`implement` | `review` | `answer` | …), deps, repo and base ref, caps, tier and effort, skills (an ordered list of skill names, §5.10, resolved once at creation with their texts and digests), `wait_landed`, `retro` (it marks an implement task as a retro, §14: `plan_create` takes one only as the one task of a plan answering the open retro offer, and binds it to that offer, §14.1), and tool grants (an allowlisted list of Claude Code permission patterns, below).
 
 The optional boolean task field `wait_landed` (default false) marks a dependent whose release waits for landing rather than mere completion: a task with `wait_landed` true stays pending until every `implement` dependency has actually landed on the target, where a plain dependent is released as soon as its dependencies are done. `plan_create` and `plan_amend`'s `add` take it, `status` shows it beside tier and effort, and the plan file carries it (§6.4).
 

@@ -169,6 +169,7 @@ var tools = []Tool{
 							"skills":        taskSkillsSchema,
 							"wait_landed":   map[string]any{"type": "boolean", "description": "wait for landing, not mere completion: the task stays pending until every implement dependency has actually landed on the target, rather than releasing as soon as its dependencies are done; default false"},
 							"tool_grants":   taskToolGrantsSchema,
+							"retro":         map[string]any{"type": "boolean", "description": "make the task a retro, the answer to the open retro offer a retro_offered event made: it changes the project's role instructions and skills from the offered tasks' record. It must be the plan's only task, an implement task naming no check, deps, skills, extra_repos or tool_grants, and is refused when no offer is open or the offer already has a task; its spec says what to look at, never repeating the evidence. Default false"},
 						},
 						"required": []string{"spec"},
 					},
