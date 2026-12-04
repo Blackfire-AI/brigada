@@ -239,6 +239,7 @@ func StatusSections(st Status) string {
 		if in.State == "file" {
 			line += fmt.Sprintf(", %d bytes, sha256 %s", in.Bytes, in.Digest)
 		}
+		line += RetroSource(in.Source, in.RetroCommit)
 		if in.GeneratedFrom != "" {
 			line += ", generated from " + in.GeneratedFrom
 		}
@@ -252,6 +253,7 @@ func StatusSections(st Status) string {
 	}
 	for _, skill := range st.Skills {
 		line := fmt.Sprintf("skill %s (project #%d): %s, sha256 %s, used %d times", skill.Name, skill.ProjectID, skill.Description, skill.Digest, skill.TimesUsed)
+		line += RetroSource(skill.Source, skill.RetroCommit)
 		if skill.ChangedSinceImport != nil {
 			line += fmt.Sprintf(", changed since import %t", *skill.ChangedSinceImport)
 		}

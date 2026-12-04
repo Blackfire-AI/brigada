@@ -70,6 +70,13 @@ type Skill struct {
 	Text       string `json:"text"`
 	Digest     string `json:"digest,omitempty"`
 	TreeDigest string `json:"tree_digest,omitempty"`
+	// Source is where the stored text came from: imported, or retro for
+	// a SKILL.md a landed retro stored (§14.4), with the landed commit
+	// and the digest of the text it replaced ('' for a skill the retro
+	// added). The store sets them; an import's skill carries none.
+	Source         string `json:"source,omitempty"`
+	RetroCommit    string `json:"retro_commit,omitempty"`
+	ReplacedDigest string `json:"replaced_digest,omitempty"`
 }
 
 // validateSkill checks one skill of an import and fills its defaults: a
@@ -242,9 +249,35 @@ func (e *Engine) Skills(ctx context.Context, repoURL string) ([]Skill, error) {
 	return out, nil
 }
 
-// projectSkillsTx reads a project's imported skills, keyed by name.
+// setSkillRetroTx stores one SKILL.md as a landed retro applies it
+// (§14.4): validated as an import's skill, with the source retro, the
+// landed commit and the digest of the text it replaced
+// (skills.retro_commit, .replaced_digest; ” for a skill the retro
+// added). The skill's other rows stand: a retro never touches a skill
+// it did not change.
+func setSkillRetroTx(tx *sql.Tx, project int64, s Skill, commit, replacedDigest string) error {
+	if err := validateSkill(&s); err != nil {
+		return err
+	}
+	if commit == "" {
+		return fmt.Errorf("%w: skill %s of a retro needs its landed commit", ErrInvalidSetting, s.Name)
+	}
+	if _, err := tx.Exec(`INSERT INTO skills (project_id, name, description, for_role, text, digest, tree_digest, source, retro_commit, replaced_digest)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (project_id, name) DO UPDATE SET
+			description = excluded.description, for_role = excluded.for_role, text = excluded.text,
+			digest = excluded.digest, tree_digest = excluded.tree_digest, source = excluded.source,
+			retro_commit = excluded.retro_commit, replaced_digest = excluded.replaced_digest`,
+		project, s.Name, s.Description, s.For, s.Text, s.Digest, s.TreeDigest, SourceRetro, commit, replacedDigest); err != nil {
+		return fmt.Errorf("store the retro skill %s of project %d: %w", s.Name, project, err)
+	}
+	return nil
+}
+
+// projectSkillsTx reads a project's stored skills, keyed by name, each
+// with its source: imported, or retro with its commit (§14.4).
 func projectSkillsTx(tx *sql.Tx, project int64) (map[string]Skill, error) {
-	rows, err := tx.Query(`SELECT name, description, for_role, text, digest, tree_digest FROM skills WHERE project_id = ?`, project)
+	rows, err := tx.Query(`SELECT name, description, for_role, text, digest, tree_digest, source, retro_commit, replaced_digest FROM skills WHERE project_id = ?`, project)
 	if err != nil {
 		return nil, fmt.Errorf("read the skills of project %d: %w", project, err)
 	}
@@ -252,7 +285,7 @@ func projectSkillsTx(tx *sql.Tx, project int64) (map[string]Skill, error) {
 	out := map[string]Skill{}
 	for rows.Next() {
 		var s Skill
-		if err := rows.Scan(&s.Name, &s.Description, &s.For, &s.Text, &s.Digest, &s.TreeDigest); err != nil {
+		if err := rows.Scan(&s.Name, &s.Description, &s.For, &s.Text, &s.Digest, &s.TreeDigest, &s.Source, &s.RetroCommit, &s.ReplacedDigest); err != nil {
 			return nil, fmt.Errorf("read the skills of project %d: %w", project, err)
 		}
 		out[s.Name] = s

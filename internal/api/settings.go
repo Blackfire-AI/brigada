@@ -250,3 +250,14 @@ func (c *Client) ProjectSettings(ctx context.Context, repoURL string) (engine.Pr
 	}
 	return out, nil
 }
+
+// RetroSource renders the source of a role text or a skill a landed
+// retro stored as §13.1 shows it, " (retro <commit>)" with the commit
+// cut to 12 characters as an import's hash is; "" for any other source,
+// whose line stays as it was.
+func RetroSource(source, commit string) string {
+	if source != engine.SourceRetro {
+		return ""
+	}
+	return " (retro " + shortVersion(commit) + ")"
+}

@@ -45,6 +45,12 @@ const (
 // with the defaults version in the settings-version column.
 const SourceGenerated = "generated"
 
+// SourceRetro is the source of a role text or a skill a landed retro
+// stored once its commit was published (§14.4), with the landed commit
+// and the digest of the text it replaced; shown as `(retro <commit>)`
+// (§13.1).
+const SourceRetro = "retro"
+
 // MaxRoleInstructionBytes bounds one role's text: the same starting
 // value as the worker setting's (§5.9), refused above, never truncated.
 const MaxRoleInstructionBytes = MaxInstructionsBytes
@@ -59,15 +65,22 @@ type RoleInstruction struct {
 	// RoleStateFile.
 	State string `json:"state"`
 	// Source is where the text came from: default (not configured),
-	// generated (seeded from the embedded defaults), local or imported.
+	// generated (seeded from the embedded defaults), local, imported or
+	// retro (stored by a landed retro, §14.4).
 	Source string `json:"source"`
 	// Version is the settings version the text is pinned to: the import
 	// hash for an imported text, the defaults version for a generated
 	// one, empty for a local text.
 	Version string `json:"version,omitempty"`
+	// RetroCommit is the landed commit of the retro that stored a
+	// retro text, and ReplacedDigest the digest of the text it replaced
+	// (§14.4); both empty for every other source.
+	RetroCommit    string `json:"retro_commit,omitempty"`
+	ReplacedDigest string `json:"replaced_digest,omitempty"`
 	// Provenance is the one-line reading of the source, the way the
 	// foreman's status shows it: "generated from <version>, by upgrade"
-	// for a seeded text, the source word otherwise.
+	// for a seeded text, "retro <commit>" for a retro's, the source word
+	// otherwise.
 	Provenance string `json:"provenance"`
 	Bytes      int    `json:"bytes"`
 	Digest     string `json:"digest"`
@@ -77,9 +90,12 @@ type RoleInstruction struct {
 	Text string `json:"text,omitempty"`
 }
 
-func provenanceLine(source, version string) string {
-	if source == SourceGenerated {
+func provenanceLine(source, version, retroCommit string) string {
+	switch source {
+	case SourceGenerated:
 		return fmt.Sprintf("generated from %s, by upgrade", version)
+	case SourceRetro:
+		return SourceRetro + " " + retroCommit
 	}
 	return source
 }
@@ -114,15 +130,43 @@ func validateRoleText(role, text string) error {
 
 // upsertRoleInstructionTx writes one role's row: the text, its source
 // and the settings version it is pinned to, and the digest of the text.
+// A row a retro stored loses its retro commit and replaced digest: the
+// text that carried them is gone.
 func upsertRoleInstructionTx(tx *sql.Tx, project int64, role, text, source, version string, now time.Time) error {
 	digest := instructionsDigest(text)
 	if _, err := tx.Exec(`INSERT INTO role_instructions (project_id, role, text, source, settings_version, digest, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (project_id, role) DO UPDATE SET
 			text = excluded.text, source = excluded.source, settings_version = excluded.settings_version,
-			digest = excluded.digest, updated_at = excluded.updated_at`,
+			digest = excluded.digest, updated_at = excluded.updated_at,
+			retro_commit = '', replaced_digest = ''`,
 		project, role, text, source, version, digest, fmtTime(now)); err != nil {
 		return fmt.Errorf("store the %s instructions of project %d: %w", role, project, err)
+	}
+	return nil
+}
+
+// setRoleRetroTx stores one role's text as a landed retro applies it
+// (§14.4): the source retro, the landed commit and the digest of the
+// text it replaced (role_instructions.retro_commit, .replaced_digest),
+// with no settings version. The role and the text are checked as an
+// import's; the commit is required. The application that calls it
+// validates every text first, so it is all or nothing (§14.4).
+func setRoleRetroTx(tx *sql.Tx, project int64, role, text, commit, replacedDigest string, now time.Time) error {
+	if err := ValidateRoleText(role, text); err != nil {
+		return err
+	}
+	if commit == "" {
+		return fmt.Errorf("%w: the %s text of a retro needs its landed commit", ErrInvalidSetting, role)
+	}
+	if _, err := tx.Exec(`INSERT INTO role_instructions (project_id, role, text, source, settings_version, digest, updated_at, retro_commit, replaced_digest)
+		VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)
+		ON CONFLICT (project_id, role) DO UPDATE SET
+			text = excluded.text, source = excluded.source, settings_version = excluded.settings_version,
+			digest = excluded.digest, updated_at = excluded.updated_at,
+			retro_commit = excluded.retro_commit, replaced_digest = excluded.replaced_digest`,
+		project, role, text, SourceRetro, instructionsDigest(text), fmtTime(now), commit, replacedDigest); err != nil {
+		return fmt.Errorf("store the retro %s instructions of project %d: %w", role, project, err)
 	}
 	return nil
 }
@@ -132,9 +176,9 @@ func upsertRoleInstructionTx(tx *sql.Tx, project int64, role, text, source, vers
 // fallback'): no text of its own, the source reading default, and at
 // run time the engine never falls back to a text in the binary.
 func roleInstructionTx(tx *sql.Tx, project int64, repo, role string) (RoleInstruction, error) {
-	var text, source, version, digest string
-	err := tx.QueryRow("SELECT text, source, settings_version, digest FROM role_instructions WHERE project_id = ? AND role = ?", project, role).
-		Scan(&text, &source, &version, &digest)
+	var text, source, version, digest, retroCommit, replaced string
+	err := tx.QueryRow("SELECT text, source, settings_version, digest, retro_commit, replaced_digest FROM role_instructions WHERE project_id = ? AND role = ?", project, role).
+		Scan(&text, &source, &version, &digest, &retroCommit, &replaced)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RoleInstruction{
 			ProjectID: project, RepoURL: repo, Role: role,
@@ -148,10 +192,11 @@ func roleInstructionTx(tx *sql.Tx, project int64, repo, role string) (RoleInstru
 	out := RoleInstruction{
 		ProjectID: project, RepoURL: repo, Role: role,
 		State: RoleStateFile, Source: source, Version: version,
-		Provenance: provenanceLine(source, version),
+		RetroCommit: retroCommit, ReplacedDigest: replaced,
+		Provenance: provenanceLine(source, version, retroCommit),
 		Bytes:      len(text), Digest: digest,
 	}
-	if (source == SourceLocal || source == SourceImported) && text == "" {
+	if (source == SourceLocal || source == SourceImported || source == SourceRetro) && text == "" {
 		// A local mark, or an empty role file an import read (§5.9):
 		// no text applies.
 		out.State = RoleStateEmptyByChoice

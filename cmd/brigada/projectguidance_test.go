@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Blackfire-AI/brigada/internal/lifecycle"
+	"github.com/Blackfire-AI/brigada/internal/store"
 )
 
 func writeRepoFile(t *testing.T, rel, text string) {
@@ -311,5 +316,51 @@ func TestProjectShowRoleStates(t *testing.T) {
 		if strings.Contains(l, "bytes") || strings.Contains(l, "sha256") || strings.Contains(l, "generated from") || strings.Contains(l, "edited") {
 			t.Errorf("%s shows more than its state: %q", role, l)
 		}
+	}
+}
+
+// TestProjectShowRetroSource: `project show` prints a role text and a
+// skill a landed retro stored with `(retro <commit>)` (§13.1, §14.4),
+// and an imported one without it.
+func TestProjectShowRetroSource(t *testing.T) {
+	ctx, state := startSettingsEngine(t)
+	write := importRepo(t)
+	run1 := func(args ...string) (int, string, string) { return runWithStdin(t, ctx, state, "", args) }
+
+	write(projectFile("instructions:\n  reviewer: rev.md\n  worker: work.md\n"))
+	writeRepoFile(t, "rev.md", "review rules\n")
+	writeRepoFile(t, "work.md", "work rules\n")
+	writeRepoFile(t, ".brigada/skills/bugfix/SKILL.md", "---\nname: bugfix\ndescription: fix a bug\n---\nreproduce first\n")
+	if code, out, stderr := run1("project", "import", "--yes"); code != 0 {
+		t.Fatalf("import = %d %q %q", code, out, stderr)
+	}
+
+	// Stand in for a retro's application, which a later change builds:
+	// mark the reviewer text and the skill as a retro stored them.
+	st, err := store.Open(context.Background(), lifecycle.PathsOf(state).Store)
+	if err != nil {
+		t.Fatalf("open the store: %v", err)
+	}
+	err = st.Update(context.Background(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`UPDATE role_instructions SET source = 'retro', settings_version = '', retro_commit = 'c0ffee1234567890' WHERE role = 'reviewer'`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE skills SET source = 'retro', retro_commit = 'c0ffee1234567890' WHERE name = 'bugfix'`)
+		return err
+	})
+	st.Close()
+	if err != nil {
+		t.Fatalf("mark the retro rows: %v", err)
+	}
+
+	_, show, _ := run1("project", "show")
+	if l := lineWith(show, "instructions.reviewer:"); !strings.Contains(l, " (retro c0ffee123456)") {
+		t.Errorf("reviewer line = %q, want (retro c0ffee123456)\n%s", l, show)
+	}
+	if l := lineWith(show, "instructions.worker:"); strings.Contains(l, "retro") {
+		t.Errorf("worker line = %q, want no retro mark on an imported text", l)
+	}
+	if l := lineWith(show, "skill bugfix:"); !strings.Contains(l, " (retro c0ffee123456)") {
+		t.Errorf("skill line = %q, want (retro c0ffee123456)\n%s", l, show)
 	}
 }

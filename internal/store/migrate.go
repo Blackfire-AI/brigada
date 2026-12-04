@@ -166,6 +166,7 @@ var schemaEdits = map[int]func(ctx context.Context, tx *sql.Tx) error{
 	84: widenLandSyncChecks,
 	89: widenLandBatchCheck,
 	94: widenLandProgressConflictCheck,
+	97: widenRoleSourceRetro,
 }
 
 // jobsPairingCheck is the CHECK 0001 put on jobs: foreman jobs have no
@@ -324,6 +325,19 @@ const (
 // state.
 func widenLandProgressConflictCheck(ctx context.Context, tx *sql.Tx) error {
 	return editTableCheck(ctx, tx, "land_batch_progress", landProgressOutcomeCheck, landProgressOutcomeCheckConflict)
+}
+
+// The source CHECK 0064 put on role_instructions, and the one that also
+// admits a text a landed retro stored (§14.4).
+const (
+	roleSourceCheck      = "CHECK (source IN ('generated', 'local', 'imported'))"
+	roleSourceCheckRetro = "CHECK (source IN ('generated', 'local', 'imported', 'retro'))"
+)
+
+// widenRoleSourceRetro lets a role_instructions row hold the source
+// retro, by the same in-place edit 0071 used for the tasks state.
+func widenRoleSourceRetro(ctx context.Context, tx *sql.Tx) error {
+	return editTableCheck(ctx, tx, "role_instructions", roleSourceCheck, roleSourceCheckRetro)
 }
 
 // editTableCheckEither is editTableCheck over the wordings an earlier

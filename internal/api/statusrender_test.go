@@ -434,3 +434,40 @@ func TestStatusSectionsLandTargetLag(t *testing.T) {
 		t.Errorf("status without a lag = %q, want no lag line", got)
 	}
 }
+
+// TestStatusSectionsRetroSource: a role text and a skill a landed retro
+// stored show as `(retro <commit>)`, the commit cut to 12 characters as
+// an import's hash is (§13.1, §14.4); an imported or local row shows no
+// such mark.
+func TestStatusSectionsRetroSource(t *testing.T) {
+	st := Status{
+		RoleInstructions: []engine.StatusRoleInstructions{
+			{ProjectID: 1, Role: "reviewer", State: "file", Source: engine.SourceRetro, RetroCommit: "c0ffee1234567890", Bytes: 9, Digest: "d1"},
+			{ProjectID: 1, Role: "worker", State: "file", Source: engine.SourceImported, Bytes: 4, Digest: "d2"},
+		},
+		Skills: []engine.StatusSkill{
+			{ProjectID: 1, Name: "bugfix", Description: "fix a bug", Digest: "d3", TimesUsed: 2, Source: engine.SourceRetro, RetroCommit: "c0ffee1234567890"},
+			{ProjectID: 1, Name: "refactor", Description: "reshape", Digest: "d4", Source: engine.SourceImported},
+		},
+	}
+	out := StatusSections(st)
+	for _, want := range []string{
+		"reviewer instructions (project #1): file, 9 bytes, sha256 d1 (retro c0ffee123456)",
+		"worker instructions (project #1): file, 4 bytes, sha256 d2",
+		"skill bugfix (project #1): fix a bug, sha256 d3, used 2 times (retro c0ffee123456)",
+		"skill refactor (project #1): reshape, sha256 d4, used 0 times",
+	} {
+		found := false
+		for _, l := range strings.Split(out, "\n") {
+			if l == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("status lacks the line %q:\n%s", want, out)
+		}
+	}
+	if got := RetroSource(engine.SourceLocal, "abc"); got != "" {
+		t.Errorf("RetroSource of a local row = %q, want none", got)
+	}
+}

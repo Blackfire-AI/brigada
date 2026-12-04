@@ -134,6 +134,7 @@ func printGuidance(ctx context.Context, client *api.Client, stdout io.Writer, pr
 		if r.State == "file" {
 			line += fmt.Sprintf(", %d bytes, sha256 %s", r.Bytes, r.Digest)
 		}
+		line += api.RetroSource(r.Source, r.RetroCommit)
 		if r.GeneratedFrom != "" {
 			line += ", generated from " + r.GeneratedFrom
 		}
@@ -152,6 +153,7 @@ func printGuidance(ctx context.Context, client *api.Client, stdout io.Writer, pr
 		}
 		skills++
 		line := fmt.Sprintf("skill %s: %s, sha256 %s", s.Name, s.Description, s.Digest)
+		line += api.RetroSource(s.Source, s.RetroCommit)
 		if s.ChangedSinceImport != nil {
 			line += fmt.Sprintf(", changed since import %t", *s.ChangedSinceImport)
 		}
