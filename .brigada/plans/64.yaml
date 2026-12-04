@@ -101,7 +101,7 @@ tasks:
     base: "recover"
     tier: heavy
     effort: medium
-    state: done
+    state: needs_foreman
     branch: "brigada/task-364"
     rounds: 1
   - id: 365
