@@ -145,7 +145,7 @@ tasks:
     deps: ["surfaces"]
     base: "surfaces"
     effort: medium
-    state: running
+    state: reviewing
     branch: "brigada/task-368"
     rounds: 1
   - id: 369
