@@ -90,7 +90,7 @@ tasks:
     base: "recover"
     tier: heavy
     effort: medium
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 364
@@ -101,7 +101,7 @@ tasks:
     base: "recover"
     tier: heavy
     effort: medium
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 365
