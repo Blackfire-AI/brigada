@@ -67,8 +67,8 @@ tasks:
     continue: "selection"
     tier: heavy
     effort: medium
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-361"
     rounds: 0
   - id: 362
     name: "recover"
