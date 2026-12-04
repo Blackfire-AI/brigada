@@ -123,7 +123,7 @@ tasks:
     deps: ["store", "setting"]
     base: ""
     effort: medium
-    state: done
+    state: running
     branch: "brigada/task-366-r3"
     rounds: 1
   - id: 367
