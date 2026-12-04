@@ -101,7 +101,7 @@ tasks:
     base: "recover"
     tier: heavy
     effort: medium
-    state: reviewing
+    state: done
     branch: "brigada/task-364-r2"
     rounds: 0
   - id: 365
@@ -168,6 +168,6 @@ tasks:
     continue: "runner-scope"
     tier: heavy
     effort: medium
-    state: done
+    state: needs_foreman
     branch: "brigada/task-370"
     rounds: 0
