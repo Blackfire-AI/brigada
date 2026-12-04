@@ -1439,7 +1439,8 @@ func waitLandedLiveTx(tx *sql.Tx, nodes []amendNode, deps []int) (bool, error) {
 // and the report names it declined. The report also carries the plan's
 // actuals (§6.2): the tokens and dollars, wall time, restarts, and
 // fix/review rounds spent, summed from the jobs' records, with a counter
-// no harness reported left unknown, never zero. The plan also counts one
+// no harness reported left unknown, never zero. The close then lapses an
+// unanswered retro offer and may make one (§14.1, retroOfferTx). The plan also counts one
 // attempt on the "plan" class for the foreman's agent: a success when
 // every task ended done, was cancelled with the user's approval
 // (skip_approved) or was retired, a failure when a task failed out,
@@ -1592,6 +1593,11 @@ func (e *Engine) finishPlanIfClosedTx(tx *sql.Tx, project, plan, task, job int64
 	report = append(report, "spent: "+planActualText(actuals))
 	if err := inboxEventTx(tx, evPlanDone, project, task, job,
 		eventPayload{Status: planDone, Plan: plan, Reason: strings.Join(report, "; ")}, now); err != nil {
+		return false, err
+	}
+	// The retro offer (§14.1): the close lapses an unanswered offer and
+	// counts the flagged tasks; an offer it makes rides the same wake.
+	if err := e.retroOfferTx(tx, project, plan, now); err != nil {
 		return false, err
 	}
 	return true, e.wakeForemanTx(tx, project, now)

@@ -75,16 +75,15 @@ func (s *Server) handleTaskRestart(w http.ResponseWriter, r *http.Request, id id
 		writeError(w, http.StatusBadRequest, codeBadRequest, "continue_stopped and stop_running cannot be combined: continue_stopped takes a task a time-capped or stalled run already parked, stop_running one whose job is still live")
 		return
 	}
-	var res engine.RestartResult
-	var err error
-	switch {
-	case req.Continue:
-		res, err = s.eng.RestartTaskWith(r.Context(), project, taskID, req.Note, engine.RestartOptions{Continue: true})
-	case req.StopRunning:
-		res, err = s.eng.RestartTaskStopRunning(r.Context(), project, taskID, req.Note)
-	default:
-		res, err = s.eng.RestartTask(r.Context(), project, taskID, req.Note)
+	// The caller recorded on task_restarted is the role that asked (§9):
+	// the foreman's task_restart, or the user's `brigada task restart`.
+	caller := engine.RestartByUser
+	if id.role == roleForeman {
+		caller = engine.RestartByForeman
 	}
+	res, err := s.eng.RestartTaskWith(r.Context(), project, taskID, req.Note, engine.RestartOptions{
+		Continue: req.Continue, StopRunning: req.StopRunning, Caller: caller,
+	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
 		return

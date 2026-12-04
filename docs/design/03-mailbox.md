@@ -27,7 +27,7 @@
 | land conflict with conflict rounds spent, or the check failed on the landed result | **foreman** | no escalation step (§7.1); nothing is pushed; `land_retry` a failed check unrelated to the diff, restart the task with a note, re-plan, or ask the user (§7.1) |
 | foreman limit hit (§4.4) | **user** | wait, switch foreman, or continue without it |
 | job finished with `discoveries` (§5.4) | **foreman** | read them on the next turn as verbatim data in delimiters (§1.4); then `plan_amend`, put the fact into the spec of a task that hasn't started, or ignore it |
-| a plan closed with enough flagged tasks no retro has taken (§14.1, not built) | rule, then **foreman** | the engine records the offer; the foreman creates a retro plan or lets the offer lapse |
+| a plan closed with enough flagged tasks no retro has taken (§14.1) | rule, then **foreman** | the engine records the offer, `retro_offered`, a judgment event that wakes the foreman unless it is `limited` or out of budget, in which case no offer is made; an offer no retro task binds lapses at the next plan's close. The foreman's retro plan that answers it is not built (§14) |
 | a landed retro's texts failed validation (§14.4, not built) | **foreman** | the landing stands and the store keeps its texts; fix the file in a follow-up task, or ask the user |
 | a retro ended `done` with no diff (§14.2, not built) | rule | the engine retires the task: no review, no landing |
 | plan done | rule | notify the user directly (§10); the foreman may add a summary on its next turn, skipped when it's `limited` or out of budget |

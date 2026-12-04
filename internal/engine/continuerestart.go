@@ -24,6 +24,34 @@ type RestartOptions struct {
 	// work instead of the task's base. Valid only for a task parked by a
 	// time-capped or stalled run that pushed work; refused otherwise.
 	Continue bool
+	// StopRunning restarts a task whose job is still live (§5.6), as
+	// RestartTaskStopRunning describes; it never combines with Continue.
+	StopRunning bool
+	// Caller names who asked, recorded on task_restarted (§9, §14.1):
+	// RestartByForeman for the foreman's task_restart, RestartByUser for
+	// `brigada task restart`. Empty reads as the foreman, the tool's
+	// owner.
+	Caller string
+}
+
+// The callers task_restarted records (§9): the foreman's task_restart,
+// the user's `brigada task restart`, and the engine's own automatic
+// restarts — a setup failure's retry, a transient CLI failure's, the
+// escalation ladder's step (§3, §5.7, §8). Only the foreman's flags the
+// task for a retro (§14.1).
+const (
+	RestartByForeman = "foreman"
+	RestartByUser    = "user"
+	RestartAuto      = "auto"
+)
+
+// restartCaller is the caller a restart records: the one given, else the
+// foreman.
+func restartCaller(c string) string {
+	if c == "" {
+		return RestartByForeman
+	}
+	return c
 }
 
 // StoppedRunText marks a branch-guard refusal of a run the runner's own

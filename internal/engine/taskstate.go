@@ -401,7 +401,7 @@ func (e *Engine) retrySetupFailureTx(tx *sql.Tx, job *jobRow, c Completion, now 
 		return false, err
 	}
 	_, err = appendEventTx(tx, evTaskRestarted, job.ProjectID, job.TaskID, r.JobID,
-		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason}, now)
+		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Caller: RestartAuto}, now)
 	return err == nil, err
 }
 
@@ -806,7 +806,7 @@ func (e *Engine) autoRestartWorkTx(tx *sql.Tx, job *jobRow, kind, text string, n
 		return false, err
 	}
 	if err := inboxEventTx(tx, evTaskRestarted, job.ProjectID, job.TaskID, r.JobID,
-		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Agent: agent}, now); err != nil {
+		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Agent: agent, Caller: RestartAuto}, now); err != nil {
 		return false, err
 	}
 	return true, e.wakeForemanTx(tx, job.ProjectID, now)
@@ -967,7 +967,7 @@ func (e *Engine) escalateTierTx(tx *sql.Tx, job *jobRow, reason, note string, ra
 		return false, err
 	}
 	_, err = appendEventTx(tx, evTaskRestarted, job.ProjectID, job.TaskID, r.JobID,
-		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason}, now)
+		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Caller: RestartAuto}, now)
 	return err == nil, err
 }
 

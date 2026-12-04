@@ -1246,7 +1246,7 @@ func (e *Engine) landEnvFailedTx(tx *sql.Tx, job *jobRow, key, words, failure st
 		return fmt.Errorf("park task %d on the land cause: %w", job.TaskID, err)
 	}
 	if _, err := appendEventTx(tx, evTaskLandFailed, job.ProjectID, job.TaskID, job.ID,
-		eventPayload{Status: taskNeedsForeman, Reason: boundNote(failure)}, now); err != nil {
+		eventPayload{Status: taskNeedsForeman, Reason: boundNote(failure), Cause: key}, now); err != nil {
 		return err
 	}
 	if open {

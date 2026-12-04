@@ -64,8 +64,8 @@ const (
 	evTaskAnswered            = "task_answered"              // the foreman answered; the author's session resumes (§3)
 	evTaskTierBumped          = "task_tier_bumped"           // rule escalation; TierAsked is the old tier, TierServed the new tier, Reason the trigger (§8)
 	evTaskEffortBumped        = "task_effort_bumped"         // rule escalation on the same tier; EffortFrom is the old effort, EffortTo the new, Reason the trigger (§8)
-	evTaskRestarted           = "task_restarted"             // a foreman or automatic restart queued a fresh work attempt (§3, §5.6)
-	evTaskStopRequested       = "task_stop_requested"        // a task_restart with stop_running on a task whose job is leased or running: the job is told to stop and push, and its end queues the fresh attempt (§5.6); Job names the stopping job, Reason the restart's note
+	evTaskRestarted           = "task_restarted"             // a foreman, user or automatic restart queued a fresh work attempt (§3, §5.6); Caller names who asked — foreman, user or auto (§9), and only the foreman's flags the task for a retro (§14.1)
+	evTaskStopRequested       = "task_stop_requested"        // a task_restart with stop_running on a task whose job is leased or running: the job is told to stop and push, and its end queues the fresh attempt (§5.6); Job names the stopping job, Reason the restart's note, Caller who asked
 	evTaskFailed              = "task_failed"                // the run failed or said nothing usable; the foreman decides (§3)
 	evTaskRetired             = "task_retired"               // a task that will not land was retired (§6.2); Reason carries the caller's words verbatim, Caller who asked — foreman or user
 	evTaskCancelledByAmend    = "task_cancelled_by_amend"    // a plan_amend newly cancelled the task (§6.2); Plan names the plan, Reason carries the caller's words verbatim, "no reason given" when blank, Caller who asked — foreman or user
@@ -119,6 +119,8 @@ const (
 	evEngineSuspended         = "engine_suspended"           // the engine's host slept; the sweep restarted every wall-clock deadline (§13)
 	evDispatchPaused          = "dispatch_paused"            // dispatch was paused for the engine or one project (§8.3); Origin names who set it — user or drain — Caller who asked; a plain log record, in no inbox, waking no turn
 	evDispatchResumed         = "dispatch_resumed"           // a pause was lifted (§8.3): Origin the lifted pause's, Caller who asked; a plain log record, in no inbox, waking no turn
+	evRetroOffered            = "retro_offered"              // a closing plan found enough flagged tasks no retro has taken (§14.1): Plan the closing plan, Tasks the offered ids in the order they settled, Count the flagged tasks after the cursor, Reason one line per task — id, title, skills and flags. A judgment event: it lands in the inbox and wakes the foreman
+	evRetroLapsed             = "retro_lapsed"               // an offer no retro task was bound to lapsed at the next plan's close (§14.1): Plan the closing plan, Tasks the lapsed offer's; the cursor stays. A plain log record, waking no turn
 )
 
 // eventPayload is the small JSON an event row carries: the fields the
@@ -170,7 +172,9 @@ type eventPayload struct {
 	Source     string `json:"source,omitempty"`   // the client token label a user message came from (§12.2)
 	// Caller names who asked for a retirement or an amendment's cancel
 	// (§6.2): the foreman or the user, recorded beside the reason on each
-	// task_retired and task_cancelled_by_amend event.
+	// task_retired and task_cancelled_by_amend event. On task_restarted
+	// and task_stop_requested it is the restart's caller (§9): foreman,
+	// user or auto.
 	Caller      string `json:"caller,omitempty"`
 	Note        string `json:"note,omitempty"`   // a task_note_set event's note, verbatim (§6.2)
 	Origin      string `json:"origin,omitempty"` // the origin a dispatch_paused or dispatch_resumed event names: user or drain (§8.3)
@@ -184,7 +188,7 @@ type eventPayload struct {
 	Until       string `json:"until,omitempty"`       // a deadline, RFC3339: a foreman limit's reset, a probe's next attempt; absent when unknown (§4.4)
 	Job         int64  `json:"job,omitempty"`         // a job the event names besides its own job_id column
 	Hold        int64  `json:"hold,omitempty"`        // the attach hold the event names (§4.2)
-	Cause       string `json:"cause,omitempty"`       // a land cause key: the error class and the shared resource every task it fails parks under (issue #116)
+	Cause       string `json:"cause,omitempty"`       // a land cause key: the error class and the shared resource every task it fails parks under (issue #116); on task_land_failed it marks the environment's failure, which flags nothing for a retro (§14.1)
 	Count       int64  `json:"count,omitempty"`       // how many of something the event counts (§4.2, §4.3)
 	Path        string `json:"path,omitempty"`        // a snapshot's file (§6.4)
 	Bytes       int64  `json:"bytes,omitempty"`       // a snapshot's size (§6.4)

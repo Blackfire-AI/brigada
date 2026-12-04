@@ -199,7 +199,7 @@ func TestTaskAnswerEndpoint(t *testing.T) {
 
 // TestTaskRestartEndpoint covers /v1/tasks/{id}/restart (§3, §5.6,
 // §12.1): a fresh work attempt for a parked task of any parker, the
-// note verbatim, the spent restart budget refused with the task left
+// note verbatim, the caller by role (§9), the spent restart budget refused with the task left
 // parked, and the idempotent repeat.
 func TestTaskRestartEndpoint(t *testing.T) {
 	e := newEnv(t)
@@ -241,6 +241,18 @@ func TestTaskRestartEndpoint(t *testing.T) {
 	}
 	if state := e.str("SELECT state FROM tasks WHERE id = ?", parked); state != "ready" {
 		t.Errorf("task state after the restart = %q, want ready", state)
+	}
+	// task_restarted names its caller (§9): the foreman's here, the
+	// user's when a client restarts.
+	if payload := e.str("SELECT payload FROM events WHERE kind = 'task_restarted' AND task_id = ?", parked); !strings.Contains(payload, `"caller":"foreman"`) {
+		t.Errorf("task_restarted payload = %s, want the foreman caller", payload)
+	}
+	mine := seedParked(t, e, e.plan, "task_needs_help", `{"question":"mine?"}`)
+	if code, _, data := e.do(http.MethodPost, fmt.Sprintf("/v1/tasks/%d/restart", mine), "alice", "", []byte(`{}`)); code != http.StatusOK {
+		t.Fatalf("client restarts: %d %s, want 200", code, data)
+	}
+	if payload := e.str("SELECT payload FROM events WHERE kind = 'task_restarted' AND task_id = ?", mine); !strings.Contains(payload, `"caller":"user"`) {
+		t.Errorf("task_restarted payload = %s, want the user caller", payload)
 	}
 
 	code, _, repeat := e.do(http.MethodPost, fmt.Sprintf("/v1/tasks/%d/restart", parked), "foreman1", "rst-1", []byte(body))
