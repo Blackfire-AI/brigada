@@ -135,7 +135,7 @@ tasks:
     effort: medium
     skills: ["surface-parity"]
     wait_landed: true
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 368
