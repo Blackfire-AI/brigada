@@ -100,7 +100,7 @@ func (s *Server) handleProjectImport(w http.ResponseWriter, r *http.Request, _ i
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	got, err := s.eng.ImportProject(r.Context(), req.RepoURL, req.Content, req.Instructions, req.Roles, req.Skills, req.Accept)
+	got, err := s.eng.ImportProjectRetro(r.Context(), req.RepoURL, req.Content, req.Instructions, req.Roles, req.Skills, req.Accept, req.RetroAncestors)
 	if err != nil {
 		if errors.Is(err, engine.ErrInvalidSetting) || errors.Is(err, engine.ErrInvalidRepoURL) {
 			writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
@@ -177,6 +177,10 @@ type importRequest struct {
 	// the default .brigada/skills does not exist — and [] for a directory
 	// in play that holds none.
 	Skills *[]engine.Skill `json:"skills,omitempty"`
+	// RetroAncestors answers, per retro commit the store names, whether
+	// the working copy's HEAD has it among its ancestors (§14.4); a
+	// commit it leaves out counts as absent.
+	RetroAncestors engine.RetroAncestors `json:"retro_ancestors,omitempty"`
 }
 
 // ImportProjectConfig sends a project.yaml's content for import. With
@@ -204,8 +208,18 @@ func (c *Client) ImportProjectConfigRoles(ctx context.Context, repoURL string, c
 // client parsed under it and replaces the project's set; an empty set
 // drops them all.
 func (c *Client) ImportProjectConfigFull(ctx context.Context, repoURL string, content []byte, instructions *string, roles map[string]string, skills *[]engine.Skill, accept bool) (engine.ImportResult, error) {
+	return c.ImportProjectConfigRetro(ctx, repoURL, content, instructions, roles, skills, accept, nil)
+}
+
+// ImportProjectConfigRetro is ImportProjectConfigFull with the working
+// copy's answer on the retro commits the store names (§14.4): whether
+// HEAD has each among its ancestors, so a file still holding the text a
+// retro replaced in a working copy without the retro's commit is behind
+// it and changes nothing.
+func (c *Client) ImportProjectConfigRetro(ctx context.Context, repoURL string, content []byte, instructions *string, roles map[string]string, skills *[]engine.Skill, accept bool, ancestors engine.RetroAncestors) (engine.ImportResult, error) {
 	var out engine.ImportResult
-	if err := c.call(ctx, http.MethodPut, "/v1/projects/import", importRequest{RepoURL: repoURL, Content: content, Accept: accept, Instructions: instructions, Roles: roles, Skills: skills}, &out); err != nil {
+	req := importRequest{RepoURL: repoURL, Content: content, Accept: accept, Instructions: instructions, Roles: roles, Skills: skills, RetroAncestors: ancestors}
+	if err := c.call(ctx, http.MethodPut, "/v1/projects/import", req, &out); err != nil {
 		return engine.ImportResult{}, err
 	}
 	return out, nil
@@ -249,4 +263,15 @@ func (c *Client) ProjectSettings(ctx context.Context, repoURL string) (engine.Pr
 		return engine.ProjectSettings{}, err
 	}
 	return out, nil
+}
+
+// RetroSource renders the source of a role text or a skill a landed
+// retro stored as §13.1 shows it, " (retro <commit>)" with the commit
+// cut to 12 characters as an import's hash is; "" for any other source,
+// whose line stays as it was.
+func RetroSource(source, commit string) string {
+	if source != engine.SourceRetro {
+		return ""
+	}
+	return " (retro " + shortVersion(commit) + ")"
 }

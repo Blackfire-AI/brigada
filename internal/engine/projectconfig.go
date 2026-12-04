@@ -128,14 +128,14 @@ var yamlKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // the classes, protected paths and pre-approved tool grants), the gates
 // and land rules (§6.3), the default check, the worker tool policy, the
 // environment step (§5.7), the extra repositories (§5.8), the foreman
-// session's rotation threshold (§4.2), the branch-retention window
-// (§13.2) and the issue tracker (§12.2: the forge's kind and base URL,
+// session's rotation threshold (§4.2), the retro offer's threshold
+// (§14.1), the branch-retention window (§13.2) and the issue tracker (§12.2: the forge's kind and base URL,
 // never its token), and nothing else. It is its own list, never
 // SettingKeys: a setting added for the local store (the wake budget, for
 // one) does not become shared-file policy by being editable.
 var configSettingKeys = []string{SettingApprovalMaxTasks, SettingApprovalBudget, SettingApprovalClasses, SettingApprovalProtectedPaths,
 	SettingApprovalToolGrants, SettingGatePlan, SettingGateLand, SettingGatePush, SettingApprovalTiers, SettingApprovalRestarted, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
-	SettingDefaultCheck, SettingWorkerTools, SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout,
+	SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools, SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout,
 	SettingExtraRepos, SettingForemanRotateTokens, SettingPlanFiles, SettingPlanFileBranch, SettingBranchRetentionDays,
 	SettingTracker, SettingTrackerURL}
 
@@ -322,7 +322,7 @@ func settingText(key string, v yamlValue) (string, error) {
 		return "", configErr("%s (line %d) has no value; omit the key to leave it at its default", key, v.line)
 	}
 	switch key {
-	case SettingApprovalMaxTasks, SettingSetupTimeout, SettingForemanRotateTokens, SettingBranchRetentionDays, SettingLandBatchMax:
+	case SettingApprovalMaxTasks, SettingSetupTimeout, SettingForemanRotateTokens, SettingBranchRetentionDays, SettingLandBatchMax, SettingRetroMinTasks:
 		if v.isList || v.quoted {
 			return "", configErr("%s (line %d) must be an integer", key, v.line)
 		}
@@ -722,6 +722,11 @@ type ImportResult struct {
 	// Diffs lists, on a first import, the hand-set values the file differs
 	// from: Old is the hand-set value, New the file's.
 	Diffs []ConfigChange `json:"diffs,omitempty"`
+	// Behind lists the role files and skills whose stored text a landed
+	// retro wrote while the working copy still holds the text it
+	// replaced and lacks its commit (§14.4): the import left them as
+	// they were.
+	Behind []RetroBehindItem `json:"behind,omitempty"`
 	// Settings is the project's settings after the import; zero while
 	// NeedsConfirm.
 	Settings *ProjectSettings `json:"settings,omitempty"`
@@ -774,6 +779,12 @@ type projectImport struct {
 	// emptyWorkerFile: the worker file was sent empty — the
 	// empty-by-choice state (§5.9), not an absent key.
 	emptyWorkerFile bool
+	// keepWorkerRow: the worker row is a landed retro's text and the
+	// worker file is unchanged or behind it (§14.4), so the import leaves
+	// the row as it is and the instructions setting takes the row's
+	// text: the setting and the worker row stay one text (§5.9), a
+	// retro's counting as an import's (§13.1).
+	keepWorkerRow bool
 }
 
 // parseProjectImport validates what an import takes before the store is
@@ -869,6 +880,7 @@ func (e *Engine) importProjectConfigTx(tx *sql.Tx, repoURL string, imp projectIm
 	// absent key, so the marker survives the merge itself and the
 	// settings readers see no instructions while it stands.
 	emptyChoice := false
+	values := imp.cfg.Values
 	if !born {
 		var src, wtext string
 		err := tx.QueryRow("SELECT source, text FROM role_instructions WHERE project_id = ? AND role = ?", project, RoleWorker).Scan(&src, &wtext)
@@ -878,6 +890,23 @@ func (e *Engine) importProjectConfigTx(tx *sql.Tx, repoURL string, imp projectIm
 			return ImportResult{}, fmt.Errorf("read the worker instructions of project %d: %w", project, err)
 		default:
 			emptyChoice = src == SourceLocal && wtext == ""
+			if imp.keepWorkerRow && src == SourceRetro {
+				// The retro's worker text stays in effect (§14.4): the
+				// setting merges it in place of the file's, so the
+				// settings view and the row name one text.
+				values = make(map[string]json.RawMessage, len(imp.cfg.Values))
+				for k, v := range imp.cfg.Values {
+					values[k] = v
+				}
+				delete(values, SettingInstructions)
+				if wtext != "" {
+					raw, err := json.Marshal(wtext)
+					if err != nil {
+						return ImportResult{}, fmt.Errorf("encode the worker instructions of project %d: %w", project, err)
+					}
+					values[SettingInstructions] = raw
+				}
+			}
 		}
 	}
 	// replacedLocal: this import explicitly accepted the replacement
@@ -886,7 +915,7 @@ func (e *Engine) importProjectConfigTx(tx *sql.Tx, repoURL string, imp projectIm
 	replacedLocal := false
 	newImported := map[string]json.RawMessage{}
 	for _, k := range append(append([]string{}, SettingKeys...), configKeySkillsDir) {
-		fv, inFile := imp.cfg.Values[k]
+		fv, inFile := values[k]
 		cur, has := row[k]
 		wasImported := has && prov.isImported(k, cur)
 		if !inFile {
@@ -943,6 +972,17 @@ func (e *Engine) importProjectConfigTx(tx *sql.Tx, repoURL string, imp projectIm
 			res.Conflicts = append(res.Conflicts, ConfigChange{k, renderConflictRaw(k, cur), renderConflictRaw(k, fv)})
 		}
 	}
+	if imp.keepWorkerRow {
+		// The worker's text in effect is the retro's, unchanged by
+		// this import: an aligned setting is no change to report.
+		kept := res.Applied[:0]
+		for _, c := range res.Applied {
+			if c.Key != SettingInstructions {
+				kept = append(kept, c)
+			}
+		}
+		res.Applied = kept
+	}
 	if imp.workerKey != configKeyInstructionsFile {
 		// The worker file came from the nested map: name the change
 		// the way the file spells it, a conflict showing both texts
@@ -994,8 +1034,10 @@ func (e *Engine) importProjectConfigTx(tx *sql.Tx, repoURL string, imp projectIm
 	// only other keys still dates the row with the new hash; a local
 	// text or an empty-by-choice mark is left alone unless this
 	// import explicitly accepted its replacement.
-	if err := syncWorkerInstructionTx(tx, project, row, newImported, imp.hash, replacedLocal, imp.emptyWorkerFile, now); err != nil {
-		return ImportResult{}, err
+	if !imp.keepWorkerRow {
+		if err := syncWorkerInstructionTx(tx, project, row, newImported, imp.hash, replacedLocal, imp.emptyWorkerFile, now); err != nil {
+			return ImportResult{}, err
+		}
 	}
 	v, err := settingsViewTx(tx, project, shownRepo, e.cfg.ForemanWakeBudget)
 	if err != nil {

@@ -87,6 +87,12 @@ func (e *Engine) holdCoolingTx(tx *sql.Tx, now time.Time) error {
 
 	nowStr := fmtTime(now)
 	for _, j := range queued {
+		// A retro's job waiting for a runner that advertises retro keeps
+		// that hold (§14.3): no agent of a runner it could go to is
+		// cooling, since there is no such runner.
+		if j.CapHeldLayer == layerNoRetro {
+			continue
+		}
 		// The lookup leaves out an agent capped at exactly 0 for the
 		// job's kind (zeroCapLayer, issue #195): it never frees up, so a
 		// job whose only agent is one is not held but parked by the TTL.

@@ -228,3 +228,17 @@ func TestTailOf(t *testing.T) {
 		t.Errorf("rune-safe cut = %q", got)
 	}
 }
+
+// TestRecordChangedPathsMarksUnchanged: a done run whose branch changes
+// nothing is marked unchanged (§14.2); one that changed a path is not.
+func TestRecordChangedPathsMarksUnchanged(t *testing.T) {
+	var r WorkerResult
+	recordChangedPaths(&r, nil)
+	if !r.Unchanged || r.ChangedPaths != nil {
+		t.Errorf("no paths: %+v, want unchanged", r)
+	}
+	recordChangedPaths(&r, []string{"a.go"})
+	if r.Unchanged || len(r.ChangedPaths) != 1 {
+		t.Errorf("one path: %+v, want changed", r)
+	}
+}

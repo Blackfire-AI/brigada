@@ -25,6 +25,18 @@ import (
 // holds each other role's file text. skills, when not nil, replaces the
 // project's set; an empty set drops them all.
 func (e *Engine) ImportProject(ctx context.Context, repoURL string, content []byte, instructions *string, roles map[string]string, skills *[]Skill, accept bool) (ImportResult, error) {
+	return e.ImportProjectRetro(ctx, repoURL, content, instructions, roles, skills, accept, nil)
+}
+
+// ImportProjectRetro is ImportProject with the client's answer on the
+// retro commits the store names (§14.4): per role file and skill whose
+// stored text a landed retro wrote, a file holding that text is
+// unchanged and keeps it; a file holding the text the retro replaced, in
+// a working copy that lacks the retro's commit (ancestors), is behind
+// the retro, changes nothing and is listed in the result's Behind; any
+// other file is an edit and applies, the result naming the retro text it
+// replaces. A nil ancestors counts every commit absent.
+func (e *Engine) ImportProjectRetro(ctx context.Context, repoURL string, content []byte, instructions *string, roles map[string]string, skills *[]Skill, accept bool, ancestors RetroAncestors) (ImportResult, error) {
 	if repoURL == "" {
 		return ImportResult{}, fmt.Errorf("%w: repo URL is required (product §5 rule 4: repos are addressed by URL)", ErrInvalidSetting)
 	}
@@ -61,6 +73,19 @@ func (e *Engine) ImportProject(ctx context.Context, repoURL string, content []by
 	}
 	var res ImportResult
 	err = e.store.Update(ctx, func(tx *sql.Tx) error {
+		retroRoles, err := storedRetroRolesTx(tx, repoURL)
+		if err != nil {
+			return err
+		}
+		// The worker's text rides the settings (§5.9); a worker row a
+		// retro wrote stays when its file is unchanged or behind.
+		imp := imp
+		var workerVerdict string
+		worker, workerRetro := retroRoles[RoleWorker]
+		if workerRetro && instructions != nil {
+			workerVerdict = RetroPrecedence(worker.Digest, worker.ReplacedDigest, instructionsDigest(*instructions), ancestors.Has(worker.RetroCommit))
+			imp.keepWorkerRow = workerVerdict != RetroEdit
+		}
 		res, err = e.importProjectConfigTx(tx, repoURL, imp, accept)
 		if err != nil {
 			return fmt.Errorf("import the project configuration of %s: %w", RedactRepoURL(repoURL), err)
@@ -69,6 +94,25 @@ func (e *Engine) ImportProject(ctx context.Context, repoURL string, content []by
 			// Nothing is written before the user accepts the replacement;
 			// the caller repeats the import with accept set.
 			return nil
+		}
+		switch workerVerdict {
+		case RetroBehind:
+			res.Behind = append(res.Behind, RetroBehindItem{Key: configKeyInstructions + "." + RoleWorker, Commit: worker.RetroCommit})
+		case RetroEdit:
+			key := imp.workerKey
+			if key == configKeyInstructionsFile {
+				key = SettingInstructions
+			}
+			named := false
+			for i := range res.Applied {
+				if res.Applied[i].Key == key {
+					res.Applied[i].Old = retroReplacedLine(worker.RetroCommit, worker.Text)
+					named = true
+				}
+			}
+			if !named {
+				res.Applied = append(res.Applied, ConfigChange{Key: key, Old: retroReplacedLine(worker.RetroCommit, worker.Text), New: instructionsSummary(*instructions)})
+			}
 		}
 		configured := map[string]bool{}
 		for role := range roles {
@@ -96,6 +140,18 @@ func (e *Engine) ImportProject(ctx context.Context, repoURL string, content []by
 			if !ok || role == RoleWorker {
 				continue
 			}
+			retro, isRetro := retroRoles[role]
+			verdict := ""
+			if isRetro {
+				verdict = RetroPrecedence(retro.Digest, retro.ReplacedDigest, instructionsDigest(text), ancestors.Has(retro.RetroCommit))
+			}
+			switch verdict {
+			case RetroUnchanged:
+				continue
+			case RetroBehind:
+				res.Behind = append(res.Behind, RetroBehindItem{Key: configKeyInstructions + "." + role, Commit: retro.RetroCommit})
+				continue
+			}
 			kept, err := e.importRoleFileTx(tx, repoURL, imp.canon, role, text)
 			switch {
 			case errors.Is(err, ErrRoleTextKept):
@@ -109,15 +165,32 @@ func (e *Engine) ImportProject(ctx context.Context, repoURL string, content []by
 				return err
 			case err != nil:
 				return fmt.Errorf("import the %s instructions of the project of %s: %w", role, RedactRepoURL(repoURL), err)
+			case verdict == RetroEdit:
+				res.Applied = append(res.Applied, ConfigChange{Key: configKeyInstructions + "." + role, Old: retroReplacedLine(retro.RetroCommit, retro.Text), New: instructionsSummary(text)})
 			}
 		}
+		// Where each role's text came from (§14.3): the files a retro
+		// may edit are named from it.
+		files := map[string]string{}
+		for role, p := range imp.cfg.RoleFiles {
+			files[role] = p
+		}
+		if imp.cfg.InstructionsFile != "" {
+			files[RoleWorker] = imp.cfg.InstructionsFile
+		}
+		if err := recordRoleFilesTx(tx, repoURL, files); err != nil {
+			return err
+		}
 		if skills != nil {
-			if err := e.importSkillsTx(tx, repoURL, skillTexts, skillNames); err != nil {
+			applied, behind, err := e.importSkillsTx(tx, repoURL, skillTexts, skillNames, ancestors)
+			if err != nil {
 				if errors.Is(err, ErrInvalidSetting) {
 					return err
 				}
 				return fmt.Errorf("import the skills of the project of %s: %w", RedactRepoURL(repoURL), err)
 			}
+			res.Applied = append(res.Applied, applied...)
+			res.Behind = append(res.Behind, behind...)
 		}
 		return nil
 	})

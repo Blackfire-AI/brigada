@@ -25,6 +25,7 @@ approval_protected_paths:
 approval_tool_grants: ["Bash(git merge:*)", "Bash(git add:*)"]
 branch_retention_days: 0
 land_batch_max: 20
+retro_min_tasks: 3
 `
 	cases := []struct {
 		name    string
@@ -62,6 +63,11 @@ land_batch_max: 20
 		{"batch max over", string(cfgFile("land_batch_max: 21\n")), "land_batch_max"},
 		{"batch max junk", string(cfgFile("land_batch_max: 2.5\n")), "land_batch_max"},
 		{"batch max quoted", string(cfgFile("land_batch_max: \"5\"\n")), "must be an integer"},
+		{"retro min zero", string(cfgFile("retro_min_tasks: 0\n")), ""},
+		{"retro min negative", string(cfgFile("retro_min_tasks: -2\n")), ""},
+		{"retro min junk", string(cfgFile("retro_min_tasks: 2.5\n")), "retro_min_tasks takes a whole number"},
+		{"retro min quoted", string(cfgFile("retro_min_tasks: \"3\"\n")), "retro_min_tasks (line 3) must be an integer"},
+		{"retro min list", string(cfgFile("retro_min_tasks: [3]\n")), "must be an integer"},
 		{"retention zero", string(cfgFile("branch_retention_days: 0\n")), ""},
 		{"retention negative", string(cfgFile("branch_retention_days: -1\n")), "branch_retention_days takes a whole number of days"},
 		{"retention junk", string(cfgFile("branch_retention_days: soon\n")), "branch_retention_days takes a whole number of days"},
@@ -124,6 +130,7 @@ land_batch_max: 20
 			SettingApprovalToolGrants:     `["Bash(git merge:*)","Bash(git add:*)"]`,
 			SettingBranchRetentionDays:    `0`,
 			SettingLandBatchMax:           `20`,
+			SettingRetroMinTasks:          `3`,
 		}
 		for k, w := range want {
 			if got := string(cfg.Values[k]); got != w {

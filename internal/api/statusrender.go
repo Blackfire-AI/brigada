@@ -188,6 +188,11 @@ func StatusSections(st Status) string {
 	if st.HiddenFinishedPlans > 0 {
 		lines = append(lines, fmt.Sprintf("%d older finished plans hidden; pass all=true", st.HiddenFinishedPlans))
 	}
+	// The open retro offer (§14.5): what a retro task would take, so the
+	// foreman sees an answer is open and the user sees what was offered.
+	for _, o := range st.RetroOffers {
+		lines = append(lines, RetroOfferLines(o)...)
+	}
 	if st.Report == nil {
 		lines = append(lines, "foreman report: none")
 	} else {
@@ -239,31 +244,73 @@ func StatusSections(st Status) string {
 		if in.State == "file" {
 			line += fmt.Sprintf(", %d bytes, sha256 %s", in.Bytes, in.Digest)
 		}
+		line += RetroSource(in.Source, in.RetroCommit)
 		if in.GeneratedFrom != "" {
 			line += ", generated from " + in.GeneratedFrom
 		}
 		if in.Edited != nil {
 			line += fmt.Sprintf(", edited %t", *in.Edited)
 		}
-		if in.ChangedSinceImport != nil {
-			line += fmt.Sprintf(", changed since import %t", *in.ChangedSinceImport)
-		}
+		line += importComparison(in.BehindRetro, in.RetroCommit, in.ChangedSinceImport)
 		lines = append(lines, line)
 	}
 	for _, skill := range st.Skills {
 		line := fmt.Sprintf("skill %s (project #%d): %s, sha256 %s, used %d times", skill.Name, skill.ProjectID, skill.Description, skill.Digest, skill.TimesUsed)
-		if skill.ChangedSinceImport != nil {
-			line += fmt.Sprintf(", changed since import %t", *skill.ChangedSinceImport)
-		}
+		line += RetroSource(skill.Source, skill.RetroCommit)
+		line += importComparison(skill.BehindRetro, skill.RetroCommit, skill.ChangedSinceImport)
 		lines = append(lines, line)
 	}
 	return strings.Join(lines, "\n")
 }
 
+// RetroOfferLines words a project's open retro offer (§14.1, §14.5): a
+// head line naming the project, the count and when it was offered, then
+// one indented line per task in the order they settled — id, title,
+// skills and flags.
+func RetroOfferLines(o engine.StatusRetroOffer) []string {
+	noun := "tasks"
+	if len(o.Tasks) == 1 {
+		noun = "task"
+	}
+	lines := []string{fmt.Sprintf("retro offer (project #%d): %d flagged %s, offered %s; plan_create with one retro task takes it",
+		o.ProjectID, len(o.Tasks), noun, o.OfferedAt)}
+	for _, t := range o.Tasks {
+		line := fmt.Sprintf("  task #%d %s", t.ID, t.Title)
+		if len(t.Skills) > 0 {
+			line += " skills:" + strings.Join(t.Skills, ",")
+		}
+		line += " flags:" + strings.Join(t.Flags, ",")
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// importComparison renders how a role file or skill compares with its
+// stored text: ", behind retro <commit>" for a file behind a landed
+// retro (§14.4), in place of ", changed since import <bool>"; "" when
+// the client sent no digest.
+func importComparison(behind bool, commit string, changed *bool) string {
+	switch {
+	case behind:
+		return ", " + BehindRetro(commit)
+	case changed != nil:
+		return fmt.Sprintf(", changed since import %t", *changed)
+	}
+	return ""
+}
+
+// BehindRetro words a role file or skill behind a landed retro (§14.4),
+// "behind retro <commit>", the commit cut to 12 characters as in
+// "(retro <commit>)".
+func BehindRetro(commit string) string {
+	return "behind retro " + shortVersion(commit)
+}
+
 // HeldWait words why one held job waits (§8.1): a runner slot, a free
 // slot on a named layer, its agent's quota — the agent and when its
 // cooling ends — an unnamed agent's cooling, or a foreman turn no
-// runner offers the agent for (no_pair). StatusSections renders it
+// runner offers the agent for (no_pair), or a retro's job no runner
+// advertising retro is registered for (no_retro). StatusSections renders it
 // after `held: <what> <kind>: ` per held entry, and top's plans tree
 // reuses it, so the two read the same words.
 func HeldWait(h engine.HeldJob) string {
@@ -275,6 +322,8 @@ func HeldWait(h engine.HeldJob) string {
 		wait += " on plan #" + h.Key
 	case h.Layer == "no_pair":
 		wait = "foreman turn waiting: no runner offers " + h.Agent
+	case h.Layer == "no_retro":
+		wait = "retro waiting: no runner advertises retro"
 	case h.Layer == "runner":
 		wait = "waiting for a runner slot"
 	case h.Layer == "cooling" && h.Agent != "":

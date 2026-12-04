@@ -204,7 +204,10 @@ func (e *Engine) recordLandedTx(tx *sql.Tx, repoURL, branch string, landed []Lan
 			return err
 		}
 	}
-	return nil
+	// The trailer scan found a retro's commit on the landing branch,
+	// pushed by the user where the push is theirs: its texts apply
+	// (§14.4).
+	return e.applyPublishedRetrosTx(tx, project, now)
 }
 
 // settleLandedTx brings a task whose commit is on the landing branch —

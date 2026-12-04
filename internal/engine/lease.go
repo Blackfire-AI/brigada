@@ -72,6 +72,11 @@ type LeaseGrant struct {
 	// them to a pattern-scoped claude agent's allowlist and leaves every
 	// other scope unchanged (§5.2).
 	ToolGrants []string
+	// RetroFiles are, for a retro's work and fix jobs and the lead of a
+	// land job's squash phase when it is a retro (§14.3), the files the
+	// retro may change: its role files, then the pattern
+	// <skills_dir>/*/SKILL.md. nil for every other grant.
+	RetroFiles []string
 	// Setup is the environment step the runner runs before the worker and
 	// again before the check (§5.7); nil = the project had none.
 	Setup *SetupSpec
@@ -374,6 +379,7 @@ func (e *Engine) leaseTx(tx *sql.Tx, owner int64, harnesses, labels []string, no
 		return nil, err
 	}
 	nowStr := fmtTime(now)
+	var ownerRetro *bool // whether owner advertises retro, read once when a retro's job asks
 	for _, j := range ordered {
 		if err := activeProjectTx(tx, j.ProjectID); err != nil {
 			return nil, err
@@ -499,6 +505,23 @@ func (e *Engine) leaseTx(tx *sql.Tx, owner int64, harnesses, labels []string, no
 		}
 		if !labelsCover(labels, jobLabels(j)) {
 			continue
+		}
+		// A retro's jobs go only to a runner that advertises retro
+		// (§14.3); with none registered the sweep holds them
+		// (holdNoRetroTx).
+		if needs, err := jobNeedsRetroTx(tx, j); err != nil {
+			return nil, err
+		} else if needs {
+			if ownerRetro == nil {
+				ok, err := runnerAdvertisesTx(tx, owner, CapabilityRetro)
+				if err != nil {
+					return nil, err
+				}
+				ownerRetro = &ok
+			}
+			if !*ownerRetro {
+				continue
+			}
 		}
 		// A job this owner released goes to other runners first; the
 		// exclusion lapses so a lone runner can retry (§12.3).
@@ -767,9 +790,13 @@ func (e *Engine) leaseTx(tx *sql.Tx, owner int64, harnesses, labels []string, no
 		// task grants its worker (§6.1), the same list the lease event
 		// records. A review runs under the reviewer's own scope and a
 		// landing under the runner's, so neither grant carries them.
-		var toolGrants []string
+		var toolGrants, retroFiles []string
 		if j.Kind == KindWork || j.Kind == KindFix {
 			toolGrants = leased.ToolGrants
+			// A retro's work and fix grants carry its listed files (§14.3).
+			if retroFiles, err = retroFilesTx(tx, j.TaskID); err != nil {
+				return nil, err
+			}
 		}
 		if _, err := appendEventTx(tx, evJobLeased, j.ProjectID, j.TaskID, j.ID, leased, now); err != nil {
 			return nil, err
@@ -981,6 +1008,7 @@ func (e *Engine) leaseTx(tx *sql.Tx, owner int64, harnesses, labels []string, no
 			CheckCmd:        checkCmd,
 			Permission:      permission,
 			ToolGrants:      toolGrants,
+			RetroFiles:      retroFiles,
 			Setup:           setup,
 			ExtraRepos:      extraRepos,
 			ReviewBranch:    reviewBranch,

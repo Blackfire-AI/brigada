@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
@@ -85,8 +86,59 @@ func (a AgentAdvert) classesJSON() (string, error) {
 // parallel jobs (§8.1): 0 means it advertised none. The row's id is what
 // every lease the runner takes references, so a runner must register
 // before it can lease.
-func (e *Engine) Register(ctx context.Context, name string, maxParallel int, agents []AgentAdvert) (int64, error) {
-	return e.RegisterStarted(ctx, name, time.Time{}, maxParallel, agents)
+//
+// capabilities are what the runner can do beyond running agents (§12.3):
+// CapabilityRetro is the one the engine reads. Each register replaces the
+// runner's set, so a runner that stops advertising one loses it.
+func (e *Engine) Register(ctx context.Context, name string, maxParallel int, agents []AgentAdvert, capabilities ...string) (int64, error) {
+	return e.RegisterStarted(ctx, name, time.Time{}, maxParallel, agents, capabilities...)
+}
+
+// CapabilityRetro is the capability a runner advertises at register when
+// it does a retro's runner work (§14.3): only such a runner leases a
+// retro's work, fix and review jobs or a land job with a retro member.
+const CapabilityRetro = "retro"
+
+// capabilitiesJSON encodes an advertised capability set: each name once,
+// sorted, empty names dropped. A name the engine does not know is kept,
+// so a newer runner's advertisement reads back as it was sent.
+func capabilitiesJSON(capabilities []string) (string, error) {
+	set := []string{}
+	for _, c := range capabilities {
+		if c != "" && !slices.Contains(set, c) {
+			set = append(set, c)
+		}
+	}
+	slices.Sort(set)
+	b, err := json.Marshal(set)
+	if err != nil {
+		return "", fmt.Errorf("encode capabilities: %w", err)
+	}
+	return string(b), nil
+}
+
+// runnerAdvertisesTx reports whether the runner advertised capability at
+// its last register.
+func runnerAdvertisesTx(tx *sql.Tx, runner int64, capability string) (bool, error) {
+	var raw string
+	err := tx.QueryRow("SELECT capabilities FROM runners WHERE id = ?", runner).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the capabilities of runner %d: %w", runner, err)
+	}
+	return capabilityListed(raw, capability), nil
+}
+
+// capabilityListed reports whether a stored capability set names
+// capability; an unreadable set names none.
+func capabilityListed(raw, capability string) bool {
+	var set []string
+	if json.Unmarshal([]byte(raw), &set) != nil {
+		return false
+	}
+	return slices.Contains(set, capability)
 }
 
 // RegisterStarted is Register for a runner that reports when its process
@@ -94,7 +146,7 @@ func (e *Engine) Register(ctx context.Context, name string, maxParallel int, age
 // moves it only when the reported time differs from the stored one: a
 // re-poll of the same process leaves it, a restarted process sets it. A
 // zero startedAt reports nothing and leaves the stored time alone.
-func (e *Engine) RegisterStarted(ctx context.Context, name string, startedAt time.Time, maxParallel int, agents []AgentAdvert) (int64, error) {
+func (e *Engine) RegisterStarted(ctx context.Context, name string, startedAt time.Time, maxParallel int, agents []AgentAdvert, capabilities ...string) (int64, error) {
 	if name == "" {
 		return 0, fmt.Errorf("register runner: name is required")
 	}
@@ -106,13 +158,17 @@ func (e *Engine) RegisterStarted(ctx context.Context, name string, startedAt tim
 			return 0, fmt.Errorf("register runner %q: agent %s/%s: %w", name, a.Adapter, a.Model, err)
 		}
 	}
+	capsJSON, err := capabilitiesJSON(capabilities)
+	if err != nil {
+		return 0, fmt.Errorf("register runner %q: %w", name, err)
+	}
 	var id int64
 	// A register that began is finished on a context of its own, like a
 	// heartbeat: a request that gives up mid-call must not roll the
 	// advertisement back while its statements still run.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeDeadline)
 	defer cancel()
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
+	err = e.store.Update(ctx, func(tx *sql.Tx) error {
 		nowStr := fmtTime(e.cfg.Now())
 		startedStr := ""
 		if !startedAt.IsZero() {
@@ -121,7 +177,7 @@ func (e *Engine) RegisterStarted(ctx context.Context, name string, startedAt tim
 		err := tx.QueryRow("SELECT id FROM runners WHERE name = ?", name).Scan(&id)
 		switch {
 		case err == nil:
-			if _, err := tx.Exec("UPDATE runners SET max_parallel = ? WHERE id = ?", maxParallel, id); err != nil {
+			if _, err := tx.Exec("UPDATE runners SET max_parallel = ?, capabilities = ? WHERE id = ?", maxParallel, capsJSON, id); err != nil {
 				return fmt.Errorf("touch: %w", err)
 			}
 			if startedStr != "" {
@@ -135,8 +191,8 @@ func (e *Engine) RegisterStarted(ctx context.Context, name string, startedAt tim
 				return err
 			}
 		case errors.Is(err, sql.ErrNoRows):
-			res, err := tx.Exec("INSERT INTO runners (name, max_parallel, created_at, last_seen_at, started_at) VALUES (?, ?, ?, ?, ?)",
-				name, maxParallel, nowStr, nowStr, startedStr)
+			res, err := tx.Exec("INSERT INTO runners (name, max_parallel, created_at, last_seen_at, started_at, capabilities) VALUES (?, ?, ?, ?, ?, ?)",
+				name, maxParallel, nowStr, nowStr, startedStr, capsJSON)
 			if err != nil {
 				return fmt.Errorf("insert: %w", err)
 			}

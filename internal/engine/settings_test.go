@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"database/sql"
 	"errors"
 	"strconv"
 	"strings"
@@ -104,6 +105,7 @@ func TestProjectSettingsView(t *testing.T) {
 		{Key: SettingAfterLand, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingLandReady, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingLandBatchMax, Value: "5", Default: true, Source: SourceDefault},
+		{Key: SettingRetroMinTasks, Value: "0", Default: true, Source: SourceDefault},
 		{Key: SettingDefaultCheck, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingWorkerTools, Value: "agent default", Default: true, Source: SourceDefault},
 		{Key: SettingSetup, Value: "none", Default: true, Source: SourceDefault},
@@ -175,6 +177,8 @@ func TestSetProjectSettingsRefusals(t *testing.T) {
 		{SettingLandBatchMax: "-1"},
 		{SettingLandBatchMax: "2.5"},
 		{SettingLandBatchMax: "many"},
+		{SettingRetroMinTasks: "2.5"},
+		{SettingRetroMinTasks: "many"},
 		{SettingTracker: "gitlab"},
 		{SettingTracker: "auto"},
 		{SettingTrackerURL: "ssh://git.example.invalid"},
@@ -290,6 +294,58 @@ func TestLandBatchMaxValidation(t *testing.T) {
 	got := e.set(map[string]string{SettingLandBatchMax: ""})
 	if s := settingOf(t, got, SettingLandBatchMax); s.Value != "5" || !s.Default {
 		t.Errorf("land_batch_max after reset = %+v, want the 5 default", s)
+	}
+}
+
+// retro_min_tasks takes any whole number and defaults to 0 (§6.3,
+// §14.1); 0 and a negative value are off, which the accessor the retro
+// offer reads gives as 0, and a refused value names the key and leaves
+// the prior setting in place.
+func TestRetroMinTasksValidation(t *testing.T) {
+	e := newEnv(t)
+	read := func() int {
+		t.Helper()
+		var n int
+		if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+			var err error
+			n, err = retroMinTasksTx(tx, e.project)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := read(); n != 0 {
+		t.Errorf("retro_min_tasks unset reads %d, want 0 (off)", n)
+	}
+	for _, c := range []struct {
+		value string
+		read  int
+	}{{"0", 0}, {"-3", 0}, {" 4 ", 4}, {"1", 1}} {
+		got := e.set(map[string]string{SettingRetroMinTasks: c.value})
+		shown := strings.TrimSpace(c.value)
+		if s := settingOf(t, got, SettingRetroMinTasks); s.Value != shown || s.Default || s.Source != SourceLocal {
+			t.Errorf("retro_min_tasks %q = %+v, want a local %s", c.value, s, shown)
+		}
+		if n := read(); n != c.read {
+			t.Errorf("retro_min_tasks %q reads %d, want %d", c.value, n, c.read)
+		}
+	}
+	for _, v := range []string{"2.5", "many", "1e3", "-"} {
+		_, err := e.eng.SetProjectSettings(e.ctx, envRepo, map[string]string{SettingRetroMinTasks: v})
+		if !errors.Is(err, ErrInvalidSetting) || !strings.Contains(err.Error(), SettingRetroMinTasks) {
+			t.Errorf("retro_min_tasks %s: err = %v, want ErrInvalidSetting naming the key", v, err)
+		}
+	}
+	if raw := e.str("SELECT settings FROM projects WHERE id = ?", e.project); !strings.Contains(raw, `"retro_min_tasks":1`) {
+		t.Errorf("stored settings %s lost the prior retro_min_tasks 1", raw)
+	}
+	got := e.set(map[string]string{SettingRetroMinTasks: ""})
+	if s := settingOf(t, got, SettingRetroMinTasks); s.Value != "0" || !s.Default || s.Source != SourceDefault {
+		t.Errorf("retro_min_tasks after reset = %+v, want the 0 default", s)
+	}
+	if n := read(); n != 0 {
+		t.Errorf("retro_min_tasks after reset reads %d, want 0", n)
 	}
 }
 

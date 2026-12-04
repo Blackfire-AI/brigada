@@ -171,6 +171,7 @@ func TestHeldWait(t *testing.T) {
 		{"an agent cooling", engine.HeldJob{ID: 5, Kind: "work", Layer: "cooling", Agent: "claude/opus", Until: "2026-10-14T12:30:00.000000000Z"}, "waiting: claude/opus cooling until 2026-10-14T12:30:00.000000000Z"},
 		{"an unnamed agent cooling", engine.HeldJob{ID: 6, Kind: "work", Layer: "cooling"}, "waiting: agent cooling"},
 		{"a foreman turn no runner offers", engine.HeldJob{ID: 9, Kind: "foreman", Layer: "no_pair", Agent: "claude/opus"}, "foreman turn waiting: no runner offers claude/opus"},
+		{"a retro no runner advertises retro for", engine.HeldJob{ID: 10, TaskID: 3, Kind: "work", Layer: "no_retro"}, "retro waiting: no runner advertises retro"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -432,5 +433,91 @@ func TestStatusSectionsLandTargetLag(t *testing.T) {
 	}
 	if got := StatusSections(Status{}); strings.Contains(got, "commits behind") {
 		t.Errorf("status without a lag = %q, want no lag line", got)
+	}
+}
+
+// TestStatusSectionsRetroSource: a role text and a skill a landed retro
+// stored show as `(retro <commit>)`, the commit cut to 12 characters as
+// an import's hash is (§13.1, §14.4); an imported or local row shows no
+// such mark.
+func TestStatusSectionsRetroSource(t *testing.T) {
+	st := Status{
+		RoleInstructions: []engine.StatusRoleInstructions{
+			{ProjectID: 1, Role: "reviewer", State: "file", Source: engine.SourceRetro, RetroCommit: "c0ffee1234567890", Bytes: 9, Digest: "d1"},
+			{ProjectID: 1, Role: "worker", State: "file", Source: engine.SourceImported, Bytes: 4, Digest: "d2"},
+		},
+		Skills: []engine.StatusSkill{
+			{ProjectID: 1, Name: "bugfix", Description: "fix a bug", Digest: "d3", TimesUsed: 2, Source: engine.SourceRetro, RetroCommit: "c0ffee1234567890"},
+			{ProjectID: 1, Name: "refactor", Description: "reshape", Digest: "d4", Source: engine.SourceImported},
+		},
+	}
+	out := StatusSections(st)
+	for _, want := range []string{
+		"reviewer instructions (project #1): file, 9 bytes, sha256 d1 (retro c0ffee123456)",
+		"worker instructions (project #1): file, 4 bytes, sha256 d2",
+		"skill bugfix (project #1): fix a bug, sha256 d3, used 2 times (retro c0ffee123456)",
+		"skill refactor (project #1): reshape, sha256 d4, used 0 times",
+	} {
+		found := false
+		for _, l := range strings.Split(out, "\n") {
+			if l == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("status lacks the line %q:\n%s", want, out)
+		}
+	}
+	if got := RetroSource(engine.SourceLocal, "abc"); got != "" {
+		t.Errorf("RetroSource of a local row = %q, want none", got)
+	}
+}
+
+// TestStatusSectionsBehindRetro: a role file or skill behind a landed
+// retro shows `behind retro <commit>` in place of `changed since import`
+// (§14.4), the commit cut as in `(retro <commit>)`.
+func TestStatusSectionsBehindRetro(t *testing.T) {
+	changed := true
+	st := Status{
+		RoleInstructions: []engine.StatusRoleInstructions{
+			{ProjectID: 1, Role: "reviewer", State: "file", Source: engine.SourceRetro, RetroCommit: "c0ffee1234567890", Bytes: 9, Digest: "d1", BehindRetro: true},
+			{ProjectID: 1, Role: "foreman", State: "file", Source: engine.SourceRetro, RetroCommit: "c0ffee1234567890", Bytes: 9, Digest: "d2", ChangedSinceImport: &changed},
+		},
+		Skills: []engine.StatusSkill{
+			{ProjectID: 1, Name: "bugfix", Description: "fix a bug", Digest: "d3", Source: engine.SourceRetro, RetroCommit: "c0ffee1234567890", BehindRetro: true},
+		},
+	}
+	out := StatusSections(st)
+	for _, want := range []string{
+		"reviewer instructions (project #1): file, 9 bytes, sha256 d1 (retro c0ffee123456), behind retro c0ffee123456",
+		"foreman instructions (project #1): file, 9 bytes, sha256 d2 (retro c0ffee123456), changed since import true",
+		"skill bugfix (project #1): fix a bug, sha256 d3, used 0 times (retro c0ffee123456), behind retro c0ffee123456",
+	} {
+		if !strings.Contains(out, want+"\n") && !strings.HasSuffix(out, want) {
+			t.Errorf("status lacks the line %q:\n%s", want, out)
+		}
+	}
+	if strings.Count(out, "changed since import") != 1 {
+		t.Errorf("status = %q, want changed since import on the foreman alone", out)
+	}
+}
+
+// TestStatusSectionsRetroOffer: an open retro offer (§14.5) renders a
+// head line and one line per task with its skills and flags, the same
+// on the CLI and the MCP tool, which share StatusSections; no offer, no
+// line.
+func TestStatusSectionsRetroOffer(t *testing.T) {
+	st := Status{RetroOffers: []engine.StatusRetroOffer{{ProjectID: 2, OfferedAt: "T", Tasks: []engine.StatusRetroOfferTask{
+		{ID: 5, Title: "fix the parser", Skills: []string{"go", "parser"}, Flags: []string{"fix_rounds", "needs_help"}},
+		{ID: 9, Title: "docs", Flags: []string{"discoveries"}},
+	}}}}
+	want := "retro offer (project #2): 2 flagged tasks, offered T; plan_create with one retro task takes it\n" +
+		"  task #5 fix the parser skills:go,parser flags:fix_rounds,needs_help\n" +
+		"  task #9 docs flags:discoveries\n"
+	if got := StatusSections(st); !strings.Contains(got, want) {
+		t.Errorf("status sections = %q, want %q", got, want)
+	}
+	if got := StatusSections(Status{}); strings.Contains(got, "retro offer") {
+		t.Errorf("status without an offer = %q, want no offer line", got)
 	}
 }

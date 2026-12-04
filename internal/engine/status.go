@@ -128,6 +128,9 @@ type StatusInfo struct {
 	// branch (§7.1): one entry per project with a land target set and a
 	// count above zero. Rendered on the project's line.
 	LandSyncs []StatusLandSync `json:"land_syncs,omitempty"`
+	// RetroOffers lists the open retro offer of each project in scope
+	// (§14.5): the offer with its tasks and their flags.
+	RetroOffers []StatusRetroOffer `json:"retro_offers,omitempty"`
 	// PlanScope is set only on a plan-scoped status (StatusForPlan).
 	PlanScope *PlanScope `json:"plan_scope,omitempty"`
 }
@@ -157,16 +160,50 @@ func (s *StatusInfo) CompareSkillFileDigests(project int64, digests map[string]S
 }
 
 // CompareInstructionFileDigests applies file digests supplied by a client to
-// a single project's status. Missing digests and non-imported roles remain unknown.
+// a single project's status. Missing digests and roles neither imported
+// nor stored by a retro remain unknown.
 func (s *StatusInfo) CompareInstructionFileDigests(project int64, digests map[string]string) {
 	for i := range s.RoleInstructions {
 		role := &s.RoleInstructions[i]
-		if role.ProjectID != project || role.Source != SourceImported {
+		if role.ProjectID != project || (role.Source != SourceImported && role.Source != SourceRetro) {
 			continue
 		}
 		if digest, ok := digests[role.Role]; ok {
 			changed := digest != role.Digest
 			role.ChangedSinceImport = &changed
+		}
+	}
+}
+
+// MarkBehindRetro applies §14.4's precedence to a single project's role
+// and skill lines of a status once the client knows its file digests and, through has,
+// whether the working copy's HEAD has a retro's commit among its
+// ancestors: a role file or skill whose stored text a retro wrote and
+// whose file still holds the text the retro replaced, in a working copy
+// without the commit, is behind the retro, shown in place of changed
+// since import. So is a skill a retro added (no replaced digest) whose
+// file the working copy lacks, when skills is not nil — the client read
+// the skills directory — and the commit is absent.
+func MarkBehindRetro(roleLines []StatusRoleInstructions, skillLines []StatusSkill, project int64, roles map[string]string, skills map[string]SkillFileDigest, has func(commit string) bool) {
+	for i := range roleLines {
+		role := &roleLines[i]
+		if role.ProjectID != project || role.Source != SourceRetro {
+			continue
+		}
+		if digest, ok := roles[role.Role]; ok && RetroPrecedence(role.Digest, role.ReplacedDigest, digest, has(role.RetroCommit)) == RetroBehind {
+			role.BehindRetro, role.ChangedSinceImport = true, nil
+		}
+	}
+	for i := range skillLines {
+		sk := &skillLines[i]
+		if sk.ProjectID != project || sk.Source != SourceRetro {
+			continue
+		}
+		d, ok := skills[sk.Name]
+		switch {
+		case ok && RetroPrecedence(sk.Digest, sk.ReplacedDigest, d.Digest, has(sk.RetroCommit)) == RetroBehind,
+			!ok && skills != nil && sk.ReplacedDigest == "" && !has(sk.RetroCommit):
+			sk.BehindRetro, sk.ChangedSinceImport = true, nil
 		}
 	}
 }
@@ -487,6 +524,9 @@ func (e *Engine) status(ctx context.Context, project int64, withText, all bool) 
 			return err
 		}
 		if info.LandSyncs, err = statusLandSyncsTx(tx, project); err != nil {
+			return err
+		}
+		if info.RetroOffers, err = statusRetroOffersTx(tx, project); err != nil {
 			return err
 		}
 		return nil

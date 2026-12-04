@@ -293,6 +293,9 @@ func (e *Engine) amendPlanTx(tx *sql.Tx, project, plan int64, am PlanAmendment, 
 	// task's does (§5.9, §5.10), before anything is written.
 	addSnaps := make([]TaskInstructions, len(am.Add))
 	for i, t := range am.Add {
+		if t.Retro {
+			return AmendPlanResult{}, fmt.Errorf("added task %d %q: plan_amend never adds a retro task; a retro is the one task of a plan_create answering the open retro offer (§14.1)", i+1, t.Name)
+		}
 		if err := validateTaskTierEffort(t); err != nil {
 			return AmendPlanResult{}, fmt.Errorf("added task %d %q: %w", i+1, t.Name, err)
 		}
@@ -1439,7 +1442,8 @@ func waitLandedLiveTx(tx *sql.Tx, nodes []amendNode, deps []int) (bool, error) {
 // and the report names it declined. The report also carries the plan's
 // actuals (§6.2): the tokens and dollars, wall time, restarts, and
 // fix/review rounds spent, summed from the jobs' records, with a counter
-// no harness reported left unknown, never zero. The plan also counts one
+// no harness reported left unknown, never zero. The close then lapses an
+// unanswered retro offer and may make one (§14.1, retroOfferTx). The plan also counts one
 // attempt on the "plan" class for the foreman's agent: a success when
 // every task ended done, was cancelled with the user's approval
 // (skip_approved) or was retired, a failure when a task failed out,
@@ -1590,8 +1594,23 @@ func (e *Engine) finishPlanIfClosedTx(tx *sql.Tx, project, plan, task, job int64
 		return false, err
 	}
 	report = append(report, "spent: "+planActualText(actuals))
+	// A retro plan's done report and its notification name the texts the
+	// retro changed (§14.5, §10).
+	retro, retroChanged, err := retroPlanTextsTx(tx, plan)
+	if err != nil {
+		return false, err
+	}
+	if retro {
+		report = append(report, RetroChangedText(retroChanged))
+	}
 	if err := inboxEventTx(tx, evPlanDone, project, task, job,
-		eventPayload{Status: planDone, Plan: plan, Reason: strings.Join(report, "; ")}, now); err != nil {
+		eventPayload{Status: planDone, Plan: plan, Reason: strings.Join(report, "; "),
+			Retro: retro, RetroChanged: retroChanged}, now); err != nil {
+		return false, err
+	}
+	// The retro offer (§14.1): the close lapses an unanswered offer and
+	// counts the flagged tasks; an offer it makes rides the same wake.
+	if err := e.retroOfferTx(tx, project, plan, now); err != nil {
 		return false, err
 	}
 	return true, e.wakeForemanTx(tx, project, now)

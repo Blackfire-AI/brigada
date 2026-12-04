@@ -94,16 +94,22 @@ type Agent struct {
 	Permission string `json:"permission,omitempty"`
 }
 
+// CapabilityRetro is the capability a runner advertises at register when
+// it does a retro's runner work (§14.3).
+const CapabilityRetro = engine.CapabilityRetro
+
 // processStart is when this process began: Register reports it, so the
 // engine can tell a restarted runner from a re-poll of the same process.
 var processStart = time.Now()
 
 // Register registers the runner under its token's name with its
 // advertised agents (§5.1, §12.3) and its own cap on parallel jobs
-// (§8.1); maxParallel 0 means the runner advertised none. A re-register
-// replaces the runner's set.
-func (c *Client) Register(ctx context.Context, agents []Agent, maxParallel int) error {
-	body := advertiseRequest{MaxParallel: maxParallel, StartedAt: processStart.UTC().Format(time.RFC3339Nano), Agents: make([]agentAdvert, len(agents))}
+// (§8.1); maxParallel 0 means the runner advertised none. capabilities
+// are what it can do beyond running agents (§12.3): CapabilityRetro for
+// a runner that does a retro's runner work (§14.3). A re-register
+// replaces the runner's set and its capabilities.
+func (c *Client) Register(ctx context.Context, agents []Agent, maxParallel int, capabilities ...string) error {
+	body := advertiseRequest{MaxParallel: maxParallel, StartedAt: processStart.UTC().Format(time.RFC3339Nano), Agents: make([]agentAdvert, len(agents)), Capabilities: capabilities}
 	for i, a := range agents {
 		body.Agents[i] = agentAdvert{
 			Adapter: a.Adapter, Harness: a.Harness, Model: a.Model,

@@ -31,13 +31,18 @@ import (
 // task_stop_requested; the others answer as RestartTask does. A second
 // restart while one is pending, and a spent restart budget, refuse.
 func (e *Engine) RestartTaskStopRunning(ctx context.Context, project, taskID int64, note string) (RestartResult, error) {
+	return e.RestartTaskWith(ctx, project, taskID, note, RestartOptions{StopRunning: true})
+}
+
+// restartStopRunning is the stop-running restart under its caller (§9).
+func (e *Engine) restartStopRunning(ctx context.Context, project, taskID int64, note, caller string) (RestartResult, error) {
 	var res RestartResult
 	err := e.store.Update(ctx, func(tx *sql.Tx) error {
 		now := e.cfg.Now()
 		if _, err := e.sweepTx(tx, now); err != nil {
 			return err
 		}
-		r, err := e.restartStopRunningTx(tx, project, taskID, note, now)
+		r, err := e.restartStopRunningTx(tx, project, taskID, note, caller, now)
 		if err != nil {
 			return fmt.Errorf("restart task %d: %w", taskID, err)
 		}
@@ -47,7 +52,7 @@ func (e *Engine) RestartTaskStopRunning(ctx context.Context, project, taskID int
 	return res, err
 }
 
-func (e *Engine) restartStopRunningTx(tx *sql.Tx, project, taskID int64, note string, now time.Time) (RestartResult, error) {
+func (e *Engine) restartStopRunningTx(tx *sql.Tx, project, taskID int64, note, caller string, now time.Time) (RestartResult, error) {
 	if err := ownedTaskTx(tx, project, taskID); err != nil {
 		return RestartResult{}, err
 	}
@@ -60,7 +65,7 @@ func (e *Engine) restartStopRunningTx(tx *sql.Tx, project, taskID int64, note st
 	}
 	if live == nil {
 		// Nothing to stop: the plain restart, parked task and all.
-		return e.restartTaskTx(tx, project, taskID, note, "", now)
+		return e.restartTaskTx(tx, project, taskID, note, "", caller, now)
 	}
 	if live.Kind != KindWork && live.Kind != KindFix && live.Kind != KindReview {
 		return RestartResult{}, fmt.Errorf("task %d's live job %d is a %s job; stop_running stops a work, fix or review job", taskID, live.ID, live.Kind)
@@ -81,7 +86,7 @@ func (e *Engine) restartStopRunningTx(tx *sql.Tx, project, taskID int64, note st
 			return RestartResult{}, err
 		}
 		if _, err := appendEventTx(tx, evTaskRestarted, project, taskID, r.JobID,
-			eventPayload{Run: int64(r.Run), Reason: boundNote(note)}, now); err != nil {
+			eventPayload{Run: int64(r.Run), Reason: boundNote(note), Caller: caller}, now); err != nil {
 			return RestartResult{}, err
 		}
 		return r, nil
@@ -93,7 +98,7 @@ func (e *Engine) restartStopRunningTx(tx *sql.Tx, project, taskID int64, note st
 		return RestartResult{}, fmt.Errorf("keep the pending restart of task %d: %w", taskID, err)
 	}
 	if _, err := appendEventTx(tx, evTaskStopRequested, project, taskID, live.ID,
-		eventPayload{Job: live.ID, Reason: boundNote(note)}, now); err != nil {
+		eventPayload{Job: live.ID, Reason: boundNote(note), Caller: caller}, now); err != nil {
 		return RestartResult{}, err
 	}
 	return RestartResult{Answer: AnsPending, JobID: live.ID}, nil
@@ -212,13 +217,32 @@ func (e *Engine) consumeStopPendingTx(tx *sql.Tx, project, taskID int64, seed st
 	}); err != nil || capped {
 		return false, err
 	}
+	// The caller is the request's (§9): the task_stop_requested that
+	// kept the restart pending recorded who asked.
+	caller, err := stopRequestCallerTx(tx, taskID)
+	if err != nil {
+		return false, err
+	}
 	r, err := e.queueSeededRestartTx(tx, project, taskID, note, 0, false, time.Time{}, seed, now)
 	if err != nil {
 		return false, err
 	}
 	if _, err := appendEventTx(tx, evTaskRestarted, project, taskID, r.JobID,
-		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: boundNote(note), Branch: seed}, now); err != nil {
+		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: boundNote(note), Branch: seed, Caller: caller}, now); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// stopRequestCallerTx reads who asked for the task's pending stop-running
+// restart: the Caller of its latest task_stop_requested, the foreman when
+// the event names none.
+func stopRequestCallerTx(tx *sql.Tx, taskID int64) (string, error) {
+	var caller string
+	err := tx.QueryRow(`SELECT COALESCE(json_extract(payload, '$.caller'), '') FROM events
+		WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1`, taskID, evTaskStopRequested).Scan(&caller)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("read the stop request of task %d: %w", taskID, err)
+	}
+	return restartCaller(caller), nil
 }

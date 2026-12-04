@@ -316,7 +316,11 @@ func (e *Engine) formLandBatchTx(tx *sql.Tx, project, trigger int64, now time.Ti
 		Kind:      KindLand,
 		Mode:      ModeFresh,
 		Prompt:    "", // no worker: nothing is composed (§1.4)
-		Labels:    []string{"git"},
+		// Every member asks the same git label, so a runner that serves
+		// a retro member — one advertising retro (§14.3) — serves every
+		// member: a retro joins a batch as any landing does, and the
+		// batch then leases only to such a runner (jobNeedsRetroTx).
+		Labels: []string{"git"},
 	}, now)
 	if err != nil || sr.Answer != AnsCreated {
 		return sr, err
@@ -407,6 +411,10 @@ type LandMember struct {
 	// already released its hold. A member without it is subject to the
 	// command, and only such members take the command's hold.
 	SkipLandReady bool `json:"skip_land_ready,omitempty"`
+	// RetroFiles are, for a retro member (§14.3, §12.3), the files the
+	// retro may change, as its work and fix grants carry them; empty for
+	// every other member.
+	RetroFiles []string `json:"retro_files,omitempty"`
 	// RecordedHead is the approved head an earlier lease of this batch
 	// recorded for the member before its push (§7.1 "A lost runner resumes
 	// by remote evidence"), empty when none did: the runner recognizes the
@@ -632,6 +640,9 @@ func (e *Engine) landBatchGrantMembersTx(tx *sql.Tx, j *jobRow, now time.Time) (
 			m.RecordedHead = p.approvedHead
 		}
 		if m.Message, err = landMessageTx(tx, id); err != nil {
+			return nil, err
+		}
+		if m.RetroFiles, err = retroFilesTx(tx, id); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

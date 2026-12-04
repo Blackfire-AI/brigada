@@ -3,25 +3,33 @@ package history
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
+	"strings"
 )
 
 // wordsPayload is the part of an event's payload the plain words use.
 type wordsPayload struct {
-	Plan        int64  `json:"plan"`
-	Status      string `json:"status"`
-	Branch      string `json:"branch"`
-	Pushed      string `json:"pushed"`
-	Harness     string `json:"harness"`
-	Model       string `json:"model"`
-	FromHarness string `json:"from_harness"`
-	FromModel   string `json:"from_model"`
-	Account     string `json:"account"`
-	QuotaScope  string `json:"quota_scope"`
-	Until       string `json:"until"`
-	Files       int64  `json:"files_changed"`
-	Added       int64  `json:"lines_added"`
-	Removed     int64  `json:"lines_removed"`
+	Plan        int64   `json:"plan"`
+	Status      string  `json:"status"`
+	Branch      string  `json:"branch"`
+	Pushed      string  `json:"pushed"`
+	Harness     string  `json:"harness"`
+	Model       string  `json:"model"`
+	FromHarness string  `json:"from_harness"`
+	FromModel   string  `json:"from_model"`
+	Account     string  `json:"account"`
+	QuotaScope  string  `json:"quota_scope"`
+	Until       string  `json:"until"`
+	Files       int64   `json:"files_changed"`
+	Added       int64   `json:"lines_added"`
+	Removed     int64   `json:"lines_removed"`
+	Reason      string  `json:"reason"`
+	Commit      string  `json:"commit"`
+	Tasks       []int64 `json:"tasks"`
+	RetroTexts  []struct {
+		Key string `json:"key"`
+	} `json:"retro_texts"`
 }
 
 // StoppedWork names a stopped run's pushed work on its task_failed event
@@ -109,6 +117,9 @@ func EventWords(it Item, clock func(stamp string) string) (string, bool) {
 	case "foreman_turn_moved":
 		return "foreman turn #" + strconv.FormatInt(it.JobID, 10) + " moved " +
 			p.FromHarness + "/" + p.FromModel + " to " + p.Harness + "/" + p.Model, true
+	case "retro_offered", "retro_lapsed", "retro_applied", "retro_apply_failed":
+		cols, _ := retroColumns(it.Kind, p)
+		return joinWords("retro "+cols.What, cols.Subject), true
 	}
 	return "", false
 }
@@ -193,6 +204,8 @@ func EventColumns(it Item, clock func(stamp string) string) (EventCols, bool) {
 	case "foreman_turn_moved":
 		return EventCols{Kind: "foreman", What: "turn moved",
 			Subject: p.FromHarness + "/" + p.FromModel + " to " + p.Harness + "/" + p.Model}, true
+	case "retro_offered", "retro_lapsed", "retro_applied", "retro_apply_failed":
+		return retroColumns(it.Kind, p)
 	}
 	return EventCols{}, false
 }
@@ -204,4 +217,71 @@ func coolingName(p wordsPayload) string {
 		return p.QuotaScope
 	}
 	return p.Account
+}
+
+// retroColumns words a retro event of the project's timeline (§14.5): an
+// offer with its tasks and their flags, a lapse with its tasks, an
+// application with its commit and the texts it changed, a failed one
+// with its commit. The full payload — the offer's lines, the digests,
+// the failure's reason — is the readable and raw views' text.
+func retroColumns(kind string, p wordsPayload) (EventCols, bool) {
+	commit := p.Commit
+	if r := []rune(commit); len(r) > 7 {
+		commit = string(r[:7])
+	}
+	switch kind {
+	case "retro_offered":
+		return EventCols{Kind: "retro", What: "offered", Subject: offeredTasks(p)}, true
+	case "retro_lapsed":
+		return EventCols{Kind: "retro", What: "lapsed", Subject: taskIDs(p.Tasks)}, true
+	case "retro_applied":
+		keys := make([]string, 0, len(p.RetroTexts))
+		for _, t := range p.RetroTexts {
+			keys = append(keys, t.Key)
+		}
+		return EventCols{Kind: "retro", What: "applied", Subject: joinWords(commit, strings.Join(keys, ", "))}, true
+	case "retro_apply_failed":
+		return EventCols{Kind: "retro", What: "apply failed", Subject: commit}, true
+	}
+	return EventCols{}, false
+}
+
+// offeredLine is one task line of a retro_offered reason as the engine
+// writes it: `task <id> "<title>"; skills: <skills>; flags: <flags>`.
+var offeredLine = regexp.MustCompile(`^task (\d+) .*; flags: (.*)$`)
+
+// offeredTasks names an offer's tasks with their flags, `#12 needs_help,
+// discoveries; #14 fix_rounds`, read from the offer's lines; the bare ids
+// when the lines name none.
+func offeredTasks(p wordsPayload) string {
+	var parts []string
+	for _, line := range strings.Split(p.Reason, "\n") {
+		if m := offeredLine.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			parts = append(parts, "#"+m[1]+" "+m[2])
+		}
+	}
+	if len(parts) == 0 {
+		return taskIDs(p.Tasks)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// taskIDs is `#12, #14`.
+func taskIDs(ids []int64) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = "#" + strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// joinWords joins the non-empty words with a space.
+func joinWords(words ...string) string {
+	var out []string
+	for _, w := range words {
+		if w != "" {
+			out = append(out, w)
+		}
+	}
+	return strings.Join(out, " ")
 }

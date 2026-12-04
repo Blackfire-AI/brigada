@@ -77,6 +77,9 @@ type Task struct {
 	// dependencies are done, true holds it pending until every implement
 	// dependency has actually landed on the target.
 	WaitLanded bool
+	// Retro marks a retro task (§14): written `retro: true` only when
+	// set, so a recovery from the file alone still knows it is a retro.
+	Retro bool
 	// ExtraRepos are the read-only repositories the task was given (§5.8),
 	// as the task recorded them: the canonical identity, never a URL that
 	// could carry a credential.
@@ -97,7 +100,7 @@ const header = `# Brigada plan file (§6.4): a mirror of the engine's store, whi
 # and the open questions — never transcripts.
 `
 
-const taskOptionsComment = "# Optional tier (light, standard, heavy) and effort (low, medium, high, max)\n# describe the model needed and how hard it should think (§6.1);\n# review_tier and review_effort do the same for its reviews (§7, §8); caps\n# override the task's fix_rounds, review_rounds and restart budgets (§6.1);\n# skills name the project's skills the task carries, in order (§5.10);\n# tool_grants name the permission patterns its worker is granted (§6.1);\n# wait_landed holds a dependent pending until its implement deps have\n# actually landed on the target, not merely been done (§6.1).\n"
+const taskOptionsComment = "# Optional tier (light, standard, heavy) and effort (low, medium, high, max)\n# describe the model needed and how hard it should think (§6.1);\n# review_tier and review_effort do the same for its reviews (§7, §8); caps\n# override the task's fix_rounds, review_rounds and restart budgets (§6.1);\n# skills name the project's skills the task carries, in order (§5.10);\n# tool_grants name the permission patterns its worker is granted (§6.1);\n# wait_landed holds a dependent pending until its implement deps have\n# actually landed on the target, not merely been done (§6.1); retro marks\n# a retro task (§14).\n"
 
 // Keep the default file byte-for-byte stable; describe optional keys when used.
 const tasksComment = tasksGraphComment + taskOptionsComment
@@ -130,7 +133,7 @@ func Render(p Plan) ([]byte, error) {
 	fmt.Fprintf(&b, "updated: %s\n", p.Updated.UTC().Format(time.RFC3339Nano))
 	comment := tasksGraphComment
 	for _, t := range p.Tasks {
-		if (t.Tier != "" && t.Tier != adapter.TierStandard) || t.Effort != "" || t.ReviewTier != "" || t.ReviewEffort != "" || len(t.Caps) > 0 || len(t.Skills) > 0 || len(t.ToolGrants) > 0 || t.WaitLanded {
+		if (t.Tier != "" && t.Tier != adapter.TierStandard) || t.Effort != "" || t.ReviewTier != "" || t.ReviewEffort != "" || len(t.Caps) > 0 || len(t.Skills) > 0 || len(t.ToolGrants) > 0 || t.WaitLanded || t.Retro {
 			comment = tasksComment
 			break
 		}
@@ -205,6 +208,9 @@ func Render(p Plan) ([]byte, error) {
 		}
 		if t.WaitLanded {
 			fmt.Fprintf(&b, "    wait_landed: true\n")
+		}
+		if t.Retro {
+			fmt.Fprintf(&b, "    retro: true\n")
 		}
 		fmt.Fprintf(&b, "    state: %s\n", t.State)
 		fmt.Fprintf(&b, "    branch: %s\n", strconv.Quote(t.Branch))
@@ -505,6 +511,17 @@ func (r *reader) task() (Task, error) {
 			return Task{}, r.errf("wait_landed: written only when true, got %q", raw)
 		}
 		t.WaitLanded = true
+	}
+	// retro is written only when true (§14), like wait_landed.
+	if r.peekIs(in + "retro:") {
+		raw, err := r.field(in, "retro")
+		if err != nil {
+			return Task{}, err
+		}
+		if raw != "true" {
+			return Task{}, r.errf("retro: written only when true, got %q", raw)
+		}
+		t.Retro = true
 	}
 	if t.State, err = r.wordField(in, "state"); err != nil {
 		return Task{}, err

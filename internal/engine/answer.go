@@ -168,6 +168,13 @@ func (e *Engine) RestartTask(ctx context.Context, project, taskID int64, note st
 // base either way, so the review's diff and the landing read the
 // attempt against the task's real base.
 func (e *Engine) RestartTaskWith(ctx context.Context, project, taskID int64, note string, opts RestartOptions) (RestartResult, error) {
+	caller := restartCaller(opts.Caller)
+	if opts.StopRunning {
+		if opts.Continue {
+			return RestartResult{}, fmt.Errorf("restart task %d: continue and stop_running cannot be combined", taskID)
+		}
+		return e.restartStopRunning(ctx, project, taskID, note, caller)
+	}
 	var seed string
 	if opts.Continue {
 		var cs continueSeed
@@ -200,7 +207,7 @@ func (e *Engine) RestartTaskWith(ctx context.Context, project, taskID int64, not
 				return fmt.Errorf("restart task %d: the run it would continue changed while the restart was prepared; ask again", taskID)
 			}
 		}
-		r, err := e.restartTaskTx(tx, project, taskID, note, seed, now)
+		r, err := e.restartTaskTx(tx, project, taskID, note, seed, caller, now)
 		if err != nil {
 			return fmt.Errorf("restart task %d: %w", taskID, err)
 		}
@@ -211,8 +218,9 @@ func (e *Engine) RestartTaskWith(ctx context.Context, project, taskID int64, not
 }
 
 // restartTaskTx restarts a parked task; a non-empty seed is the branch
-// the fresh attempt continues from (§5.6), named on task_restarted.
-func (e *Engine) restartTaskTx(tx *sql.Tx, project, taskID int64, note, seed string, now time.Time) (RestartResult, error) {
+// the fresh attempt continues from (§5.6), named on task_restarted with
+// the caller who asked (§9).
+func (e *Engine) restartTaskTx(tx *sql.Tx, project, taskID int64, note, seed, caller string, now time.Time) (RestartResult, error) {
 	if err := refuseStopPendingTx(tx, taskID); err != nil {
 		return RestartResult{}, err
 	}
@@ -236,7 +244,7 @@ func (e *Engine) restartTaskTx(tx *sql.Tx, project, taskID int64, note, seed str
 		return RestartResult{}, err
 	}
 	if _, err := appendEventTx(tx, evTaskRestarted, project, taskID, r.JobID,
-		eventPayload{Run: int64(r.Run), Reason: boundNote(note), Branch: seed}, now); err != nil {
+		eventPayload{Run: int64(r.Run), Reason: boundNote(note), Branch: seed, Caller: caller}, now); err != nil {
 		return RestartResult{}, err
 	}
 	return r, nil

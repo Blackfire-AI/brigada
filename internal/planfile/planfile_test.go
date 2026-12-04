@@ -254,3 +254,29 @@ func TestWaitLandedLineStaysOptional(t *testing.T) {
 		t.Error("parse took a wait_landed: false line")
 	}
 }
+
+// TestRetroLineRoundTripsAndStaysOptional: retro is written only when
+// true (§14.1, §6.4), parses back, and a false value is a file the
+// engine would never write.
+func TestRetroLineRoundTripsAndStaysOptional(t *testing.T) {
+	p := goldenPlan()
+	p.Tasks[0].Retro = true
+	data, err := Render(p)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if !strings.Contains(string(data), "    retro: true\n") {
+		t.Errorf("rendering lacks the retro line:\n%s", data)
+	}
+	back, err := Parse(data)
+	if err != nil || !back.Tasks[0].Retro {
+		t.Errorf("parsed retro = %v, %v; want true", back.Tasks[0].Retro, err)
+	}
+	plain, err := Render(goldenPlan())
+	if err != nil || strings.Contains(string(plain), "retro:") {
+		t.Errorf("a plan with no retro renders a retro line (err %v):\n%s", err, plain)
+	}
+	if _, err := Parse([]byte(strings.Replace(string(data), "retro: true", "retro: false", 1))); err == nil {
+		t.Error("parse took retro: false")
+	}
+}

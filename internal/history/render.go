@@ -91,6 +91,14 @@ func summaryOf(it Item, withWork bool) string {
 		} `json:"prompt"`
 		ToolGrants []string `json:"tool_grants"`
 		Note       string   `json:"note"`
+		Plan       int64    `json:"plan"`
+		Tasks      []int64  `json:"tasks"`
+		Count      int64    `json:"count"`
+		RetroTexts []struct {
+			Key string `json:"key"`
+			Old string `json:"old"`
+			New string `json:"new"`
+		} `json:"retro_texts"`
 	}
 	if json.Unmarshal(it.Payload, &p) != nil {
 		return string(it.Payload)
@@ -130,6 +138,33 @@ func summaryOf(it Item, withWork bool) string {
 	}
 	add("answer", p.Answer)
 	add("status", p.Status)
+	// A retro event of the project's timeline (§14.5): an offer's or a
+	// lapse's plan and tasks, the offer's count of flagged tasks, and an
+	// application's commit with each text's old and new digest; the
+	// offer's reason below holds a line per task with its flags.
+	if strings.HasPrefix(it.Kind, "retro_") {
+		addInt("plan", p.Plan)
+		if len(p.Tasks) > 0 {
+			ids := make([]string, len(p.Tasks))
+			for i, id := range p.Tasks {
+				ids[i] = strconv.FormatInt(id, 10)
+			}
+			add("tasks", strings.Join(ids, ","))
+		}
+		addInt("count", p.Count)
+		add("commit", p.Commit)
+		if len(p.RetroTexts) > 0 {
+			texts := make([]string, len(p.RetroTexts))
+			for i, rt := range p.RetroTexts {
+				old := shortDigest(rt.Old)
+				if old == "" {
+					old = "(new)"
+				}
+				texts[i] = rt.Key + ":" + old + "->" + shortDigest(rt.New)
+			}
+			add("texts", strings.Join(texts, ","))
+		}
+	}
 	if it.Kind == "task_landed" || it.Kind == "task_pushed" {
 		add("commit", p.Commit)
 		add("pushed", p.Pushed)
@@ -165,12 +200,7 @@ func summaryOf(it Item, withWork bool) string {
 	// A leased job's prompt names what it was composed from (§9): the
 	// template version and the digests, shortened to the usual 12.
 	if p.Prompt != nil {
-		short := func(d string) string {
-			if len(d) > 12 {
-				return d[:12]
-			}
-			return d
-		}
+		short := shortDigest
 		addInt("template", int64(p.Prompt.Template))
 		add("instructions", short(p.Prompt.Instructions))
 		add("reviewer", short(p.Prompt.Reviewer))
@@ -181,6 +211,14 @@ func summaryOf(it Item, withWork bool) string {
 		add("skills", strings.Join(skills, ","))
 	}
 	return strings.Join(parts, " ")
+}
+
+// shortDigest cuts a digest to the usual 12 characters.
+func shortDigest(d string) string {
+	if len(d) > 12 {
+		return d[:12]
+	}
+	return d
 }
 
 // indentBody indents every line after the first by two spaces, so a

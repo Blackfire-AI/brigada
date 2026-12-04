@@ -186,7 +186,7 @@ func TestProjectImportGates(t *testing.T) {
 		return runWithStdin(t, ctx, state, stdin, args)
 	}
 
-	write(projectFile("gate_plan: ask\ngate_push: never\napproval_tiers: [heavy]\napproval_restarted: true\nland_target: brigada/landed\nafter_land: make announce\nland_ready: .brigada/land-ready.sh\n"))
+	write(projectFile("gate_plan: ask\ngate_push: never\napproval_tiers: [heavy]\napproval_restarted: true\nland_target: brigada/landed\nafter_land: make announce\nland_ready: .brigada/land-ready.sh\nretro_min_tasks: 6\n"))
 	code, stdout, stderr := do("", "project", "import")
 	if code != 0 || !strings.Contains(stdout, "imported .brigada/project.yaml") ||
 		!strings.Contains(stdout, "gate_plan: default -> ask") {
@@ -201,6 +201,7 @@ func TestProjectImportGates(t *testing.T) {
 		"approval_tiers=heavy (imported ", "approval_restarted=true (imported ",
 		"land_target=brigada/landed (imported ", "after_land=make announce (imported ",
 		"land_ready=.brigada/land-ready.sh (imported ",
+		"retro_min_tasks=6 (imported ",
 		"gate_land=auto (default)",
 	} {
 		if !strings.Contains(stdout, want) {
@@ -212,6 +213,10 @@ func TestProjectImportGates(t *testing.T) {
 	write(projectFile("gate_plan: maybe\n"))
 	if code, _, stderr = do("", "project", "import"); code != 1 || !strings.Contains(stderr, "gate_plan takes auto or ask") {
 		t.Fatalf("bad value = %d %q, want a refusal", code, stderr)
+	}
+	write(projectFile("retro_min_tasks: often\n"))
+	if code, _, stderr = do("", "project", "import"); code != 1 || !strings.Contains(stderr, "retro_min_tasks takes a whole number") {
+		t.Fatalf("bad retro_min_tasks = %d %q, want a refusal", code, stderr)
 	}
 
 	// A local override wins on re-import, with the conflict printed.

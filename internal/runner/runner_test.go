@@ -1314,6 +1314,227 @@ func TestRunnerHistoryEndToEnd(t *testing.T) {
 	}
 }
 
+// retroE2EWorker plays every agent of TestRetroEndToEnd, told apart by
+// the prompt's own words: the retro's reviewer (the retro review
+// contract) approves; the retro's worker (the retro worker contract)
+// adds a rule to the worker's role file and a docs skill and ends done;
+// any other worker asks for help, which flags its task (§14.1). Each
+// retro prompt is kept in a marker file for the test to read.
+var retroE2EWorker = `
+prompt=$(cat)
+M="$BRIGADA_TEST_MARKERS"
+case "$prompt" in
+*"This change is a retro's"*)
+	printf '%s' "$prompt" > "$M/retro-review-prompt"
+	` + reviewApproveResult + `
+	;;
+*"This task is a retro:"*)
+	printf '%s' "$prompt" > "$M/retro-work-prompt"
+	printf 'a rule\nread docs/index.md before you edit a doc\n' > .brigada/instructions/worker.md
+	mkdir -p kit/skills/docs
+	printf -- '---\nname: docs\ndescription: change the docs\n---\nstart from docs/index.md\n' > kit/skills/docs/SKILL.md
+	git add -A
+	git commit -qm 'retro: point workers at the docs index'
+	br=$(git rev-parse --abbrev-ref HEAD)
+	printf '{"type":"result","text":"changed: {\\"status\\":\\"done\\",\\"summary\\":\\"pointed workers at the docs index\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
+	;;
+*)
+	` + fakeResultScript(`{"status":"needs_help","question":"where is the docs index kept?"}`) + `
+	;;
+esac
+`
+
+// TestRetroEndToEnd walks one retro through the real engine and runner
+// (§14): two tasks flagged by their needs_help settle and their plan's
+// close makes the offer; the one-task retro plan binds it; the retro's
+// work job carries the evidence, passes the scope check and the project's
+// check, is approved by a reviewer reading the retro's contract, lands
+// and is published, and the engine applies its texts, which the next
+// created task resolves. An import from a working copy without the
+// retro's commit then changes nothing and says behind retro.
+func TestRetroEndToEnd(t *testing.T) {
+	t.Parallel()
+	markers := markerDir(t)
+	remote := newRemote(t)
+	canon, err := engine.Canonicalize(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const roleFile, oldRule = ".brigada/instructions/worker.md", "a rule\n"
+	const newRule = "a rule\nread docs/index.md before you edit a doc\n"
+	projectYAML := []byte("schema: 1\nrepo: " + canon + "\n" +
+		"default_check: test -s .brigada/instructions/worker.md\ngate_push: auto\nretro_min_tasks: 2\n" +
+		"skills_dir: kit/skills\ninstructions:\n  worker: " + roleFile + "\n")
+	scratch := t.TempDir()
+	git(t, "", "clone", "-q", "--branch", "main", remote, scratch)
+	for f, text := range map[string]string{roleFile: oldRule, engine.ProjectConfigPath: string(projectYAML)} {
+		full := filepath.Join(scratch, filepath.FromSlash(f))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(t, scratch, "add", "-A")
+	git(t, scratch, "-c", "user.name=seed", "-c", "user.email=seed@brigada.invalid", "commit", "-qm", "the project's texts")
+	git(t, scratch, "push", "-q", "origin", "main")
+	configured := strings.TrimSpace(git(t, scratch, "rev-parse", "HEAD"))
+
+	e := newTestEnv(t, engine.Config{})
+	e.seedProject(remote)
+	client := api.NewClient(e.socket, e.secrets["root"])
+	roles := map[string]string{engine.RoleWorker: oldRule}
+	if _, err := client.ImportProjectConfigRetro(e.ctx, remote, projectYAML, nil, roles, &[]engine.Skill{}, true, nil); err != nil {
+		t.Fatalf("the first import: %v", err)
+	}
+	p := e.startLandRunner(t, retroE2EWorker)
+	stopped := false
+	defer func() {
+		if !stopped {
+			p.stop(t)
+		}
+	}()
+
+	// Two tasks ask for help, are retired, and their plan's close makes
+	// the offer over both.
+	flagged, err := e.eng.CreatePlan(e.ctx, e.project, "the flagged work", []engine.PlanTask{
+		{Title: "flagged one", Spec: "edit the docs"},
+		{Title: "flagged two", Spec: "edit the docs again"},
+	})
+	if err != nil {
+		t.Fatalf("create the flagged plan: %v", err)
+	}
+	var ids []int64
+	for _, ct := range flagged.Tasks {
+		ids = append(ids, ct.TaskID)
+		e.waitUntil(fmt.Sprintf("task %d to ask for help", ct.TaskID), func() bool {
+			return e.int64Of("SELECT COUNT(*) FROM events WHERE kind = 'task_needs_help' AND task_id = ?", ct.TaskID) > 0
+		})
+	}
+	if _, err := e.eng.Retire(e.ctx, e.project, ids, "the docs index is missing", "user"); err != nil {
+		t.Fatalf("retire the flagged tasks: %v", err)
+	}
+	if n := e.int64Of("SELECT COUNT(*) FROM events WHERE kind = 'retro_offered' AND project_id = ?", e.project); n != 1 {
+		t.Fatalf("retro_offered events = %d, want the flagged plan's close to make one", n)
+	}
+	offer := e.strOf("SELECT tasks FROM retro_offers WHERE project_id = ? AND retro_task_id IS NULL AND lapsed_at IS NULL", e.project)
+	for _, id := range ids {
+		if !strings.Contains(offer, fmt.Sprintf(`"task_id":%d`, id)) {
+			t.Errorf("the open offer %s lacks flagged task %d", offer, id)
+		}
+	}
+
+	// The foreman's answer: a one-task retro plan, which binds the offer.
+	retroPlan, err := e.eng.CreatePlan(e.ctx, e.project, "retro", []engine.PlanTask{{Spec: "look at why the workers keep asking for the docs index", Retro: true}})
+	if err != nil {
+		t.Fatalf("create the retro plan: %v", err)
+	}
+	retro, work := retroPlan.Tasks[0].TaskID, retroPlan.Tasks[0].JobID
+	if got := e.int64Of("SELECT COALESCE(retro_task_id, 0) FROM retro_offers WHERE project_id = ?", e.project); got != retro {
+		t.Fatalf("the offer is bound to %d, want the retro task %d", got, retro)
+	}
+
+	// The work: the evidence in its prompt, the scope check's pass ahead of
+	// the project's check.
+	done := e.waitJob(work, func(j *engine.JobInfo) bool { return j.Status == "done" })
+	if res, check := e.workerResult(done), e.checkResult(done); res.Status != statusDone || check.Failed() || !strings.HasPrefix(check.Output, scopePassed) {
+		t.Fatalf("the retro's work = %+v, check %+v; want done past the scope check", res, check)
+	}
+	workPrompt, err := os.ReadFile(filepath.Join(markers, "retro-work-prompt"))
+	if err != nil {
+		t.Fatalf("the retro's work prompt: %v", err)
+	}
+	for _, want := range []string{"flagged one", "flagged two", "where is the docs index kept?", roleFile, "kit/skills/*/SKILL.md"} {
+		if !strings.Contains(string(workPrompt), want) {
+			t.Errorf("the retro's work prompt lacks %q", want)
+		}
+	}
+
+	// The review, the landing and its publication.
+	commit := e.waitLanding(retro, "pushed")
+	e.waitTaskState(retro, "done")
+	reviewPrompt, err := os.ReadFile(filepath.Join(markers, "retro-review-prompt"))
+	if err != nil || !strings.Contains(string(reviewPrompt), "where is the docs index kept?") {
+		t.Errorf("the retro's review prompt (err %v) lacks the evidence:\n%s", err, reviewPrompt)
+	}
+	if got := remoteBranchCommit(t, remote, "main"); got != commit {
+		t.Errorf("remote main = %s, want the retro's landing %s", got, commit)
+	}
+
+	// The application: the texts stored with the source retro and the
+	// landed commit, recorded once, and named by the retro plan's done.
+	e.waitUntil("the retro's texts to be applied", func() bool {
+		return e.strOf("SELECT source FROM role_instructions WHERE project_id = ? AND role = 'worker'", e.project) == engine.SourceRetro
+	})
+	if text, at := e.strOf("SELECT text FROM role_instructions WHERE project_id = ? AND role = 'worker'", e.project),
+		e.strOf("SELECT retro_commit FROM role_instructions WHERE project_id = ? AND role = 'worker'", e.project); text != newRule || at != commit {
+		t.Errorf("the worker's text = %q at %q, want the retro's %q at %s", text, at, newRule, commit)
+	}
+	if src := e.strOf("SELECT source || ' ' || retro_commit FROM skills WHERE project_id = ? AND name = 'docs'", e.project); src != engine.SourceRetro+" "+commit {
+		t.Errorf("the docs skill = %q, want the retro's at %s", src, commit)
+	}
+	if n := e.int64Of("SELECT COUNT(*) FROM events WHERE kind = 'retro_applied' AND project_id = ?", e.project); n != 1 {
+		t.Errorf("retro_applied events = %d, want one", n)
+	}
+	if got := e.strOf("SELECT COALESCE(applied_commit, '') FROM retro_offers WHERE retro_task_id = ?", retro); got != commit {
+		t.Errorf("the offer's applied commit = %q, want %s", got, commit)
+	}
+	e.waitUntil("the retro plan's done", func() bool {
+		return e.int64Of("SELECT COUNT(*) FROM events WHERE kind = 'plan_done' AND project_id = ? AND payload LIKE '%kit/skills/docs/SKILL.md%'", e.project) == 1
+	})
+	p.stop(t)
+	stopped = true
+
+	// The next created task resolves the applied texts.
+	next, err := e.eng.CreatePlan(e.ctx, e.project, "next", []engine.PlanTask{{Title: "next", Spec: "edit the docs", Skills: []string{"docs"}}})
+	if err != nil {
+		t.Fatalf("create the next plan: %v", err)
+	}
+	nextTask := next.Tasks[0].TaskID
+	if got := e.strOf("SELECT instructions FROM tasks WHERE id = ?", nextTask); got != newRule {
+		t.Errorf("the next task's instructions = %q, want the retro's %q", got, newRule)
+	}
+	if got := e.strOf("SELECT skills FROM tasks WHERE id = ?", nextTask); !strings.Contains(got, "start from docs/index.md") {
+		t.Errorf("the next task's skills = %q, want the retro's docs skill", got)
+	}
+
+	// A working copy without the retro's commit still holds the replaced
+	// text and no docs skill: its import changes nothing and says behind
+	// retro for both.
+	behind := t.TempDir()
+	git(t, "", "clone", "-q", "--branch", "main", remote, behind)
+	git(t, behind, "checkout", "-q", configured)
+	text, err := os.ReadFile(filepath.Join(behind, filepath.FromSlash(roleFile)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := exec.Command("git", "merge-base", "--is-ancestor", commit, "HEAD")
+	has.Dir = behind
+	anc := engine.RetroAncestors{commit: has.Run() == nil}
+	if anc.Has(commit) {
+		t.Fatalf("the behind working copy has the retro's commit %s", commit)
+	}
+	res, err := client.ImportProjectConfigRetro(e.ctx, remote, projectYAML, nil,
+		map[string]string{engine.RoleWorker: string(text)}, &[]engine.Skill{}, false, anc)
+	if err != nil {
+		t.Fatalf("the import behind the retro: %v", err)
+	}
+	var got []string
+	for _, b := range res.Behind {
+		got = append(got, b.Key+"@"+b.Commit)
+	}
+	if want := []string{"instructions.worker@" + commit, "skill.docs@" + commit}; strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("behind = %v, want %v", got, want)
+	}
+	if text := e.strOf("SELECT text FROM role_instructions WHERE project_id = ? AND role = 'worker'", e.project); text != newRule {
+		t.Errorf("the worker's text after the import behind = %q, want the retro's kept", text)
+	}
+	if n := e.int64Of("SELECT COUNT(*) FROM skills WHERE project_id = ? AND name = 'docs' AND source = 'retro'", e.project); n != 1 {
+		t.Error("the import behind the retro dropped its docs skill")
+	}
+}
+
 // TestRunnerLongCheckKeepsLease covers the fix for a check that
 // outlives several lease TTLs: the heartbeats span the push, the check
 // and the delivery, so a slow check does not lapse the lease and turn

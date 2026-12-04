@@ -265,10 +265,13 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 	// gate's protected-path rule matches the paths the work touched,
 	// not the spec's words. A later round of the same attempt reports
 	// them again, its done overwriting the earlier set whole.
+	var cp struct {
+		ChangedPaths []string `json:"changed_paths"`
+		// Unchanged is the runner's word that the done branch changes
+		// nothing against the base (§14.2).
+		Unchanged bool `json:"unchanged"`
+	}
 	if haveResult {
-		var cp struct {
-			ChangedPaths []string `json:"changed_paths"`
-		}
 		if json.Unmarshal([]byte(c.Result), &cp) == nil && cp.ChangedPaths != nil {
 			if b, err := json.Marshal(cp.ChangedPaths); err == nil {
 				if _, err := tx.Exec(`UPDATE tasks SET changed_paths = ?, updated_at = ? WHERE id = ?`,
@@ -278,7 +281,20 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 			}
 		}
 	}
+	// A retro that found nothing to change (§14.2) is a result: the
+	// engine retires it, with no review and no landing.
+	noChangeRetro := false
+	if haveResult && wr.Status == workerDone && cp.Unchanged {
+		retro, err := retroTaskTx(tx, job.TaskID)
+		if err != nil {
+			return err
+		}
+		noChangeRetro = retro
+	}
 	switch {
+	case noChangeRetro:
+		_, err := e.retireTx(tx, job.ProjectID, []int64{job.TaskID}, RetroNoChange, RetireByEngine, now)
+		return err
 	case !haveResult || (wr.Status != workerDone && wr.Status != workerCheckFailed && wr.Status != workerNeedsHelp):
 		// A failure the retry policy could not carry, a stopped run, or
 		// a block that never parsed: all
@@ -401,7 +417,7 @@ func (e *Engine) retrySetupFailureTx(tx *sql.Tx, job *jobRow, c Completion, now 
 		return false, err
 	}
 	_, err = appendEventTx(tx, evTaskRestarted, job.ProjectID, job.TaskID, r.JobID,
-		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason}, now)
+		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Caller: RestartAuto}, now)
 	return err == nil, err
 }
 
@@ -806,7 +822,7 @@ func (e *Engine) autoRestartWorkTx(tx *sql.Tx, job *jobRow, kind, text string, n
 		return false, err
 	}
 	if err := inboxEventTx(tx, evTaskRestarted, job.ProjectID, job.TaskID, r.JobID,
-		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Agent: agent}, now); err != nil {
+		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Agent: agent, Caller: RestartAuto}, now); err != nil {
 		return false, err
 	}
 	return true, e.wakeForemanTx(tx, job.ProjectID, now)
@@ -967,7 +983,7 @@ func (e *Engine) escalateTierTx(tx *sql.Tx, job *jobRow, reason, note string, ra
 		return false, err
 	}
 	_, err = appendEventTx(tx, evTaskRestarted, job.ProjectID, job.TaskID, r.JobID,
-		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason}, now)
+		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Caller: RestartAuto}, now)
 	return err == nil, err
 }
 
@@ -1636,6 +1652,9 @@ func recordOutcomeTx(tx *sql.Tx, job *jobRow, now time.Time) error {
 	if err := resetClassCooldownTx(tx, job.AgentID, string(KindReview)); err != nil {
 		return err
 	}
+	if retro, err := retroTaskTx(tx, job.TaskID); err != nil || retro {
+		return err // a retro's review adds nothing to the record (§14.3)
+	}
 	_, err = tx.Exec(`INSERT INTO outcomes (project_id, agent_id, class, skills, attempts, successes, updated_at)
 		VALUES (?, ?, ?, ?, 1, 1, ?)
 		ON CONFLICT(project_id, agent_id, class, skills) DO UPDATE SET
@@ -1668,6 +1687,9 @@ func recordReviewFailureTx(tx *sql.Tx, job *jobRow, now time.Time) error {
 	if err := recordClassFailureTx(tx, job.AgentID, string(KindReview), now); err != nil {
 		return err
 	}
+	if retro, err := retroTaskTx(tx, job.TaskID); err != nil || retro {
+		return err // a retro's review adds nothing to the record (§14.3)
+	}
 	_, err = tx.Exec(`INSERT INTO outcomes (project_id, agent_id, class, skills, attempts, successes, updated_at)
 		VALUES (?, ?, ?, ?, 1, 0, ?)
 		ON CONFLICT(project_id, agent_id, class, skills) DO UPDATE SET
@@ -1689,12 +1711,20 @@ func recordReviewFailureTx(tx *sql.Tx, job *jobRow, now time.Time) error {
 // nobody to score and records nothing. The task's state guards the
 // count: a task already past its end (done, failed, cancelled, or parked
 // at needs_foreman by the same end) was counted once, so a second
-// processing of the same end adds nothing. It runs before the transition
+// processing of the same end adds nothing. A retro task counts nothing
+// (§14.3), and neither does its review (recordOutcomeTx,
+// recordReviewFailureTx). It runs before the transition
 // that moves the state, in that transition's transaction.
 func recordTaskOutcomeTx(tx *sql.Tx, job *jobRow, success bool, now time.Time) error {
 	var state, class string
-	if err := tx.QueryRow("SELECT state, class FROM tasks WHERE id = ?", job.TaskID).Scan(&state, &class); err != nil {
+	var retro bool
+	if err := tx.QueryRow("SELECT state, class, retro FROM tasks WHERE id = ?", job.TaskID).Scan(&state, &class, &retro); err != nil {
 		return fmt.Errorf("read task %d: %w", job.TaskID, err)
+	}
+	if retro {
+		// A retro's outcomes would distort the implement class's record
+		// (§14.3): its end counts nothing.
+		return nil
 	}
 	switch state {
 	case taskDone, taskFailed, taskCancelled, taskNeedsForeman:

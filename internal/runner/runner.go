@@ -465,7 +465,9 @@ func Run(ctx context.Context, cfg Config) error {
 			return restartExit(ctx, &cfg, client, &inflight, mode, backoff)
 		}
 		if !registered {
-			if err := client.Register(ctx, cfg.Agents, cfg.MaxParallel); err != nil {
+			// The runner advertises retro (§14.3): it takes a retro's
+			// jobs, whose grants carry the retro's listed files.
+			if err := client.Register(ctx, cfg.Agents, cfg.MaxParallel, api.CapabilityRetro); err != nil {
 				if permanent := callerMistake(err); permanent != nil {
 					return permanent
 				}

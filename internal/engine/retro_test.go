@@ -1,0 +1,652 @@
+package engine
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+// The retro's selection (§14.1): flagged tasks, the offer a closing plan
+// makes, its lapse, the cursor a bound retro task moves, and the caller
+// task_restarted carries (§9).
+
+type seedEvent struct {
+	kind string
+	p    eventPayload
+}
+
+func ev(kind string) seedEvent { return seedEvent{kind: kind} }
+
+// seedSettled adds an implement task to the fixture's plan that settled
+// at at — landed (state done, with a landing record), cancelled or
+// retired — with one leased work job and the events given.
+func (e *env) seedSettled(state string, at time.Time, events ...seedEvent) int64 {
+	e.t.Helper()
+	var id int64
+	err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		var settled any
+		if state != taskDone {
+			settled = fmtTime(at)
+		}
+		res, err := tx.Exec(`INSERT INTO tasks (plan_id, title, spec, check_cmd, class, state, base_ref, caps, skills, settled_at, created_at, updated_at)
+			VALUES (?, 'settled work', 'the spec', 'go test ./...', 'implement', ?, 'main', '{}', '[{"name":"go"}]', ?, ?, ?)`,
+			e.plan, state, settled, seedTS, seedTS)
+		if err != nil {
+			return err
+		}
+		if id, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		if state == taskDone {
+			if _, err := tx.Exec(`INSERT INTO landings (task_id, project_id, target_branch, commit_sha, pushed, created_at)
+				VALUES (?, ?, 'main', 'abc123', 'pushed', ?)`, id, e.project, fmtTime(at)); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO jobs (project_id, task_id, kind, key, mode, prompt, status, first_leased, created_at, updated_at)
+			VALUES (?, ?, 'work', ?, 'fresh', 'p', 'done', ?, ?, ?)`,
+			e.project, id, fmt.Sprintf("task:%d", id), seedTS, seedTS, seedTS); err != nil {
+			return err
+		}
+		for _, s := range events {
+			if _, err := appendEventTx(tx, s.kind, e.project, id, 0, s.p, at); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		e.t.Fatalf("seed a settled task: %v", err)
+	}
+	return id
+}
+
+// seedFlagged adds n retired tasks, one minute apart after the clock,
+// each flagged needs_help, and returns them oldest first.
+func (e *env) seedFlagged(n int) []int64 {
+	e.t.Helper()
+	var ids []int64
+	for i := 0; i < n; i++ {
+		e.clock.Advance(time.Minute)
+		ids = append(ids, e.seedSettled(taskRetired, e.clock.Now(), ev(evTaskNeedsHelp)))
+	}
+	return ids
+}
+
+// retroClose runs the offer a plan's close runs.
+func (e *env) retroClose() {
+	e.t.Helper()
+	if err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		return e.eng.retroOfferTx(tx, e.project, e.plan, e.clock.Now())
+	}); err != nil {
+		e.t.Fatalf("retro offer: %v", err)
+	}
+}
+
+func (e *env) flagsOf(task int64) []string {
+	e.t.Helper()
+	var flags []string
+	if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+		var err error
+		flags, err = taskFlagsTx(tx, task)
+		return err
+	}); err != nil {
+		e.t.Fatalf("flags of task %d: %v", task, err)
+	}
+	return flags
+}
+
+// openOffer reads the project's open offer's tasks; ok is false when
+// none is open.
+func (e *env) openOffer() (tasks []retroOfferTask, ok bool) {
+	e.t.Helper()
+	raw := e.str(`SELECT COALESCE((SELECT tasks FROM retro_offers WHERE project_id = ?
+		AND retro_task_id IS NULL AND lapsed_at IS NULL), '')`, e.project)
+	if raw == "" {
+		return nil, false
+	}
+	if err := json.Unmarshal([]byte(raw), &tasks); err != nil {
+		e.t.Fatalf("offer tasks %q: %v", raw, err)
+	}
+	return tasks, true
+}
+
+func offeredIDs(tasks []retroOfferTask) []int64 {
+	var ids []int64
+	for _, t := range tasks {
+		ids = append(ids, t.TaskID)
+	}
+	return ids
+}
+
+func equalIDs(got, want []int64) bool {
+	return fmt.Sprint(got) == fmt.Sprint(want)
+}
+
+func (e *env) retroEvents(kind string) []eventPayload {
+	e.t.Helper()
+	var out []eventPayload
+	for _, r := range e.eventRows() {
+		if r.kind == kind {
+			out = append(out, r.payload)
+		}
+	}
+	return out
+}
+
+// TestRetroFlags: each record §14.1 lists flags its task, and a failure
+// that is not the work's flags nothing.
+func TestRetroFlags(t *testing.T) {
+	e := newEnv(t)
+	at := e.clock.Now()
+	restart := func(caller string) seedEvent {
+		return seedEvent{evTaskRestarted, eventPayload{Caller: caller}}
+	}
+	bump := func(kind, reason string) seedEvent { return seedEvent{kind, eventPayload{Reason: reason}} }
+	cases := []struct {
+		name   string
+		events []seedEvent
+		want   []string
+	}{
+		{"two fix rounds in one attempt", []seedEvent{ev(evTaskFixRound), ev(evTaskFixRound)}, []string{flagFixRounds}},
+		{"one fix round per attempt", []seedEvent{ev(evTaskFixRound), restart(RestartAuto), ev(evTaskFixRound)}, nil},
+		{"out of rounds", []seedEvent{ev(evTaskOutOfRounds)}, []string{flagOutOfRounds}},
+		{"tier step on spent rounds", []seedEvent{bump(evTaskTierBumped, "fix_rounds spent")}, []string{flagTierBumped}},
+		{"effort step on spent rounds", []seedEvent{bump(evTaskEffortBumped, "review_rounds spent")}, []string{flagEffortBumped}},
+		{"steps a failed run or no result caused", []seedEvent{bump(evTaskTierBumped, "failed"), bump(evTaskEffortBumped, "no-result")}, nil},
+		{"the foreman's restart", []seedEvent{restart(RestartByForeman)}, []string{flagRestarted}},
+		{"the user's and an automatic restart", []seedEvent{restart(RestartByUser), restart(RestartAuto), restart("")}, nil},
+		{"needs help", []seedEvent{ev(evTaskNeedsHelp)}, []string{flagNeedsHelp}},
+		{"discoveries", []seedEvent{ev(evTaskDiscoveries)}, []string{flagDiscoveries}},
+		{"a failed landing", []seedEvent{ev(evTaskLandFailed)}, []string{flagLandFailed}},
+		{"the environment's failed landing", []seedEvent{{evTaskLandFailed, eventPayload{Cause: "fetch:origin"}}}, nil},
+		{"retries that are not the work's", []seedEvent{ev(evTaskFixRetry), ev(evTaskInfraRetry), ev(evTaskPublishRetry), ev(evTaskCheckFailed)}, nil},
+		{"every flag, in order", []seedEvent{
+			ev(evTaskLandFailed), ev(evTaskDiscoveries), ev(evTaskNeedsHelp), restart(RestartByForeman),
+			bump(evTaskEffortBumped, "fix_rounds spent"), bump(evTaskTierBumped, "conflict_rounds spent"),
+			ev(evTaskOutOfRounds), ev(evTaskFixRound), ev(evTaskFixRound),
+		}, flagOrder},
+	}
+	for _, c := range cases {
+		task := e.seedSettled(taskRetired, at, c.events...)
+		if got := e.flagsOf(task); strings.Join(got, ",") != strings.Join(c.want, ",") {
+			t.Errorf("%s: flags = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestRetroCountsSettledImplementWork: the offer counts settled tasks —
+// landed, cancelled or retired — in the order they settled; never a
+// retro task, a task that ran no job, one of another class, or one that
+// has not settled.
+func TestRetroCountsSettledImplementWork(t *testing.T) {
+	e := newEnv(t)
+	e.setSettings(`{"retro_min_tasks": 1}`)
+	base := e.clock.Now()
+	// Settled out of creation order: the landing last created settled first.
+	landed := e.seedSettled(taskDone, base.Add(3*time.Minute), ev(evTaskNeedsHelp))
+	cancelled := e.seedSettled(taskCancelled, base.Add(2*time.Minute), ev(evTaskDiscoveries))
+	retired := e.seedSettled(taskRetired, base.Add(1*time.Minute), ev(evTaskOutOfRounds))
+	retro := e.seedSettled(taskRetired, base.Add(4*time.Minute), ev(evTaskNeedsHelp))
+	e.exec("UPDATE tasks SET retro = 1 WHERE id = ?", retro)
+	noJob := e.seedSettled(taskRetired, base.Add(5*time.Minute), ev(evTaskNeedsHelp))
+	e.exec("UPDATE jobs SET first_leased = NULL WHERE task_id = ?", noJob)
+	answer := e.seedSettled(taskRetired, base.Add(6*time.Minute), ev(evTaskNeedsHelp))
+	e.exec("UPDATE tasks SET class = 'answer' WHERE id = ?", answer)
+	unlanded := e.seedSettled(taskDone, base.Add(7*time.Minute), ev(evTaskNeedsHelp))
+	e.exec("DELETE FROM landings WHERE task_id = ?", unlanded)
+	e.clock.Advance(10 * time.Minute)
+
+	e.retroClose()
+	offer, ok := e.openOffer()
+	if !ok {
+		t.Fatal("no offer made over three flagged tasks")
+	}
+	if want := []int64{retired, cancelled, landed}; !equalIDs(offeredIDs(offer), want) {
+		t.Errorf("offered %v, want %v in settled order", offeredIDs(offer), want)
+	}
+	evs := e.retroEvents(evRetroOffered)
+	if len(evs) != 1 {
+		t.Fatalf("retro_offered events = %d, want 1", len(evs))
+	}
+	if evs[0].Count != 3 || evs[0].Plan != e.plan {
+		t.Errorf("retro_offered count %d plan %d, want 3 and %d", evs[0].Count, evs[0].Plan, e.plan)
+	}
+	wantLine := fmt.Sprintf(`task %d "settled work"; skills: go; flags: %s`, retired, flagOutOfRounds)
+	if lines := strings.Split(evs[0].Reason, "\n"); len(lines) != 3 || lines[0] != wantLine {
+		t.Errorf("retro_offered lines = %q, want 3 starting %q", lines, wantLine)
+	}
+}
+
+// TestRetroOfferBoundAndThreshold: an offer holds the oldest 12 flagged
+// tasks after the cursor while the event counts them all; below
+// retro_min_tasks no offer is made.
+func TestRetroOfferBoundAndThreshold(t *testing.T) {
+	e := newEnv(t)
+	e.setSettings(`{"retro_min_tasks": 15}`)
+	ids := e.seedFlagged(14)
+	e.seedSettled(taskRetired, e.clock.Now(), ev(evTaskCheckFailed)) // settled, not flagged
+
+	e.retroClose()
+	if _, ok := e.openOffer(); ok || len(e.retroEvents(evRetroOffered)) != 0 {
+		t.Fatal("an offer was made below retro_min_tasks")
+	}
+
+	e.setSettings(`{"retro_min_tasks": 14}`)
+	e.retroClose()
+	offer, ok := e.openOffer()
+	if !ok {
+		t.Fatal("no offer at retro_min_tasks")
+	}
+	if !equalIDs(offeredIDs(offer), ids[:retroOfferMax]) {
+		t.Errorf("offered %v, want the oldest 12 %v", offeredIDs(offer), ids[:retroOfferMax])
+	}
+	if evs := e.retroEvents(evRetroOffered); len(evs) != 1 || evs[0].Count != 14 || len(evs[0].Tasks) != retroOfferMax {
+		t.Errorf("retro_offered = %+v, want count 14 and 12 tasks", evs)
+	}
+}
+
+// TestRetroOfferLapsesAndBindMovesTheCursor: an offer no task was bound
+// to lapses at the next close, the cursor where it was, so the same
+// tasks are offered again; binding a retro task moves the cursor to the
+// offer's last task, no offer is made while that retro is open, and the
+// next offer starts after the cursor.
+func TestRetroOfferLapsesAndBindMovesTheCursor(t *testing.T) {
+	e := newEnv(t)
+	e.setSettings(`{"retro_min_tasks": 1}`)
+	ids := e.seedFlagged(14)
+
+	e.retroClose()
+	first, _ := e.openOffer()
+	e.retroClose()
+	lapsed := e.retroEvents(evRetroLapsed)
+	if len(lapsed) != 1 || !equalIDs(lapsed[0].Tasks, offeredIDs(first)) {
+		t.Fatalf("retro_lapsed = %+v, want one naming %v", lapsed, offeredIDs(first))
+	}
+	if n := e.int("SELECT COUNT(*) FROM retro_cursors"); n != 0 {
+		t.Errorf("cursor rows after a lapse = %d, want none", n)
+	}
+	second, ok := e.openOffer()
+	if !ok || !equalIDs(offeredIDs(second), offeredIDs(first)) {
+		t.Fatalf("offer after the lapse = %v, want the same tasks %v", offeredIDs(second), offeredIDs(first))
+	}
+	if n := e.int("SELECT COUNT(*) FROM foreman_inbox i JOIN events v ON v.id = i.event_id WHERE v.kind = ?", evRetroLapsed); n != 0 {
+		t.Errorf("retro_lapsed inbox rows = %d, want none: a lapse wakes nobody", n)
+	}
+
+	// The foreman answers: a retro task binds the open offer.
+	retro := e.seedSettled(taskRetired, e.clock.Now())
+	e.exec("UPDATE tasks SET retro = 1, state = 'ready', settled_at = NULL WHERE id = ?", retro)
+	bind := func() error {
+		return e.st.Update(e.ctx, func(tx *sql.Tx) error {
+			return bindRetroOfferTx(tx, e.project, retro, e.clock.Now())
+		})
+	}
+	if err := bind(); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	last := ids[retroOfferMax-1]
+	if got := e.int("SELECT task_id FROM retro_cursors WHERE project_id = ?", e.project); got != last {
+		t.Errorf("cursor at task %d, want the offer's last %d", got, last)
+	}
+	if err := bind(); err == nil {
+		t.Error("a second bind took an offer that already has a task")
+	}
+
+	// While the retro is open, a close offers nothing.
+	before := len(e.retroEvents(evRetroOffered))
+	e.retroClose()
+	if len(e.retroEvents(evRetroOffered)) != before {
+		t.Fatal("an offer was made while a retro task is open")
+	}
+
+	// The retro settles: the next close offers what lies after the cursor.
+	e.exec("UPDATE tasks SET state = 'retired', settled_at = ? WHERE id = ?", fmtTime(e.clock.Now()), retro)
+	e.retroClose()
+	third, ok := e.openOffer()
+	if !ok || !equalIDs(offeredIDs(third), ids[retroOfferMax:]) {
+		t.Errorf("offer after the bound retro = %v, want %v", offeredIDs(third), ids[retroOfferMax:])
+	}
+}
+
+// TestRetroNoOfferWhenForemanCannotBeWoken: a limited foreman or a spent
+// wake budget gets no offer, and the cursor stays.
+func TestRetroNoOfferWhenForemanCannotBeWoken(t *testing.T) {
+	e := newEnv(t)
+	e.setSettings(`{"retro_min_tasks": 1}`)
+	e.seedFlagged(2)
+
+	e.exec("UPDATE projects SET foreman_limited = ? WHERE id = ?", fmtTime(e.clock.Now().Add(time.Hour)), e.project)
+	e.retroClose()
+	if _, ok := e.openOffer(); ok {
+		t.Fatal("an offer was made to a limited foreman")
+	}
+	e.exec("UPDATE projects SET foreman_limited = NULL WHERE id = ?", e.project)
+
+	e.setSettings(`{"retro_min_tasks": 1, "foreman_wakes_per_day": 1}`)
+	e.submit(e.foremanTurn())
+	e.retroClose()
+	if _, ok := e.openOffer(); ok {
+		t.Fatal("an offer was made with the wake budget spent")
+	}
+	if n := len(e.retroEvents(evRetroOffered)) + int(e.int("SELECT COUNT(*) FROM retro_cursors")); n != 0 {
+		t.Errorf("offers or cursor rows = %d, want none", n)
+	}
+}
+
+// TestRetroOfferAtPlanClose: a plan's close makes the offer, a judgment
+// event in the inbox that the close's wake carries to the foreman; with
+// retro_min_tasks at 0, the default, an existing project gets no offer,
+// no event and no wake of its own.
+func TestRetroOfferAtPlanClose(t *testing.T) {
+	closePlan := func(e *env) {
+		e.t.Helper()
+		res := e.createPlan(nTasks(1))
+		if _, err := e.eng.Retire(e.ctx, e.project, []int64{res.Tasks[0].TaskID}, "set aside", "user"); err != nil {
+			e.t.Fatalf("retire: %v", err)
+		}
+		if n := e.int("SELECT COUNT(*) FROM plans WHERE id = ? AND state = 'done'", res.PlanID); n != 1 {
+			e.t.Fatal("the plan did not close")
+		}
+	}
+	inboxed := func(e *env, kind string) int64 {
+		return e.int("SELECT COUNT(*) FROM foreman_inbox i JOIN events v ON v.id = i.event_id WHERE v.kind = ?", kind)
+	}
+
+	t.Run("off by default", func(t *testing.T) {
+		e := newEnv(t)
+		e.seedFlagged(3)
+		closePlan(e)
+		if n := e.int("SELECT COUNT(*) FROM retro_offers"); n != 0 {
+			t.Errorf("offers = %d, want none", n)
+		}
+		if n := len(e.retroEvents(evRetroOffered)) + len(e.retroEvents(evRetroLapsed)); n != 0 {
+			t.Errorf("retro events = %d, want none", n)
+		}
+		if n := e.int("SELECT COUNT(*) FROM foreman_inbox"); n != 1 || inboxed(e, evPlanDone) != 1 {
+			t.Errorf("inbox rows = %d, want the plan_done alone", n)
+		}
+	})
+
+	t.Run("offered", func(t *testing.T) {
+		e := newEnv(t)
+		e.setSettings(`{"retro_min_tasks": 3}`)
+		ids := e.seedFlagged(3)
+		closePlan(e)
+		offer, ok := e.openOffer()
+		if !ok || !equalIDs(offeredIDs(offer), ids) {
+			t.Fatalf("offer = %v, want %v", offeredIDs(offer), ids)
+		}
+		if inboxed(e, evRetroOffered) != 1 {
+			t.Fatal("retro_offered is not in the inbox")
+		}
+		if n := e.int(`SELECT COUNT(*) FROM foreman_inbox i JOIN events v ON v.id = i.event_id
+			WHERE v.kind = ? AND i.state = ? AND i.job_id IN (SELECT id FROM jobs WHERE kind = 'foreman')`,
+			evRetroOffered, inboxDelivered); n != 1 {
+			t.Error("no foreman turn carries the offer")
+		}
+	})
+}
+
+// TestRestartRecordsItsCaller: task_restarted names who asked (§9) — the
+// foreman's task_restart, the user's, and the engine's own retry — and a
+// stop-running restart carries its request's caller to the restart its
+// stopped job queues.
+func TestRestartRecordsItsCaller(t *testing.T) {
+	lastRestart := func(e *env) string {
+		evs := e.retroEvents(evTaskRestarted)
+		if len(evs) == 0 {
+			e.t.Fatalf("no task_restarted; have %v", e.eventKinds())
+		}
+		return evs[len(evs)-1].Caller
+	}
+	for _, c := range []struct{ given, want string }{{"", RestartByForeman}, {RestartByUser, RestartByUser}} {
+		e := newEnv(t)
+		author := e.agented("author", "anthropic", "implement")
+		e.parkAtNeedsHelp(author, "which one?")
+		if _, err := e.eng.RestartTaskWith(e.ctx, e.project, e.task, "again", RestartOptions{Caller: c.given}); err != nil {
+			t.Fatalf("restart: %v", err)
+		}
+		if got := lastRestart(e); got != c.want {
+			t.Errorf("caller %q: task_restarted caller = %q, want %q", c.given, got, c.want)
+		}
+	}
+
+	e := newEnv(t)
+	author := e.agented("author", "anthropic", "implement")
+	g := e.runningWork(author)
+	if ans := e.complete(g, Completion{Error: "setup failed: exit code 1", ErrorKind: ErrorKindSetup}); ans != AnsOK {
+		t.Fatalf("complete: %s", ans)
+	}
+	if got := lastRestart(e); got != RestartAuto {
+		t.Errorf("setup retry's caller = %q, want %q", got, RestartAuto)
+	}
+
+	e = newEnv(t)
+	author = e.agented("author", "anthropic", "implement")
+	g = e.runningWork(author)
+	if _, err := e.eng.RestartTaskWith(e.ctx, e.project, e.task, "stop", RestartOptions{StopRunning: true, Caller: RestartByUser}); err != nil {
+		t.Fatalf("stop-running restart: %v", err)
+	}
+	if evs := e.retroEvents(evTaskStopRequested); len(evs) != 1 || evs[0].Caller != RestartByUser {
+		t.Errorf("task_stop_requested = %+v, want the user's", evs)
+	}
+	if ans := e.complete(g, stoppedOn("")); ans != AnsOK {
+		t.Fatalf("complete the stopped run: %s", ans)
+	}
+	if got := lastRestart(e); got != RestartByUser {
+		t.Errorf("stop-running restart's caller = %q, want %q", got, RestartByUser)
+	}
+	if _, err := e.eng.RestartTaskWith(e.ctx, e.project, e.task, "", RestartOptions{StopRunning: true, Continue: true}); err == nil {
+		t.Error("continue and stop_running combined were taken")
+	}
+}
+
+// offerOpen makes the project an open offer over n flagged tasks and
+// returns them oldest first.
+func (e *env) offerOpen(n int) []int64 {
+	e.t.Helper()
+	e.setSettings(`{"retro_min_tasks": 1}`)
+	ids := e.seedFlagged(n)
+	e.retroClose()
+	if _, ok := e.openOffer(); !ok {
+		e.t.Fatal("no offer opened")
+	}
+	return ids
+}
+
+func retroTask() PlanTask {
+	return PlanTask{Spec: "look at how the workers keep missing the docs", Retro: true}
+}
+
+// TestRetroPlanCreateBindsTheOffer: plan_create takes one retro task,
+// marks it, binds it to the open offer and moves the cursor to the
+// offer's last task (§14.1); a second retro finds the offer taken.
+func TestRetroPlanCreateBindsTheOffer(t *testing.T) {
+	e := newEnv(t)
+	ids := e.offerOpen(3)
+	res := e.createPlan([]PlanTask{retroTask()})
+	task := res.Tasks[0].TaskID
+	if got := e.int("SELECT retro FROM tasks WHERE id = ?", task); got != 1 {
+		t.Errorf("task retro = %d, want 1", got)
+	}
+	if got := e.int("SELECT COALESCE(retro_task_id, 0) FROM retro_offers WHERE project_id = ?", e.project); got != task {
+		t.Errorf("offer bound to %d, want task %d", got, task)
+	}
+	if got := e.int("SELECT task_id FROM retro_cursors WHERE project_id = ?", e.project); got != ids[2] {
+		t.Errorf("cursor at %d, want the offer's last task %d", got, ids[2])
+	}
+	if res.State != "active" || res.Tasks[0].JobID == 0 {
+		t.Errorf("retro plan = %+v, want active with its work queued", res)
+	}
+	_, err := e.eng.CreatePlan(e.ctx, e.project, "again", []PlanTask{retroTask()})
+	if err == nil || !strings.Contains(err.Error(), "already has task") {
+		t.Errorf("second retro = %v, want the offer named taken", err)
+	}
+}
+
+// TestRetroPlanCreateRefusals: each refusal of §14.1, with nothing
+// written, and plan_amend never adds a retro.
+func TestRetroPlanCreateRefusals(t *testing.T) {
+	e := newEnv(t)
+	_, err := e.eng.CreatePlan(e.ctx, e.project, "retro", []PlanTask{retroTask()})
+	if err == nil || !strings.Contains(err.Error(), "no retro offer is open") {
+		t.Errorf("retro with no offer = %v, want no open offer", err)
+	}
+	e.offerOpen(2)
+	with := func(f func(*PlanTask)) []PlanTask {
+		rt := retroTask()
+		f(&rt)
+		return []PlanTask{rt}
+	}
+	cases := []struct {
+		name  string
+		tasks []PlanTask
+		want  string
+	}{
+		{"shares its plan", []PlanTask{retroTask(), {Spec: "other work"}}, "shares its plan"},
+		{"another class", with(func(p *PlanTask) { p.Class = "answer" }), "implement task"},
+		{"a check", with(func(p *PlanTask) { p.Check = "make lint" }), "a check"},
+		{"deps", with(func(p *PlanTask) { p.Deps = []string{"1"} }), "deps"},
+		{"skills", with(func(p *PlanTask) { p.Skills = []string{"go"} }), "skills"},
+		{"extra repositories", with(func(p *PlanTask) { p.ExtraRepos = []ExtraRepo{} }), "extra repositories"},
+		{"tool grants", with(func(p *PlanTask) { p.ToolGrants = []string{"Bash(git add:*)"} }), "tool grants"},
+	}
+	plans := e.int("SELECT COUNT(*) FROM plans")
+	for _, c := range cases {
+		_, err := e.eng.CreatePlan(e.ctx, e.project, "retro", c.tasks)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err = %v, want %q named", c.name, err, c.want)
+		}
+	}
+	if got := e.int("SELECT COUNT(*) FROM plans"); got != plans {
+		t.Errorf("plans = %d after refusals, want %d", got, plans)
+	}
+	if n := e.int("SELECT COUNT(*) FROM retro_offers WHERE retro_task_id IS NOT NULL"); n != 0 {
+		t.Errorf("bound offers = %d after refusals, want none", n)
+	}
+
+	res := e.createPlan(nTasks(1))
+	_, err = e.eng.AmendPlan(e.ctx, e.project, res.PlanID, PlanAmendment{Add: []PlanTask{retroTask()}, Caller: "foreman"})
+	if err == nil || !strings.Contains(err.Error(), "never adds a retro") {
+		t.Errorf("amend adding a retro = %v, want it refused", err)
+	}
+	if n := e.int("SELECT COUNT(*) FROM tasks WHERE retro = 1"); n != 0 {
+		t.Errorf("retro tasks after the refused amend = %d, want none", n)
+	}
+}
+
+// TestRetroOutcomesStayOutOfTheRecord: a retro's work and review add
+// nothing to the outcome record (§14.3), where the same run of an
+// ordinary task counts.
+func TestRetroOutcomesStayOutOfTheRecord(t *testing.T) {
+	for _, retro := range []bool{false, true} {
+		e := newEnv(t)
+		author := e.retroAgented("author", "anthropic", "implement")
+		reviewer := e.retroAgented("reviewer", "google", "implement", "review")
+		tasks := nTasks(1)
+		if retro {
+			e.offerOpen(1)
+			tasks = []PlanTask{retroTask()}
+		}
+		res := e.createPlan(tasks)
+		e.runTaskToDone(res.Tasks[0].TaskID, author, reviewer)
+		n := e.int("SELECT COUNT(*) FROM outcomes WHERE class <> 'plan'")
+		if retro && n != 0 {
+			t.Errorf("retro outcome rows = %d, want none", n)
+		}
+		if !retro && n == 0 {
+			t.Error("an ordinary task recorded no outcome: the comparison proves nothing")
+		}
+	}
+}
+
+// TestRetroWithNoChangeIsRetiredByTheEngine: a retro whose done run
+// changed nothing is retired (§14.2, §6.2), the engine its caller and
+// retro_no_change its reason, with no review queued; an ordinary task
+// with no diff goes to its review as before.
+func TestRetroWithNoChangeIsRetiredByTheEngine(t *testing.T) {
+	unchanged := Completion{Result: `{"status":"done","summary":"nothing to change","unchanged":true}`, CheckResult: passCheck}
+	for _, retro := range []bool{true, false} {
+		e := newEnv(t)
+		author := e.retroAgented("author", "anthropic", "implement")
+		tasks := nTasks(1)
+		if retro {
+			e.offerOpen(1)
+			tasks = []PlanTask{retroTask()}
+		}
+		task := e.createPlan(tasks).Tasks[0].TaskID
+		g := e.leaseAny(author)
+		if g == nil {
+			t.Fatal("no work job to lease")
+		}
+		if ans := e.complete(g, unchanged); ans != AnsOK {
+			t.Fatalf("complete: %s", ans)
+		}
+		state := e.str("SELECT state FROM tasks WHERE id = ?", task)
+		reviews := e.int("SELECT COUNT(*) FROM jobs WHERE task_id = ? AND kind = 'review'", task)
+		if !retro {
+			if state != taskReviewing || reviews != 1 {
+				t.Errorf("ordinary task: state %q, %d reviews; want reviewing with one", state, reviews)
+			}
+			continue
+		}
+		if state != taskRetired || reviews != 0 {
+			t.Errorf("retro: state %q, %d reviews; want retired with none", state, reviews)
+		}
+		evs := e.retroEvents(evTaskRetired)
+		if len(evs) != 1 || evs[0].Caller != RetireByEngine || evs[0].Reason != RetroNoChange {
+			t.Errorf("task_retired = %+v, want the engine's retro_no_change", evs)
+		}
+	}
+}
+
+// TestStartRetroCursors: after a recovery with no snapshot each
+// project's cursor starts at its newest task, and a cursor that stands
+// is left alone.
+func TestStartRetroCursors(t *testing.T) {
+	e := newEnv(t)
+	newest := e.addTask("{}")
+	if err := e.eng.StartRetroCursors(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.int("SELECT task_id FROM retro_cursors WHERE project_id = ?", e.project); got != newest {
+		t.Errorf("cursor at %d, want the newest task %d", got, newest)
+	}
+	e.addTask("{}")
+	if err := e.eng.StartRetroCursors(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.int("SELECT task_id FROM retro_cursors WHERE project_id = ?", e.project); got != newest {
+		t.Errorf("a standing cursor moved to %d", got)
+	}
+}
+
+// TestStatusShowsTheOpenRetroOffer: status lists the project's open
+// offer with its tasks, their titles, skills and flags (§14.5), and a
+// bound offer is no longer open.
+func TestStatusShowsTheOpenRetroOffer(t *testing.T) {
+	e := newEnv(t)
+	if st, err := e.eng.Status(e.ctx, e.project); err != nil || len(st.RetroOffers) != 0 {
+		t.Fatalf("status before an offer = %+v, %v; want no offer", st.RetroOffers, err)
+	}
+	ids := e.offerOpen(2)
+	st, err := e.eng.Status(e.ctx, e.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.RetroOffers) != 1 || st.RetroOffers[0].ProjectID != e.project || len(st.RetroOffers[0].Tasks) != 2 {
+		t.Fatalf("status offers = %+v, want one offer of project %d with 2 tasks", st.RetroOffers, e.project)
+	}
+	got := st.RetroOffers[0].Tasks[0]
+	if got.ID != ids[0] || got.Title != "settled work" || fmt.Sprint(got.Skills) != "[go]" || fmt.Sprint(got.Flags) != "[needs_help]" {
+		t.Errorf("offered task = %+v, want task %d settled work, skills [go], flags [needs_help]", got, ids[0])
+	}
+	e.createPlan([]PlanTask{retroTask()})
+	if st, err := e.eng.Status(e.ctx, e.project); err != nil || len(st.RetroOffers) != 0 {
+		t.Errorf("status after the bind = %+v, %v; want no open offer", st.RetroOffers, err)
+	}
+}

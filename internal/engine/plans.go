@@ -61,6 +61,11 @@ type PlanTask struct {
 	// its worker (§6.1), each one of ToolGrantAllowlist; nil or empty =
 	// none.
 	ToolGrants []string
+	// Retro marks the task a retro (§14.1): CreatePlan takes it only as
+	// the one task of a plan answering the project's open retro offer,
+	// binds it to that offer and moves the retro cursor; AmendPlan never
+	// adds one.
+	Retro bool
 }
 
 // CreatedTask is one task CreatePlan made: its id, its name, and the
@@ -290,6 +295,11 @@ func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []P
 			return CreatePlanResult{}, fmt.Errorf("task %d: spec is required: the worker's task, verbatim (§1.4)", i+1)
 		}
 	}
+	// A retro task (§14.1) is checked before anything else resolves:
+	// the plan's one task, answering the open offer.
+	if err := refuseRetroPlanTx(tx, project, tasks); err != nil {
+		return CreatePlanResult{}, err
+	}
 	// What each task's prompts carry (§5.9 'Versioning', §5.10 'Resolved
 	// once') resolves here, before anything is written: the effective
 	// role texts and the named skills, copied onto each task below. A
@@ -416,9 +426,9 @@ func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []P
 			taskTitle = taskTitleOf(t.Spec)
 		}
 		state := taskPending
-		r, err := tx.Exec(`INSERT INTO tasks (plan_id, name, title, spec, check_cmd, class, state, base_ref, caps, setup, extra_repos, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, created_at, updated_at)
-			VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			planID, t.Name, taskTitle, t.Spec, t.Check, class, state, baseRef, taskCapsJSON(t.Caps), setupRec, extraRecs[i], taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), nowStr, nowStr)
+		r, err := tx.Exec(`INSERT INTO tasks (plan_id, name, title, spec, check_cmd, class, state, base_ref, caps, setup, extra_repos, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, retro, created_at, updated_at)
+			VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			planID, t.Name, taskTitle, t.Spec, t.Check, class, state, baseRef, taskCapsJSON(t.Caps), setupRec, extraRecs[i], taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), t.Retro, nowStr, nowStr)
 		if err != nil {
 			return CreatePlanResult{}, fmt.Errorf("create the task: %w", err)
 		}
@@ -428,6 +438,13 @@ func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []P
 		}
 		if err := recordTaskInstructionsTx(tx, taskID, snaps[i], now); err != nil {
 			return CreatePlanResult{}, err
+		}
+		if t.Retro {
+			// The bind moves the cursor now, whatever becomes of the
+			// retro (§14.1).
+			if err := bindRetroOfferTx(tx, project, taskID, now); err != nil {
+				return CreatePlanResult{}, err
+			}
 		}
 		res.Tasks[i] = CreatedTask{TaskID: taskID, Name: t.Name}
 	}
