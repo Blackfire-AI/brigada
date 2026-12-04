@@ -331,3 +331,92 @@ func pushFilesToMain(t *testing.T, remote string, files map[string]string) strin
 	git(t, scratch, "push", "-q", "origin", "main")
 	return remoteBranchCommit(t, remote, "main")
 }
+
+// pushToBranch commits file with content on top of branch (created from
+// main when the remote lacks it) and pushes it to the remote.
+func pushToBranch(t *testing.T, remote, branch, file, content string) {
+	t.Helper()
+	scratch := t.TempDir()
+	git(t, "", "clone", "-q", "--branch", "main", remote, scratch)
+	if remoteBranchCommit(t, remote, branch) != "" {
+		git(t, scratch, "fetch", "-q", "origin", "refs/heads/"+branch)
+		git(t, scratch, "checkout", "-q", "FETCH_HEAD")
+	}
+	if err := os.WriteFile(filepath.Join(scratch, file), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, scratch, "add", "-A")
+	git(t, scratch, "-c", "user.name=other", "-c", "user.email=other@brigada.invalid", "commit", "-qm", "land on "+branch)
+	git(t, scratch, "push", "-q", "origin", "HEAD:refs/heads/"+branch)
+}
+
+// staleLandTarget publishes a brigada/ land target, lets a mirror in the
+// returned state dir take its copy, then moves the remote's head with a
+// change that collides with the task branch's README.md. It returns the
+// state dir and the remote's new head.
+func staleLandTarget(t *testing.T, remote, target string) (string, string) {
+	t.Helper()
+	ctx := context.Background()
+	cfg := &Config{StateDir: t.TempDir()}
+	pushToBranch(t, remote, target, "other.txt", "first\n")
+	ws, err := prepareWorkspace(ctx, cfg, &api.JobGrant{JobID: 900, TaskID: 900, Attempt: 1, RepoURL: remote, BaseRef: "main"})
+	if err != nil {
+		t.Fatalf("prepare the workspace that creates the mirror: %v", err)
+	}
+	defer ws.remove(ctx)
+	if err := ws.fetchBranch(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	pushToBranch(t, remote, target, "README.md", "# landed\n")
+	return cfg.StateDir, remoteBranchCommit(t, remote, target)
+}
+
+// TestConflictRoundMergesRemoteHeadOfBrigadaTarget: a land target under
+// brigada/ that the mirror holds a stale copy of is fetched from the
+// remote before the merge, so the real conflict reaches the worker
+// instead of a clean merge of the old head.
+func TestConflictRoundMergesRemoteHeadOfBrigadaTarget(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	remote := newRemote(t)
+	m := batchMember(t, remote, 43, "main", nil, map[string]string{"README.md": "# task\n"})
+	state, head := staleLandTarget(t, remote, "brigada/landed")
+
+	ws, err := prepareWorkspace(ctx, &Config{StateDir: state}, conflictFixGrant(remote, m.Branch, "brigada/landed", 43))
+	if err != nil {
+		t.Fatalf("prepare the conflict round's workspace: %v", err)
+	}
+	defer ws.remove(ctx)
+	if ws.conflictClean {
+		t.Fatal("the round merged a stale head and read as clean")
+	}
+	if ws.conflictHead != head {
+		t.Errorf("merged head = %s, want the remote's head %s", ws.conflictHead, head)
+	}
+	if !slices.Equal(ws.conflictPaths, []string{"README.md"}) {
+		t.Errorf("conflict paths = %v, want README.md left for the worker", ws.conflictPaths)
+	}
+}
+
+// TestConflictRoundGoneWaitingRefMergesRemoteHeadOfBrigadaTarget: the
+// fallback to the land target after the waiting ref is gone reads the
+// remote's head of a brigada/ target too.
+func TestConflictRoundGoneWaitingRefMergesRemoteHeadOfBrigadaTarget(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	remote := newRemote(t)
+	m := batchMember(t, remote, 44, "main", nil, map[string]string{"README.md": "# task\n"})
+	state, head := staleLandTarget(t, remote, "brigada/landed")
+
+	ws, err := prepareWorkspace(ctx, &Config{StateDir: state}, conflictFixGrant(remote, m.Branch, landWaitRef("brigada/landed"), 44))
+	if err != nil {
+		t.Fatalf("prepare the conflict round's workspace: %v", err)
+	}
+	defer ws.remove(ctx)
+	if ws.conflictClean || ws.conflictHead != head {
+		t.Fatalf("clean = %v, merged head = %s, want a conflict on the remote's head %s", ws.conflictClean, ws.conflictHead, head)
+	}
+	if !slices.Equal(ws.conflictPaths, []string{"README.md"}) {
+		t.Errorf("conflict paths = %v, want README.md left for the worker", ws.conflictPaths)
+	}
+}
