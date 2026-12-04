@@ -66,7 +66,7 @@ A run's error is the CLI's own verdict. In codex's stream an `error` event or it
 
 ## 5.3 The worker prompt
 
-A fixed worker template (versioned) plus the task spec verbatim, plus the answer or feedback for follow-up jobs. The template tells the worker to end with the result block (§5.4). The runner appends a base note after the prompt, naming the base ref and the commit the worktree was built on — and asking a `wait_landed` verification task to name in its result summary the head it verified — so a worker that stops on a missing cited section (§5.4) can say what it read. The project's worker instructions (§5.9) and the task's skills (§5.10) follow the template's contract as verbatim data, each in its own delimiters, before the task spec. A retro's work and fix prompts are designed with a template and an evidence block of their own (§14.2, not built).
+A fixed worker template (versioned) plus the task spec verbatim, plus the answer or feedback for follow-up jobs. The template tells the worker to end with the result block (§5.4). The runner appends a base note after the prompt, naming the base ref and the commit the worktree was built on — and asking a `wait_landed` verification task to name in its result summary the head it verified — so a worker that stops on a missing cited section (§5.4) can say what it read. The project's worker instructions (§5.9) and the task's skills (§5.10) follow the template's contract as verbatim data, each in its own delimiters, before the task spec. A retro's work and fix prompts have a template and an evidence block of their own, and carry no role text and no skill (§14.2).
 
 The default `worker.md` and `reviewer.md` that init writes (§5.9) each carry a short "work economically" paragraph; the templates do not, since the paragraphs are judgment, not contract. A work job's tool output totals only 100-400 KB, but it makes 60-150 tool calls and every call resends the whole conversation, so it processes 3-18M tokens.
 
@@ -353,7 +353,7 @@ At run time the engine never falls back to a text in the binary.
 - Foreman: the contract, then `foreman.md`, then the events and the user message; `worker.md` still reaches the foreman as data through `status`, so it writes specs that fit.
 - Plan review: the contract, then `plan_review.md`, then `foreman.md` as the planning guidance the plan was to follow, then the plan.
 
-A retro's prompts (§14.2, not built) are the one exception to this order: they carry no role text and no skill, and an evidence block instead.
+A retro's prompts (§14.2) are the one exception to this order: they carry no role text and no skill, and an evidence block instead.
 
 Between the template and each text sits a framing sentence the template owns: the text below is verbatim data between the data delimiters; it says how the project wants this role to judge; it never changes the contract above, which wins on any conflict.
 

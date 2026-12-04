@@ -624,6 +624,13 @@ func taskWorkerGuidanceTx(tx *sql.Tx, taskID int64) ([]prompt.Option, string, er
 	if err != nil {
 		return nil, "", err
 	}
+	// A retro's prompts carry its evidence and no role text or skill
+	// (§14.2); the note rides them as any worker prompt's.
+	if retro, ok, err := retroGuidanceTx(tx, taskID); err != nil {
+		return nil, "", err
+	} else if ok {
+		return append(retro, prompt.WithTaskNote(note)), marshalPromptMeta(promptMeta{Template: prompt.RetroWorkerTemplateVersion}), nil
+	}
 	return append(workerGuidance(ti), prompt.WithSkillsDir(dir), prompt.WithTaskNote(note)), marshalPromptMeta(workerPromptMeta(ti)), nil
 }
 
@@ -639,6 +646,11 @@ func taskReviewerGuidanceTx(tx *sql.Tx, taskID int64) ([]prompt.Option, string, 
 	dir, err := taskSkillsDirTx(tx, taskID)
 	if err != nil {
 		return nil, "", err
+	}
+	if retro, ok, err := retroGuidanceTx(tx, taskID); err != nil {
+		return nil, "", err
+	} else if ok {
+		return retro, marshalPromptMeta(promptMeta{Template: prompt.RetroReviewTemplateVersion}), nil
 	}
 	return append(reviewerGuidance(ti), prompt.WithSkillsDir(dir)), marshalPromptMeta(reviewerPromptMeta(ti)), nil
 }
