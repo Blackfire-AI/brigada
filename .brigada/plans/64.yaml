@@ -43,7 +43,7 @@ tasks:
     base: "store"
     effort: medium
     skills: ["config-setting"]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 360
