@@ -168,6 +168,6 @@ tasks:
     continue: "runner-scope"
     tier: heavy
     effort: medium
-    state: reviewing
+    state: done
     branch: "brigada/task-370-r1"
     rounds: 0
