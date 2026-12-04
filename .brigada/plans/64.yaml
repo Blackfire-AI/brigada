@@ -145,7 +145,7 @@ tasks:
     deps: ["surfaces"]
     base: "surfaces"
     effort: medium
-    state: reviewing
+    state: done
     branch: "brigada/task-368"
     rounds: 1
   - id: 369
@@ -156,7 +156,7 @@ tasks:
     base: "texts"
     tier: heavy
     effort: medium
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 370
