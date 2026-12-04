@@ -5,9 +5,9 @@
 plan: 64
 title: "Retro: turn the record of troubled tasks into instruction and skill changes (#295)"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: reviewing
 created: 2026-12-04T08:24:23.290384149Z
-updated: 2026-12-04T10:04:16.19695177Z
+updated: 2026-12-04T11:31:02.508891314Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -156,10 +156,9 @@ tasks:
     base: "texts"
     tier: heavy
     effort: medium
-    state: needs_foreman
+    state: cancelled
     branch: ""
     rounds: 0
-    question: "The scope check's validation of the texts (§14.3) is not built. Should a separate task add it to internal/runner/retroscope.go first (it could reuse memberRetroTexts and engine.ValidateRoleText / the skill reader), or may this task build it alongside the end-to-end test and the doc cleanup, even though it goes beyond the spec's bound on fixing defects?"
   - id: 370
     name: "scope-check"
     title: "#295 part 5a2: retro scope check and land path check"
@@ -171,4 +170,29 @@ tasks:
     effort: medium
     state: done
     branch: "brigada/task-370-r1"
+    rounds: 0
+  - id: 371
+    name: "text-validation"
+    title: "#295 part 5a3: retro scope check validates the texts (§14.3)"
+    class: "implement"
+    deps: ["texts"]
+    base: "texts"
+    tier: heavy
+    effort: medium
+    skills: ["bugfix"]
+    wait_landed: true
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 372
+    name: "e2e2"
+    title: "#295 part 8: retro end-to-end test, close §14 (Closes #295)"
+    class: "implement"
+    deps: ["text-validation"]
+    base: "text-validation"
+    continue: "text-validation"
+    tier: heavy
+    effort: medium
+    state: pending
+    branch: ""
     rounds: 0
