@@ -123,8 +123,8 @@ tasks:
     deps: ["store", "setting"]
     base: ""
     effort: medium
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-366-r3"
     rounds: 0
   - id: 367
     name: "surfaces"
