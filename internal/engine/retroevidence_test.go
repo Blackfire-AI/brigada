@@ -108,8 +108,8 @@ func TestRetroPromptsCarryTheEvidence(t *testing.T) {
 		t.Errorf("work job's template = %d, want the retro worker's %d", got, prompt.RetroWorkerTemplateVersion)
 	}
 
-	author := e.agented("author", "anthropic", "implement")
-	reviewer := e.agented("reviewer", "google", "implement", "review")
+	author := e.retroAgented("author", "anthropic", "implement")
+	reviewer := e.retroAgented("reviewer", "google", "implement", "review")
 	g := e.leaseAny(author)
 	if g == nil || g.TaskID != task {
 		t.Fatalf("the retro's work was not leased: %+v", g)

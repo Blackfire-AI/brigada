@@ -545,8 +545,8 @@ func TestRetroPlanCreateRefusals(t *testing.T) {
 func TestRetroOutcomesStayOutOfTheRecord(t *testing.T) {
 	for _, retro := range []bool{false, true} {
 		e := newEnv(t)
-		author := e.agented("author", "anthropic", "implement")
-		reviewer := e.agented("reviewer", "google", "implement", "review")
+		author := e.retroAgented("author", "anthropic", "implement")
+		reviewer := e.retroAgented("reviewer", "google", "implement", "review")
 		tasks := nTasks(1)
 		if retro {
 			e.offerOpen(1)
@@ -572,7 +572,7 @@ func TestRetroWithNoChangeIsRetiredByTheEngine(t *testing.T) {
 	unchanged := Completion{Result: `{"status":"done","summary":"nothing to change","unchanged":true}`, CheckResult: passCheck}
 	for _, retro := range []bool{true, false} {
 		e := newEnv(t)
-		author := e.agented("author", "anthropic", "implement")
+		author := e.retroAgented("author", "anthropic", "implement")
 		tasks := nTasks(1)
 		if retro {
 			e.offerOpen(1)

@@ -50,7 +50,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request, id ident
 		}
 		startedAt = t
 	}
-	runnerID, err := s.eng.RegisterStarted(r.Context(), id.name, startedAt, req.MaxParallel, agents)
+	runnerID, err := s.eng.RegisterStarted(r.Context(), id.name, startedAt, req.MaxParallel, agents, req.Capabilities...)
 	if err != nil {
 		// An advertisement the engine refuses is the caller's mistake;
 		// anything else — the store, the engine's own bookkeeping — is
@@ -63,12 +63,13 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request, id ident
 		return
 	}
 	writeJSON(w, http.StatusOK, struct {
-		RunnerID  int64    `json:"runner_id"`
-		Name      string   `json:"name"`
-		Harnesses []string `json:"harnesses"`
-		Labels    []string `json:"labels"`
-		Agents    int      `json:"agents"`
-	}{runnerID, id.name, nonNil(req.Harnesses), nonNil(req.Labels), len(agents)})
+		RunnerID     int64    `json:"runner_id"`
+		Name         string   `json:"name"`
+		Harnesses    []string `json:"harnesses"`
+		Labels       []string `json:"labels"`
+		Agents       int      `json:"agents"`
+		Capabilities []string `json:"capabilities"`
+	}{runnerID, id.name, nonNil(req.Harnesses), nonNil(req.Labels), len(agents), nonNil(req.Capabilities)})
 }
 
 // handleLease long-polls for a job (§12.3): it re-asks the engine until
@@ -323,6 +324,11 @@ type advertiseRequest struct {
 	Harnesses   []string      `json:"harnesses"`
 	Labels      []string      `json:"labels"`
 	Agents      []agentAdvert `json:"agents"`
+	// Capabilities are what the runner can do beyond running agents
+	// (§12.3), register only: "retro" for a runner that does a retro's
+	// runner work (§14.3). Absent from an older runner's body, which then
+	// advertises none.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // agentAdvert is one advertised (adapter, harness, model) combination
@@ -476,6 +482,12 @@ type jobGrant struct {
 	// Code permission patterns its worker is granted; empty when the task
 	// grants none. The runner hands them to the adapter.
 	ToolGrants []string `json:"tool_grants,omitempty"`
+	// RetroFiles are, on a retro's work and fix grants and a land squash
+	// grant whose lead is a retro (§14.3), the files the retro may change:
+	// its role files, then the pattern <skills_dir>/*/SKILL.md. A batch
+	// grant's retro member carries its own in LandMembers. Absent on every
+	// other grant.
+	RetroFiles []string `json:"retro_files,omitempty"`
 	// Setup is the environment step (§5.7) the runner runs before the
 	// worker and again before the check; absent when the task has none.
 	Setup *engine.SetupSpec `json:"setup,omitempty"`
@@ -609,6 +621,7 @@ func jobGrantOf(g *engine.LeaseGrant) *jobGrant {
 		CheckCmd:        g.CheckCmd,
 		Permission:      g.Permission,
 		ToolGrants:      g.ToolGrants,
+		RetroFiles:      g.RetroFiles,
 		Setup:           g.Setup,
 		ExtraRepos:      g.ExtraRepos,
 		ReviewBranch:    g.ReviewBranch,

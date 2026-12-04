@@ -169,6 +169,18 @@ func (e *Engine) ImportProjectRetro(ctx context.Context, repoURL string, content
 				res.Applied = append(res.Applied, ConfigChange{Key: configKeyInstructions + "." + role, Old: retroReplacedLine(retro.RetroCommit, retro.Text), New: instructionsSummary(text)})
 			}
 		}
+		// Where each role's text came from (§14.3): the files a retro
+		// may edit are named from it.
+		files := map[string]string{}
+		for role, p := range imp.cfg.RoleFiles {
+			files[role] = p
+		}
+		if imp.cfg.InstructionsFile != "" {
+			files[RoleWorker] = imp.cfg.InstructionsFile
+		}
+		if err := recordRoleFilesTx(tx, repoURL, files); err != nil {
+			return err
+		}
 		if skills != nil {
 			applied, behind, err := e.importSkillsTx(tx, repoURL, skillTexts, skillNames, ancestors)
 			if err != nil {

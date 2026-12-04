@@ -2017,6 +2017,10 @@ func (e *Engine) landLeaseGrantTx(tx *sql.Tx, j *jobRow, owner int64, leaseID st
 	if err != nil {
 		return nil, err
 	}
+	retroFiles, err := retroFilesTx(tx, j.TaskID)
+	if err != nil {
+		return nil, err
+	}
 	// A land job on a member's own key under its squash-phase land_ready
 	// hold is the engine's re-check (§7.1 "Deciding a batch hold"): the
 	// runner runs the command and lands nothing, and a pass releases the
@@ -2068,6 +2072,7 @@ func (e *Engine) landLeaseGrantTx(tx *sql.Tx, j *jobRow, owner int64, leaseID st
 		ExtraRepos:     extraRepos,
 		Branch:         branch,
 		ApprovedHead:   approvedHead,
+		RetroFiles:     retroFiles,
 		LandTarget:     target,
 		DefaultBranch:  defaultBranch,
 		LandMessage:    msg,

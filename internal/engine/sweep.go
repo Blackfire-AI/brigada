@@ -452,6 +452,11 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 	if err := e.holdNoPairTx(tx, now); err != nil {
 		return rep, err
 	}
+	// A retro's job waits, held, while no registered runner advertises
+	// retro (§14.3): it is no unserved job the TTL may fail either.
+	if err := e.holdNoRetroTx(tx, now); err != nil {
+		return rep, err
+	}
 
 	if e.cfg.QueueTTL > 0 {
 		// A job whose every candidate runner is at capacity is waiting

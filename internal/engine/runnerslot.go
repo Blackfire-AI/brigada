@@ -35,6 +35,8 @@ type runnerSlot struct {
 
 	harnesses      []string // the harnesses it offered on its latest poll
 	harnessesKnown bool
+
+	retro bool // whether it advertised retro (§14.3)
 }
 
 // holdBusyRunnersTx stamps the runner-layer hold on every queued job
@@ -45,7 +47,7 @@ type runnerSlot struct {
 // is the runner whose lease poll triggered the sweep, 0 for any other
 // call: it is asking for work, so it has a free slot.
 func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) error {
-	rows, err := tx.Query("SELECT id, max_parallel, labels, harnesses FROM runners ORDER BY id")
+	rows, err := tx.Query("SELECT id, max_parallel, labels, harnesses, capabilities FROM runners ORDER BY id")
 	if err != nil {
 		return fmt.Errorf("list runners: %w", err)
 	}
@@ -53,8 +55,8 @@ func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) err
 	for rows.Next() {
 		var r runnerSlot
 		var advertised int
-		var labels, harnesses string
-		if err := rows.Scan(&r.id, &advertised, &labels, &harnesses); err != nil {
+		var labels, harnesses, capabilities string
+		if err := rows.Scan(&r.id, &advertised, &labels, &harnesses, &capabilities); err != nil {
 			rows.Close()
 			return fmt.Errorf("list runners: %w", err)
 		}
@@ -74,6 +76,7 @@ func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) err
 		if harnesses != "" && json.Unmarshal([]byte(harnesses), &r.harnesses) == nil {
 			r.harnessesKnown = true
 		}
+		r.retro = capabilityListed(capabilities, CapabilityRetro)
 		runners = append(runners, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -148,10 +151,23 @@ func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) err
 			}
 			jobHarness = pair.harness
 		}
+		// A retro's job waiting for a runner that advertises retro is the
+		// no-retro hold's (holdNoRetroTx), and only such a runner is a
+		// candidate for it (§14.3).
+		if j.CapHeldLayer == layerNoRetro {
+			continue
+		}
+		needsRetro, err := jobNeedsRetroTx(tx, j)
+		if err != nil {
+			return err
+		}
 		var first int64
 		candidates, busy := 0, 0
 		for _, r := range runners {
 			if len(required) > 0 && !(r.known && labelsCover(r.labels, required)) {
+				continue
+			}
+			if needsRetro && !r.retro {
 				continue
 			}
 			// The lease's own rule: a job pinned to a harness goes only
@@ -227,7 +243,9 @@ func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) err
 // — "runner" is a job waiting for a runner slot, "cooling" one waiting
 // for its agent's quota to reset: Agent ("harness/model") is the one
 // whose cooling ends first and Until when; "no_pair" is a foreman turn
-// waiting for a runner agent that offers its harness/model, named by Agent.
+// waiting for a runner agent that offers its harness/model, named by Agent;
+// "no_retro" is a retro's job waiting for a runner that advertises retro
+// (§14.3).
 // Key is the held instance the cap hold stamped (cap_held_key, §8.1, §12.2)
 // for every layer: the account label, model name, plan id or runner id,
 // empty for a global hold; the status names it on the account, model and

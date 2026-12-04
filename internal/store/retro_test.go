@@ -121,3 +121,29 @@ func TestRetroMigrationsKeepTheRows(t *testing.T) {
 	// The next offer opens once the last is bound.
 	exec(t, s.db, `INSERT INTO retro_offers (project_id, offered_at) VALUES (?, ?)`, project, ts)
 }
+
+// TestRetroRunnerMigrationKeepsTheRows builds the store of a binary that
+// predates 0098_retro_runner — a runner and a role text — and opens it
+// with this binary (design §14.3): the old runner advertises no
+// capability and the old role row names no path until the next register
+// and import write them.
+func TestRetroRunnerMigrationKeepsTheRows(t *testing.T) {
+	path, db := buildBefore(t, "retro_runner", 97)
+	project := insertProject(t, db)
+	exec(t, db, `INSERT INTO runners (name, created_at, last_seen_at) VALUES ('r1', ?, ?)`, ts, ts)
+	exec(t, db, `INSERT INTO role_instructions (project_id, role, text, source, settings_version, digest, updated_at)
+		VALUES (?, 'reviewer', 'Read the tests.', 'imported', 'h1', 'd1', ?)`, project, ts)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := openStore(t, path)
+	if got := queryString(t, s.db, "SELECT capabilities FROM runners WHERE name = 'r1'"); got != "[]" {
+		t.Errorf("old runner capabilities = %q, want []", got)
+	}
+	if got := queryString(t, s.db, "SELECT text || '|' || source || '|' || path FROM role_instructions WHERE project_id = ?", project); got != "Read the tests.|imported|" {
+		t.Errorf("old role row = %q, want it untouched with no path", got)
+	}
+	exec(t, s.db, `UPDATE runners SET capabilities = '["retro"]' WHERE name = 'r1'`)
+	exec(t, s.db, `UPDATE role_instructions SET path = '.brigada/instructions/reviewer.md' WHERE project_id = ?`, project)
+}

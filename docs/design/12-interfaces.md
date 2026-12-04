@@ -134,7 +134,7 @@ Status keeps each task's landing state. The status line does not yet render a li
 - The live-land-job `NOT EXISTS` predicates in `pushApproveTx` and `statusPushWaitsTx` also exclude a member reserved by a live batch, preventing duplicate push jobs and spurious needs-you waits during its push.
 - `landNotReadyStreakTx` remains per member, using that member's ordered outcomes across batch jobs rather than scanning the shared project key. A not-ready batch increments each affected member once; another member's outcomes do not reset or lengthen its streak. That member's next non-not-ready landing outcome resets it. Per-member retry times filter candidates before the next batch forms, including a one-member batch, so backoff neither merges unrelated tasks nor disappears with the new job key.
 
-**A retro member (§14, not built).** In the retro's design a retro member's entry in the land grant carries the listed files (§14.3), as the lease grant of a retro's work and fix jobs does; a member the path check refuses is reported `parked`; and the entry of a landed retro member in the completion carries the changed role texts and the skills (§14.4), still one entry per granted member. Only a runner that advertises `retro` at `register` leases these jobs (§14.3).
+**A retro member (§14).** A retro member's entry in the land grant carries the listed files (§14.3) as `retro_files`, as the lease grant of a retro's work and fix jobs does, and a land grant whose lead is a retro carries them in its own `retro_files` too. Only a runner that advertises `retro` at `register` leases these jobs, a retro's review included (§14.3). In the retro's design (§14.3, §14.4, not built) a member the path check refuses is reported `parked`, and the entry of a landed retro member in the completion carries the changed role texts and the skills, still one entry per granted member.
 
 ### Usage reporting
 
@@ -142,10 +142,10 @@ Status keeps each task's landing state. The status line does not yet render a li
 
 ### Runner calls
 
-- `register`
+- `register` (the runner's agents, its own parallel cap and its `capabilities`: `retro` for a runner that does a retro's runner work, §14.3; each register replaces the set, and an older runner that sends none advertises none)
 - `lease` (long-poll; a poll whose caller has gone away takes no grant, so a job is never left leased to a runner that is not listening)
 - `heartbeat` (progress, last activity). The answer is one of a fixed set: `ok` with the new expiry; `stop_running`, also with the new expiry, while the job's task carries a pending stop-running restart (§5.6) — the runner stops the worker as its stall policy would and completes the job `stalled` with the reason `stop_running`, its branch pushed, and the hold is not ended; and `lost`, `gone`, `cancelled` or `stale_epoch`, each of which ends the hold: the runner kills the run and drops its result.
-- `complete` (in the retro's design, not built, a land job's completion also carries a landed retro member's changed role texts and skills, and the lease and land grants of a retro the listed files, §14.3, §14.4; result or error; an outcome of `stalled`/`time_cap` when the runner stopped the run itself, §5.6; check result; artifacts)
+- `complete` (in the retro's design, not built, a land job's completion also carries a landed retro member's changed role texts and skills, §14.4; result or error; an outcome of `stalled`/`time_cap` when the runner stopped the run itself, §5.6; check result; artifacts)
 - `release`
 - `land-progress` (a batch land job's per-member progress, §7.1 and "Land batches" above). It answers as a heartbeat does — `ok`, or `lost`, `gone` or `cancelled` for a lease no longer the caller's — and a member the batch does not own, an unreadable entry, or one with neither outcome nor intent is a bad request naming it.
 - `draining` (a restart drain pending, §5.1: the runner exits once its running jobs finish, and status renders the wait).

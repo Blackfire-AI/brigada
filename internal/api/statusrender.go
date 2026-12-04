@@ -282,7 +282,8 @@ func BehindRetro(commit string) string {
 // HeldWait words why one held job waits (§8.1): a runner slot, a free
 // slot on a named layer, its agent's quota — the agent and when its
 // cooling ends — an unnamed agent's cooling, or a foreman turn no
-// runner offers the agent for (no_pair). StatusSections renders it
+// runner offers the agent for (no_pair), or a retro's job no runner
+// advertising retro is registered for (no_retro). StatusSections renders it
 // after `held: <what> <kind>: ` per held entry, and top's plans tree
 // reuses it, so the two read the same words.
 func HeldWait(h engine.HeldJob) string {
@@ -294,6 +295,8 @@ func HeldWait(h engine.HeldJob) string {
 		wait += " on plan #" + h.Key
 	case h.Layer == "no_pair":
 		wait = "foreman turn waiting: no runner offers " + h.Agent
+	case h.Layer == "no_retro":
+		wait = "retro waiting: no runner advertises retro"
 	case h.Layer == "runner":
 		wait = "waiting for a runner slot"
 	case h.Layer == "cooling" && h.Agent != "":
