@@ -22,7 +22,8 @@ updated: 2026-12-04T13:13:33.832970617Z
 # skills name the project's skills the task carries, in order (§5.10);
 # tool_grants name the permission patterns its worker is granted (§6.1);
 # wait_landed holds a dependent pending until its implement deps have
-# actually landed on the target, not merely been done (§6.1).
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
   - id: 373
     name: "conflict-fetch"
@@ -32,6 +33,6 @@ tasks:
     base: ""
     effort: medium
     skills: ["bugfix"]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
