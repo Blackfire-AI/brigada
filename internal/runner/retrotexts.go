@@ -25,13 +25,19 @@ func (r *jobRun) memberRetroTexts(ctx context.Context, dir, commit string, m eng
 	return r.retroTexts(ctx, dir, commit, m.RetroFiles)
 }
 
-// retroTexts reads, from the squashed commit, every listed file it changed
-// against its parent: a role file — one listed by name — as its text, a
+// retroTexts reads a squashed commit's texts against its parent: see
+// retroTextsOver.
+func (r *jobRun) retroTexts(ctx context.Context, dir, commit string, listed []string) ([]engine.RetroText, error) {
+	return r.retroTextsOver(ctx, dir, commit+"^.."+commit, commit, listed)
+}
+
+// retroTextsOver reads, from commit, every listed file the span of
+// revisions (a git diff range) changed: a role file — one listed by name — as its text, a
 // file matching the skills pattern as a skill, a deleted one as removed,
 // and one the import's reading refuses with the refusal. A path outside
 // the listed files is the path check's, never read here.
-func (r *jobRun) retroTexts(ctx context.Context, dir, commit string, listed []string) ([]engine.RetroText, error) {
-	out, err := r.landText(ctx, dir, "diff", "--name-status", "--no-renames", "-z", commit+"^", commit)
+func (r *jobRun) retroTextsOver(ctx context.Context, dir, span, commit string, listed []string) ([]engine.RetroText, error) {
+	out, err := r.landText(ctx, dir, "diff", "--name-status", "--no-renames", "-z", span)
 	if err != nil {
 		return nil, fmt.Errorf("list the retro texts of %s: %v", commit, err)
 	}

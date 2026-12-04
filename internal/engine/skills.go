@@ -126,6 +126,11 @@ func validateSkill(s *Skill) error {
 	return nil
 }
 
+// ValidateSkill checks a skill the way an import does (validateSkill),
+// leaving s as it is. A client calls it to refuse before it sends; the
+// engine checks again.
+func ValidateSkill(s Skill) error { return validateSkill(&s) }
+
 // validateSkills returns the import's skills with their defaults filled,
 // and their names in order.
 func validateSkills(skills []Skill) ([]Skill, []string, error) {

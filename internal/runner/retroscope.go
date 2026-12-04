@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -70,12 +71,16 @@ func splitNames(out string) []string {
 // scopePassed is the line a passing scope check puts ahead of the
 // project's check output, so the check result the reviewer gets includes
 // the scope check's (§14.2).
-const scopePassed = "retro scope check: passed, every path the branch changes is a listed file\n"
+const scopePassed = "retro scope check: passed, every path the branch changes is a listed file and every text passes the import's validation\n"
 
 // retroScopeCheck is the scope check of a retro work or fix job (§14.3):
 // every path the branch changes against its base, a rename as both its
 // sides, must be a listed file. A failure is a failed check whose output
-// names the paths and the rule. err is git failing to list the paths.
+// names the paths and the rule. Once the paths pass, each role text and
+// each SKILL.md the branch changes is read at its HEAD and validated as an
+// import validates it; a text that fails fails the check, its output
+// naming the file and the reason. err is git failing to list the paths or
+// read the texts.
 func (r *jobRun) retroScopeCheck(ctx context.Context, ws *workspace) (CheckResult, error) {
 	if r.grant.BaseRef == "" {
 		return CheckResult{}, fmt.Errorf("no base ref to diff the retro's paths from")
@@ -85,12 +90,55 @@ func (r *jobRun) retroScopeCheck(ctx context.Context, ws *workspace) (CheckResul
 		return CheckResult{}, trimCmdError(out, err)
 	}
 	outside := outsideListed(splitNames(string(out)), r.grant.RetroFiles)
-	if len(outside) == 0 {
-		return CheckResult{Output: scopePassed, Log: scopePassed}, nil
+	if len(outside) > 0 {
+		text := "retro scope check: " + scopeRefusal(outside) + "\n"
+		return CheckResult{ExitCode: 1, Output: text, Log: text}, nil
 	}
-	text := "retro scope check: " + scopeRefusal(outside) + "\n"
-	return CheckResult{ExitCode: 1, Output: text, Log: text}, nil
+	texts, err := r.retroTextsOver(ctx, ws.dir, r.grant.BaseRef+"...HEAD", "HEAD", r.grant.RetroFiles)
+	if err != nil {
+		return CheckResult{}, err
+	}
+	if bad := invalidTexts(texts); len(bad) > 0 {
+		text := "retro scope check: " + textRefusal(bad) + "\n"
+		return CheckResult{ExitCode: 1, Output: text, Log: text}, nil
+	}
+	return CheckResult{Output: scopePassed, Log: scopePassed}, nil
 }
+
+// invalidTexts returns, per retro text the import's validation refuses, a
+// line naming its file and the validator's reason. A removed file has no
+// text to validate. A role file's role is not known here, and the bounds
+// are the same for every role, so the text is checked as a worker's.
+func invalidTexts(texts []engine.RetroText) []string {
+	var bad []string
+	for _, t := range texts {
+		var err error
+		switch {
+		case t.Removed:
+			continue
+		case t.Error != "":
+			err = errors.New(t.Error)
+		case t.Skill != nil:
+			err = engine.ValidateSkill(*t.Skill)
+		default:
+			err = engine.ValidateRoleText(engine.RoleWorker, t.Text)
+		}
+		if err != nil {
+			bad = append(bad, t.Path+": "+err.Error())
+		}
+	}
+	return bad
+}
+
+// textRefusal words a refusal of the texts the import's validation
+// refuses, naming each file and the reason.
+func textRefusal(bad []string) string {
+	return fmt.Sprintf("the retro's %d text(s) fail the import's validation (%s): %s",
+		len(bad), textRule, strings.Join(bad, "; "))
+}
+
+// textRule is the rule a text refusal names (§14.3).
+const textRule = "each role text and each SKILL.md passes the import's validation: the byte bounds, UTF-8, no NUL, the skill's frontmatter"
 
 // withScope puts a passing scope check's line ahead of the project's
 // check result, the line kept whole and the check's tail cut to make room

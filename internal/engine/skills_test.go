@@ -738,3 +738,25 @@ func TestSkillDirectoriesAndAudiences(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateSkill: the exported check is an import's skill validation:
+// a skill within its bounds passes and is left as it was, one with a NUL
+// byte or no text is refused.
+func TestValidateSkill(t *testing.T) {
+	s := Skill{Name: "reproduce-first", Description: "why", Text: "reproduce first\n"}
+	if err := ValidateSkill(s); err != nil {
+		t.Fatalf("a valid skill: %v", err)
+	}
+	if s.Digest != "" || s.For != "" {
+		t.Errorf("the caller's skill was filled: %+v", s)
+	}
+	for name, bad := range map[string]Skill{
+		"NUL":      {Name: "x", Description: "d", Text: "a\x00b"},
+		"no text":  {Name: "x", Description: "d"},
+		"bad name": {Name: "X Y", Description: "d", Text: "a"},
+	} {
+		if err := ValidateSkill(bad); !errors.Is(err, ErrInvalidSetting) {
+			t.Errorf("%s: err = %v, want ErrInvalidSetting", name, err)
+		}
+	}
+}

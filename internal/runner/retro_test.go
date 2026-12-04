@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -77,7 +78,11 @@ func retroWorker(files ...string) string {
 	var b strings.Builder
 	b.WriteString("cat > /dev/null\n")
 	for _, f := range files {
-		fmt.Fprintf(&b, "mkdir -p \"$(dirname '%s')\"\nprintf 'retro rule\\n' > '%s'\n", f, f)
+		body := `retro rule\n`
+		if path.Base(f) == "SKILL.md" {
+			body = fmt.Sprintf(`---\nname: %s\ndescription: a retro skill\n---\nretro rule\n`, path.Base(path.Dir(f)))
+		}
+		fmt.Fprintf(&b, "mkdir -p \"$(dirname '%s')\"\nprintf -- '%s' > '%s'\n", f, body, f)
 	}
 	b.WriteString(`git add -A
 git commit -qm 'retro: change the texts'
@@ -146,6 +151,100 @@ func TestRetroScopeCheck(t *testing.T) {
 				t.Errorf("the project's check ran after a failed scope check: %q", check.Output)
 			}
 		})
+	}
+}
+
+// TestRetroScopeCheckValidatesTexts: once the paths pass, the scope check
+// reads the retro's texts at the branch's HEAD and validates each as the
+// import does (§14.3). A valid role text and skill pass; a role text with
+// a NUL byte or over the byte limit, a SKILL.md with broken frontmatter, a
+// skill named for another directory and a skill over its bound fail,
+// naming the file and the reason; a deleted file has no text to refuse.
+func TestRetroScopeCheckValidatesTexts(t *testing.T) {
+	t.Parallel()
+	const skill = "---\nname: y\ndescription: why it fails\n---\nreproduce first\n"
+	cases := []struct {
+		name  string
+		files map[string]string
+		want  []string // the substrings a failing output names; none: it passes
+	}{
+		{"valid", map[string]string{"AGENTS.md": "a rule\n", "kit/skills/y/SKILL.md": skill}, nil},
+		{"NUL in a role text", map[string]string{"AGENTS.md": "a rule\x00\n"}, []string{"AGENTS.md", "NUL"}},
+		{"role text over the limit", map[string]string{"AGENTS.md": strings.Repeat("x", engine.MaxRoleInstructionBytes+1)},
+			[]string{"AGENTS.md", "byte limit"}},
+		{"no frontmatter", map[string]string{"kit/skills/y/SKILL.md": "no frontmatter\n"},
+			[]string{"kit/skills/y/SKILL.md", "frontmatter"}},
+		{"unclosed frontmatter", map[string]string{"kit/skills/y/SKILL.md": "---\nname: y\ndescription: d\n"},
+			[]string{"kit/skills/y/SKILL.md", "not closed"}},
+		{"name of another directory", map[string]string{"kit/skills/z/SKILL.md": skill},
+			[]string{"kit/skills/z/SKILL.md", "must equal the directory name"}},
+		{"skill over the limit", map[string]string{"kit/skills/y/SKILL.md": skill + strings.Repeat("x", engine.MaxSkillBytes)},
+			[]string{"kit/skills/y/SKILL.md", "byte limit"}},
+		{"NUL in a skill", map[string]string{"kit/skills/y/SKILL.md": skill + "\x00"},
+			[]string{"kit/skills/y/SKILL.md", "NUL"}},
+		{"valid and invalid", map[string]string{"AGENTS.md": "a rule\n", "kit/skills/y/SKILL.md": "broken\n"},
+			[]string{"kit/skills/y/SKILL.md"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			remote := newRemote(t)
+			scratch := t.TempDir()
+			git(t, "", "clone", "-q", "--branch", "main", remote, scratch)
+			base := strings.TrimSpace(git(t, scratch, "rev-parse", "HEAD"))
+			for f, text := range c.files {
+				full := filepath.Join(scratch, filepath.FromSlash(f))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			git(t, scratch, "add", "-A")
+			git(t, scratch, "-c", "user.name=w", "-c", "user.email=w@brigada.invalid", "commit", "-qm", "retro")
+			r := &jobRun{cfg: &Config{}, grant: &api.JobGrant{BaseRef: base, RetroFiles: []string{"AGENTS.md", "kit/skills/*/SKILL.md"}}}
+			res, err := r.retroScopeCheck(t.Context(), &workspace{dir: scratch})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.want == nil {
+				if res.Failed() || !strings.HasPrefix(res.Output, scopePassed) {
+					t.Errorf("check = %+v, want a pass", res)
+				}
+				return
+			}
+			if !res.Failed() {
+				t.Fatalf("check = %+v, want a failure", res)
+			}
+			for _, want := range append([]string{"retro scope check", "validation"}, c.want...) {
+				if !strings.Contains(res.Output, want) {
+					t.Errorf("check output %q does not name %q", res.Output, want)
+				}
+			}
+		})
+	}
+}
+
+// TestRetroScopeCheckSkipsRemovedTexts: a retro that deletes a listed file
+// leaves no text to validate, and its scope check passes.
+func TestRetroScopeCheckSkipsRemovedTexts(t *testing.T) {
+	t.Parallel()
+	remote := newRemote(t)
+	scratch := t.TempDir()
+	git(t, "", "clone", "-q", "--branch", "main", remote, scratch)
+	if err := os.WriteFile(filepath.Join(scratch, "AGENTS.md"), []byte("a rule\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, scratch, "add", "-A")
+	git(t, scratch, "-c", "user.name=w", "-c", "user.email=w@brigada.invalid", "commit", "-qm", "rules")
+	base := strings.TrimSpace(git(t, scratch, "rev-parse", "HEAD"))
+	git(t, scratch, "rm", "-q", "AGENTS.md")
+	git(t, scratch, "-c", "user.name=w", "-c", "user.email=w@brigada.invalid", "commit", "-qm", "drop")
+	r := &jobRun{cfg: &Config{}, grant: &api.JobGrant{BaseRef: base, RetroFiles: []string{"AGENTS.md"}}}
+	res, err := r.retroScopeCheck(t.Context(), &workspace{dir: scratch})
+	if err != nil || res.Failed() {
+		t.Errorf("check = %+v, err %v, want a pass", res, err)
 	}
 }
 
