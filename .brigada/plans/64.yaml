@@ -79,7 +79,7 @@ tasks:
     continue: "retro-task"
     tier: heavy
     effort: medium
-    state: reviewing
+    state: done
     branch: "brigada/task-362"
     rounds: 0
   - id: 363
@@ -90,7 +90,7 @@ tasks:
     base: "recover"
     tier: heavy
     effort: medium
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 364
@@ -101,7 +101,7 @@ tasks:
     base: "recover"
     tier: heavy
     effort: medium
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 365
