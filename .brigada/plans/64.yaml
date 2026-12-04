@@ -101,9 +101,9 @@ tasks:
     base: "recover"
     tier: heavy
     effort: medium
-    state: reviewing
+    state: running
     branch: "brigada/task-364"
-    rounds: 0
+    rounds: 1
   - id: 365
     name: "apply"
     title: "#295 part 5b: retro texts in the completion and application at publication"
