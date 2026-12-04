@@ -156,9 +156,10 @@ tasks:
     base: "texts"
     tier: heavy
     effort: medium
-    state: running
+    state: needs_foreman
     branch: ""
     rounds: 0
+    question: "The scope check's validation of the texts (§14.3) is not built. Should a separate task add it to internal/runner/retroscope.go first (it could reuse memberRetroTexts and engine.ValidateRoleText / the skill reader), or may this task build it alongside the end-to-end test and the doc cleanup, even though it goes beyond the spec's bound on fixing defects?"
   - id: 370
     name: "scope-check"
     title: "#295 part 5a2: retro scope check and land path check"
