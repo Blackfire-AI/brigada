@@ -43,8 +43,8 @@ tasks:
     base: "store"
     effort: medium
     skills: ["config-setting"]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-359-r2"
     rounds: 0
   - id: 360
     name: "selection"
