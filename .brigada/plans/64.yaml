@@ -135,8 +135,8 @@ tasks:
     effort: medium
     skills: ["surface-parity"]
     wait_landed: true
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-367-r2"
     rounds: 0
   - id: 368
     name: "texts"
