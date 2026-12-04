@@ -177,6 +177,9 @@ type Status struct {
 	// LandSyncs lists the projects whose land target lags the default
 	// branch (§7.1), rendered on the project's line.
 	LandSyncs []engine.StatusLandSync `json:"land_syncs,omitempty"`
+	// RetroOffers lists each project's open retro offer with its tasks
+	// and flags (§14.5), rendered after the plans.
+	RetroOffers []engine.StatusRetroOffer `json:"retro_offers,omitempty"`
 	// PlanScope is set when the status was asked for one plan: its
 	// spend, land head and newest timeline items.
 	PlanScope *engine.PlanScope `json:"plan_scope,omitempty"`

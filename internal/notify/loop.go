@@ -54,6 +54,10 @@ type eventPayload struct {
 	Placement string `json:"placement,omitempty"`
 	// ParkKind is the parking event a task_unattended names.
 	ParkKind string `json:"park_kind,omitempty"`
+	// Retro marks a retro plan's plan_done, and RetroChanged names the
+	// texts its retro changed (§14.5).
+	Retro        bool     `json:"retro,omitempty"`
+	RetroChanged []string `json:"retro_changed,omitempty"`
 }
 
 // hookPost is one notification waiting for its webhook turn: the event
@@ -260,6 +264,13 @@ func eventsAfterTx(tx *sql.Tx, after, limit int64) ([]Event, error) {
 		ev.Parked = parkedBy(payload)
 		ev.ParkedAtUser = parkedAtUser(payload)
 		ev.ParkKind = parkKindOf(payload)
+		if ev.Kind == KindPlanDone {
+			// A retro plan's banner names the texts its retro changed.
+			var p eventPayload
+			if json.Unmarshal([]byte(payload), &p) == nil {
+				ev.Retro, ev.RetroChanged = p.Retro, p.RetroChanged
+			}
+		}
 		if ev.Kind == KindPlanAwaitingApproval {
 			// The event names its plan in the payload, not through a task.
 			var p eventPayload

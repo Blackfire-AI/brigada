@@ -87,6 +87,10 @@ type Event struct {
 	// ParkKind is the kind of the parking event a task_unattended names;
 	// the webhook's text reads it to keep a check's output off the relay.
 	ParkKind string
+	// Retro is true on a retro plan's plan_done, and RetroChanged names
+	// the paths of the texts its retro changed (§14.5, §10).
+	Retro        bool
+	RetroChanged []string
 }
 
 // needsForemanKinds are the event kinds whose body is "task #N needs
@@ -112,7 +116,11 @@ var needsForemanKinds = map[string]bool{
 func Message(ev Event) (t, body string, ok bool) {
 	switch {
 	case ev.Kind == KindPlanDone:
-		return title, oneLine(fmt.Sprintf("plan #%d done: %s", ev.PlanID, ev.PlanTitle), bodyLimit), true
+		body := fmt.Sprintf("plan #%d done: %s", ev.PlanID, ev.PlanTitle)
+		if ev.Retro {
+			body += "; " + retroChanged(ev.RetroChanged)
+		}
+		return title, oneLine(body, bodyLimit), true
 	case ev.Kind == KindForemanReport:
 		// A report is the foreman speaking, so its banner carries the
 		// foreman's name; the body is the report's first line — written
@@ -179,6 +187,16 @@ func Message(ev Event) (t, body string, ok bool) {
 		return title, oneLine(fmt.Sprintf("task #%d needs you: %s", ev.TaskID, reason), bodyLimit), true
 	}
 	return "", "", false
+}
+
+// retroChanged words the texts a retro plan changed, as the engine's
+// done report does (§14.5): "retro changed: <paths>", or "retro changed
+// no texts".
+func retroChanged(paths []string) string {
+	if len(paths) == 0 {
+		return "retro changed no texts"
+	}
+	return "retro changed: " + strings.Join(paths, ", ")
 }
 
 // hookText is the text the webhook posts for an event whose banner text

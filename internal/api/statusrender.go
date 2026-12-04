@@ -188,6 +188,11 @@ func StatusSections(st Status) string {
 	if st.HiddenFinishedPlans > 0 {
 		lines = append(lines, fmt.Sprintf("%d older finished plans hidden; pass all=true", st.HiddenFinishedPlans))
 	}
+	// The open retro offer (§14.5): what a retro task would take, so the
+	// foreman sees an answer is open and the user sees what was offered.
+	for _, o := range st.RetroOffers {
+		lines = append(lines, RetroOfferLines(o)...)
+	}
 	if st.Report == nil {
 		lines = append(lines, "foreman report: none")
 	} else {
@@ -256,6 +261,28 @@ func StatusSections(st Status) string {
 		lines = append(lines, line)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// RetroOfferLines words a project's open retro offer (§14.1, §14.5): a
+// head line naming the project, the count and when it was offered, then
+// one indented line per task in the order they settled — id, title,
+// skills and flags.
+func RetroOfferLines(o engine.StatusRetroOffer) []string {
+	noun := "tasks"
+	if len(o.Tasks) == 1 {
+		noun = "task"
+	}
+	lines := []string{fmt.Sprintf("retro offer (project #%d): %d flagged %s, offered %s; plan_create with one retro task takes it",
+		o.ProjectID, len(o.Tasks), noun, o.OfferedAt)}
+	for _, t := range o.Tasks {
+		line := fmt.Sprintf("  task #%d %s", t.ID, t.Title)
+		if len(t.Skills) > 0 {
+			line += " skills:" + strings.Join(t.Skills, ",")
+		}
+		line += " flags:" + strings.Join(t.Flags, ",")
+		lines = append(lines, line)
+	}
+	return lines
 }
 
 // importComparison renders how a role file or skill compares with its

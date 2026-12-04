@@ -501,3 +501,23 @@ func TestStatusSectionsBehindRetro(t *testing.T) {
 		t.Errorf("status = %q, want changed since import on the foreman alone", out)
 	}
 }
+
+// TestStatusSectionsRetroOffer: an open retro offer (§14.5) renders a
+// head line and one line per task with its skills and flags, the same
+// on the CLI and the MCP tool, which share StatusSections; no offer, no
+// line.
+func TestStatusSectionsRetroOffer(t *testing.T) {
+	st := Status{RetroOffers: []engine.StatusRetroOffer{{ProjectID: 2, OfferedAt: "T", Tasks: []engine.StatusRetroOfferTask{
+		{ID: 5, Title: "fix the parser", Skills: []string{"go", "parser"}, Flags: []string{"fix_rounds", "needs_help"}},
+		{ID: 9, Title: "docs", Flags: []string{"discoveries"}},
+	}}}}
+	want := "retro offer (project #2): 2 flagged tasks, offered T; plan_create with one retro task takes it\n" +
+		"  task #5 fix the parser skills:go,parser flags:fix_rounds,needs_help\n" +
+		"  task #9 docs flags:discoveries\n"
+	if got := StatusSections(st); !strings.Contains(got, want) {
+		t.Errorf("status sections = %q, want %q", got, want)
+	}
+	if got := StatusSections(Status{}); strings.Contains(got, "retro offer") {
+		t.Errorf("status without an offer = %q, want no offer line", got)
+	}
+}

@@ -436,3 +436,115 @@ func (e *Engine) StartRetroCursors(ctx context.Context) error {
 		return nil
 	})
 }
+
+// StatusRetroOffer is a project's open retro offer as status shows it
+// (§14.5): the offer no retro task has been bound to and that has not
+// lapsed, with its tasks in the order they settled, so the foreman's
+// status tool and the user read that a retro task would be taken.
+type StatusRetroOffer struct {
+	ProjectID int64                  `json:"project_id"`
+	OfferedAt string                 `json:"offered_at"`
+	Tasks     []StatusRetroOfferTask `json:"tasks"`
+}
+
+// StatusRetroOfferTask is one task of an open offer: its id, title,
+// skills by name and flags (§14.1).
+type StatusRetroOfferTask struct {
+	ID     int64    `json:"id"`
+	Title  string   `json:"title"`
+	Skills []string `json:"skills,omitempty"`
+	Flags  []string `json:"flags"`
+}
+
+// statusRetroOffersTx lists the open retro offers of the project, or of
+// every live project when project is 0, by project (§14.5).
+func statusRetroOffersTx(tx *sql.Tx, project int64) ([]StatusRetroOffer, error) {
+	query := `SELECT o.project_id, o.offered_at, o.tasks FROM retro_offers o
+		JOIN projects p ON p.id = o.project_id
+		WHERE p.archived_at IS NULL AND o.retro_task_id IS NULL AND o.lapsed_at IS NULL`
+	args := []any{}
+	if project != 0 {
+		query += " AND o.project_id = ?"
+		args = append(args, project)
+	}
+	rows, err := tx.Query(query+" ORDER BY o.project_id", args...)
+	if err != nil {
+		return nil, fmt.Errorf("list the open retro offers: %w", err)
+	}
+	type openOffer struct {
+		offer StatusRetroOffer
+		raw   string
+	}
+	var open []openOffer
+	for rows.Next() {
+		var o openOffer
+		if err := rows.Scan(&o.offer.ProjectID, &o.offer.OfferedAt, &o.raw); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("read an open retro offer: %w", err)
+		}
+		open = append(open, o)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	out := make([]StatusRetroOffer, 0, len(open))
+	for _, o := range open {
+		var offered []retroOfferTask
+		_ = json.Unmarshal([]byte(o.raw), &offered)
+		for _, t := range offered {
+			st := StatusRetroOfferTask{ID: t.TaskID, Flags: t.Flags}
+			var skills string
+			err := tx.QueryRow(`SELECT title, skills FROM tasks WHERE id = ?`, t.TaskID).Scan(&st.Title, &skills)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("read offered task %d: %w", t.TaskID, err)
+			}
+			st.Skills = taskSkillNames(skills)
+			o.offer.Tasks = append(o.offer.Tasks, st)
+		}
+		out = append(out, o.offer)
+	}
+	return out, nil
+}
+
+// retroPlanTextsTx reports whether the plan holds a retro task and the
+// paths of the texts its landed commit changed (§14.5), as the land
+// job's completion carried them (§14.4), a removed file marked so. A
+// retro that changed nothing, or landed with no texts, names none.
+func retroPlanTextsTx(tx *sql.Tx, plan int64) (bool, []string, error) {
+	rows, err := tx.Query(`SELECT COALESCE(l.retro_texts, '') FROM tasks t
+		LEFT JOIN landings l ON l.task_id = t.id
+		WHERE t.plan_id = ? AND t.retro = 1 ORDER BY t.id`, plan)
+	if err != nil {
+		return false, nil, fmt.Errorf("read the retro of plan %d: %w", plan, err)
+	}
+	defer rows.Close()
+	retro := false
+	var paths []string
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return false, nil, fmt.Errorf("read the retro of plan %d: %w", plan, err)
+		}
+		retro = true
+		var texts []RetroText
+		_ = json.Unmarshal([]byte(raw), &texts)
+		for _, t := range texts {
+			if t.Removed {
+				paths = append(paths, t.Path+" (removed)")
+			} else {
+				paths = append(paths, t.Path)
+			}
+		}
+	}
+	return retro, paths, rows.Err()
+}
+
+// RetroChangedText words the texts a retro plan changed (§14.5), as its
+// done report and its notification name them: "retro changed: <paths>",
+// or "retro changed no texts" when it changed none.
+func RetroChangedText(paths []string) string {
+	if len(paths) == 0 {
+		return "retro changed no texts"
+	}
+	return "retro changed: " + strings.Join(paths, ", ")
+}

@@ -36,4 +36,4 @@ Delivery is fire-and-forget: a short timeout bounds each attempt, a failed attem
 
 A coding agent outside brigada, the operator, cannot receive a notification: it runs only when its user types or when a command it started exits. `brigada wait` is that command (§12): it reads the status every few seconds, never starting the engine and changing nothing, and exits with one JSON line when something in its scope changes — a plan awaiting approval or finished, a task finished or parked, a new foreman report, a new needs-you entry, the runner gone, a queued job held by a cooling agent — or the engine stops answering. The line's cursor, passed back, makes the next wait report only what changed after it.
 
-In the retro's design (§14.5, not built) the plan-done notification of a retro plan names the texts it changed.
+The plan-done notification of a retro plan names the texts it changed (§14.5): `plan #N done: <title>; retro changed: <paths>`, a removed file marked `(removed)`, or `retro changed no texts` for a retro that changed none.

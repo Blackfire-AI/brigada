@@ -624,3 +624,29 @@ func TestStartRetroCursors(t *testing.T) {
 		t.Errorf("a standing cursor moved to %d", got)
 	}
 }
+
+// TestStatusShowsTheOpenRetroOffer: status lists the project's open
+// offer with its tasks, their titles, skills and flags (§14.5), and a
+// bound offer is no longer open.
+func TestStatusShowsTheOpenRetroOffer(t *testing.T) {
+	e := newEnv(t)
+	if st, err := e.eng.Status(e.ctx, e.project); err != nil || len(st.RetroOffers) != 0 {
+		t.Fatalf("status before an offer = %+v, %v; want no offer", st.RetroOffers, err)
+	}
+	ids := e.offerOpen(2)
+	st, err := e.eng.Status(e.ctx, e.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.RetroOffers) != 1 || st.RetroOffers[0].ProjectID != e.project || len(st.RetroOffers[0].Tasks) != 2 {
+		t.Fatalf("status offers = %+v, want one offer of project %d with 2 tasks", st.RetroOffers, e.project)
+	}
+	got := st.RetroOffers[0].Tasks[0]
+	if got.ID != ids[0] || got.Title != "settled work" || fmt.Sprint(got.Skills) != "[go]" || fmt.Sprint(got.Flags) != "[needs_help]" {
+		t.Errorf("offered task = %+v, want task %d settled work, skills [go], flags [needs_help]", got, ids[0])
+	}
+	e.createPlan([]PlanTask{retroTask()})
+	if st, err := e.eng.Status(e.ctx, e.project); err != nil || len(st.RetroOffers) != 0 {
+		t.Errorf("status after the bind = %+v, %v; want no open offer", st.RetroOffers, err)
+	}
+}

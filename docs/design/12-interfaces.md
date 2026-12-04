@@ -50,7 +50,7 @@ Task jobs are keyed `task:<id>`: one live job per key makes duplicate job creati
 - `answer` (a task worker's question)
 - `ask_user`
 - `events` (long-poll, for the attached session)
-- `status` (in the retro's design, §14.5, not built, it also shows the project's open retro offer)
+- `status` (it also shows the project's open retro offer with its tasks, their skills and flags, §14.5)
 - `stats`
 - `history`
 - `issue_read`

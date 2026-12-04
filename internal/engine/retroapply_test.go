@@ -294,3 +294,25 @@ func TestPlainLandingKeepsNoRetroTexts(t *testing.T) {
 		t.Errorf("a plain landing recorded %d retro application events", n)
 	}
 }
+
+// TestRetroPlanDoneNamesTheChangedTexts: a retro plan's plan_done marks
+// it a retro's and names the texts its landed commit changed, in the
+// done report too (§14.5, §10).
+func TestRetroPlanDoneNamesTheChangedTexts(t *testing.T) {
+	e, author := retroApplyEnv(t, "")
+	texts := retroTexts()
+	texts = append(texts, RetroText{Path: ".brigada/skills/old/SKILL.md", Removed: true})
+	e.landRetro(author, "pushed", texts)
+	done := e.retroEvents(evPlanDone)
+	if len(done) != 1 {
+		t.Fatalf("plan_done events = %d, want 1", len(done))
+	}
+	want := []string{"docs/foreman.md", ".brigada/instructions/worker.md", ".brigada/instructions/reviewer.md",
+		".brigada/skills/bugfix/SKILL.md", ".brigada/skills/triage/SKILL.md", ".brigada/skills/old/SKILL.md (removed)"}
+	if !done[0].Retro || strings.Join(done[0].RetroChanged, "|") != strings.Join(want, "|") {
+		t.Errorf("plan_done retro %t changed %q, want true and %q", done[0].Retro, done[0].RetroChanged, want)
+	}
+	if !strings.Contains(done[0].Reason, "retro changed: docs/foreman.md, ") {
+		t.Errorf("done report = %q, want the changed texts named", done[0].Reason)
+	}
+}

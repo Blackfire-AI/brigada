@@ -33,6 +33,20 @@ func TestMessage(t *testing.T) {
 			ok:    true,
 		},
 		{
+			name:  "a retro plan's done names the texts its retro changed",
+			ev:    Event{Kind: KindPlanDone, PlanID: 8, PlanTitle: "retro", Retro: true, RetroChanged: []string{".brigada/instructions/worker.md", ".brigada/skills/triage/SKILL.md"}},
+			title: "brigada",
+			body:  "plan #8 done: retro; retro changed: .brigada/instructions/worker.md, .brigada/skills/triage/SKILL.md",
+			ok:    true,
+		},
+		{
+			name:  "a retro plan that changed nothing says so",
+			ev:    Event{Kind: KindPlanDone, PlanID: 8, PlanTitle: "retro", Retro: true},
+			title: "brigada",
+			body:  "plan #8 done: retro; retro changed no texts",
+			ok:    true,
+		},
+		{
 			name:  "foreman report reads its first line, with the pointer to the rest",
 			ev:    Event{Kind: KindForemanReport, JobID: 12, Reason: "plan #2 done: merge task/6-1 then task/7-1\nthe rest waits for you"},
 			title: "brigada foreman",

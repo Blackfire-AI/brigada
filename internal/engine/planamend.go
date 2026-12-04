@@ -1594,8 +1594,18 @@ func (e *Engine) finishPlanIfClosedTx(tx *sql.Tx, project, plan, task, job int64
 		return false, err
 	}
 	report = append(report, "spent: "+planActualText(actuals))
+	// A retro plan's done report and its notification name the texts the
+	// retro changed (§14.5, §10).
+	retro, retroChanged, err := retroPlanTextsTx(tx, plan)
+	if err != nil {
+		return false, err
+	}
+	if retro {
+		report = append(report, RetroChangedText(retroChanged))
+	}
 	if err := inboxEventTx(tx, evPlanDone, project, task, job,
-		eventPayload{Status: planDone, Plan: plan, Reason: strings.Join(report, "; ")}, now); err != nil {
+		eventPayload{Status: planDone, Plan: plan, Reason: strings.Join(report, "; "),
+			Retro: retro, RetroChanged: retroChanged}, now); err != nil {
 		return false, err
 	}
 	// The retro offer (§14.1): the close lapses an unanswered offer and
