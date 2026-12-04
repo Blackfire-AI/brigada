@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 65
-title: "default_effort project setting: the effort a task runs at when its plan names none"
+title: "Fix #298: conflict round merges a stale brigada/ land target"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-10-28T14:58:37.942616Z
-updated: 2026-10-28T18:31:45.782845Z
+state: reviewing
+created: 2026-12-04T13:12:45.004806409Z
+updated: 2026-12-04T13:12:45.004806409Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -15,13 +15,23 @@ updated: 2026-10-28T18:31:45.782845Z
 # session of the dep's author.
 # States are the engine's (§6.1), rounds the fix and review rounds
 # spent (§7), question the worker's open question (§3), when it has one.
+# Optional tier (light, standard, heavy) and effort (low, medium, high, max)
+# describe the model needed and how hard it should think (§6.1);
+# review_tier and review_effort do the same for its reviews (§7, §8); caps
+# override the task's fix_rounds, review_rounds and restart budgets (§6.1);
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1).
 tasks:
-  - id: 211
-    name: ""
-    title: "default_effort project setting: the effort a task runs at when its plan names none"
+  - id: 373
+    name: "conflict-fetch"
+    title: "#298: conflict round fetches a branch conflict ref by name before merging"
     class: "implement"
     deps: []
     base: ""
-    state: cancelled
-    branch: "brigada/task-211"
+    effort: medium
+    skills: ["bugfix"]
+    state: pending
+    branch: ""
     rounds: 0
