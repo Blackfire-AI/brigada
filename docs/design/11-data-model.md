@@ -7,6 +7,7 @@
 - `sessions` (key, agent, runner, harness session id, state)
 - attach holds (§4.2)
 - pauses (§8.3: scope, the engine or a project; start; origin)
+- landings (the landing record of §7.1, one row per landed task; `retro_texts` and `retro_pending`, added by migration 0099, keep a landed retro's texts as its land job's completion carried them, `''` for none, until its commit is published and they are applied or refused, §14.4; `''` and 0 on every other landing)
 - stale land refs (project and target whose waiting ref `refs/brigada/land/<target>` the next landing deletes before it stacks)
 - land publications (added by migration 0092: each push of brigada's that moved a land target — project, target, predecessor and final heads, the land job, and the members it published with their own commits in landing order; the links the suspect line follows, §7.1)
 - land baselines (added by migration 0092: one row per project and target — the last verified green head of the recognized `land_ready` script, one of the recorded publications' final heads, with the remote, command path and content digest it was verified for, §7.1)

@@ -104,6 +104,11 @@ func TestRetroPromptsCarryTheEvidence(t *testing.T) {
 		t.Errorf("work prompt is no retro worker's: %.200q", work)
 	}
 	assertRetroPrompt(t, "work", work, tasks)
+	// The listed files (§14.3): the role texts here are local overrides,
+	// which are not listed, so the skills pattern alone.
+	if want := "<retro-files>\n.brigada/skills/*/SKILL.md\n</retro-files>"; !strings.Contains(work, want) {
+		t.Errorf("work prompt does not list the retro's files %q", want)
+	}
 	if got := meta(res.Tasks[0].JobID); got != prompt.RetroWorkerTemplateVersion {
 		t.Errorf("work job's template = %d, want the retro worker's %d", got, prompt.RetroWorkerTemplateVersion)
 	}

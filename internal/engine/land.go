@@ -49,6 +49,10 @@ type landRecord struct {
 	// set when it pushed to the target; Gate the land_ready evidence.
 	Predecessor string            `json:"predecessor,omitempty"`
 	Gate        *landGateEvidence `json:"gate,omitempty"`
+	// RetroTexts are, for a landed retro, the role files and skills its
+	// squashed commit changed, read by the runner from that commit
+	// (§12.3, §14.4); kept with the landing until the commit is published.
+	RetroTexts []RetroText `json:"retro_texts,omitempty"`
 }
 
 // pushRecord is a push phase's completion (§7.1): the land job, reused
@@ -1355,6 +1359,11 @@ func (e *Engine) landSucceededTx(tx *sql.Tx, job *jobRow, rec landRecord, now ti
 		job.TaskID, job.ProjectID, rec.TargetBranch, rec.Commit, pushed, rec.PushCmd, rec.AfterLandErr, fmtTime(now)); err != nil {
 		return fmt.Errorf("record the landing of task %d: %w", job.TaskID, err)
 	}
+	// A retro's texts wait with its landing for the commit's publication
+	// (§14.4), which may be this landing's own push, applied below.
+	if err := keepRetroTextsTx(tx, job.TaskID, rec.RetroTexts); err != nil {
+		return err
+	}
 	// A landing whose job carried the stale-ref mark spends it (issue
 	// #205): this job deleted the ref before it stacked, so the next
 	// land job of the target stacks on the ref as it lies. A job leased
@@ -1391,6 +1400,10 @@ func (e *Engine) landSucceededTx(tx *sql.Tx, job *jobRow, rec landRecord, now ti
 	// A landing pushed to the target may settle the last waiting landing
 	// of a behind-stack sync (§7.1): wake it to merge at once.
 	if err := e.wakeBehindStackSyncTx(tx, job.ProjectID, now); err != nil {
+		return err
+	}
+	// A retro this landing pushed is published: its texts apply (§14.4).
+	if err := e.applyPublishedRetrosTx(tx, job.ProjectID, now); err != nil {
 		return err
 	}
 	return e.finishLandPlanTx(tx, job, now)
@@ -1505,6 +1518,11 @@ func (e *Engine) pushCompletedTx(tx *sql.Tx, job *jobRow, existing *landingRow, 
 	// The push settled a waiting landing (§7.1): it may be the last of a
 	// behind-stack sync's stack, which wakes to merge at once.
 	if err := e.wakeBehindStackSyncTx(tx, job.ProjectID, now); err != nil {
+		return err
+	}
+	// The push published every retro it carried: their texts apply
+	// (§14.4).
+	if err := e.applyPublishedRetrosTx(tx, job.ProjectID, now); err != nil {
 		return err
 	}
 	return e.finishLandPlanTx(tx, job, now)

@@ -108,7 +108,7 @@ var workerTemplate = strings.ReplaceAll(workerTemplateSrc, "%FENCE%", "```")
 // or check result can close its own section and pose as template text.
 // Any spelling counts — upper or mixed case, inner spaces — since a
 // model reads tags loosely.
-var delimiterTags = regexp.MustCompile(`(?i)<\s*(/?)\s*(skill|diff|event|user-message|digest|task-spec|task-note|task-skill|feedback|check-result|check-command|project-instructions|foreman-instructions|plan-review-instructions|worker-instructions|reviewer-instructions|fix-summary|plan-review-input|check-log|conflict-merge|retro-evidence)(\s+[^\s<>][^<>]*?)?\s*>`)
+var delimiterTags = regexp.MustCompile(`(?i)<\s*(/?)\s*(skill|diff|event|user-message|digest|task-spec|task-note|task-skill|feedback|check-result|check-command|project-instructions|foreman-instructions|plan-review-instructions|worker-instructions|reviewer-instructions|fix-summary|plan-review-input|check-log|conflict-merge|retro-evidence|retro-files)(\s+[^\s<>][^<>]*?)?\s*>`)
 
 // neutralize defuses the delimiter tags inside verbatim data (§1.4).
 func neutralize(data string) string {
@@ -150,6 +150,8 @@ type options struct {
 	// evidence in its section, and no role text or skill.
 	retro    bool
 	evidence string
+	// retroFiles are the retro's listed files (WithRetroFiles).
+	retroFiles []string
 }
 
 // WithInstructions adds the project's instruction text (§5.9) as verbatim
@@ -231,6 +233,13 @@ func conflictMergeSection(head string, unmerged []string) string {
 func WithRetroEvidence(evidence string) Option {
 	return func(o *options) { o.retro, o.evidence = true, evidence }
 }
+
+// WithRetroFiles names the files a retro's work and fix prompts list as
+// the ones it may edit (§14.2, §14.3): the role files and the skills
+// pattern the engine names, in their own <retro-files> section after the
+// retro's contract. None names no section, and the contract's rule alone
+// says which files they are.
+func WithRetroFiles(files []string) Option { return func(o *options) { o.retroFiles = files } }
 
 // WithTaskNote adds the task's pending note (§6.2): words the foreman or
 // the user left for the task's next job, verbatim in their own
@@ -481,6 +490,7 @@ func composeWorkerPrompt(spec, check, followup string, o options) string {
 	b.WriteString(workerTemplate)
 	if o.retro {
 		b.WriteString(retroWorkerContract)
+		b.WriteString(retroFilesSection(o.retroFiles))
 		b.WriteString(retroEvidenceSection(o.evidence))
 	} else {
 		b.WriteString(workerInstructionsSection(o.instructions))

@@ -147,3 +147,27 @@ func TestRetroRunnerMigrationKeepsTheRows(t *testing.T) {
 	exec(t, s.db, `UPDATE runners SET capabilities = '["retro"]' WHERE name = 'r1'`)
 	exec(t, s.db, `UPDATE role_instructions SET path = '.brigada/instructions/reviewer.md' WHERE project_id = ?`, project)
 }
+
+// TestRetroLandingTextsMigrationKeepsTheRows builds the store of a binary
+// that predates 0099_retro_landing_texts — a landing — and opens it with
+// this binary (design §14.4): the old landing keeps no retro texts and
+// waits for no application.
+func TestRetroLandingTextsMigrationKeepsTheRows(t *testing.T) {
+	path, db := buildBefore(t, "retro_landing_texts", 98)
+	project := insertProject(t, db)
+	task := insertTask(t, db, insertPlan(t, db, project))
+	exec(t, db, `INSERT INTO landings (task_id, project_id, target_branch, commit_sha, pushed, created_at)
+		VALUES (?, ?, 'main', 'abc123', 'pushed', ?)`, task, project, ts)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := openStore(t, path)
+	if got := queryString(t, s.db, "SELECT commit_sha || '|' || pushed || '|' || retro_texts || '|' || retro_pending FROM landings WHERE task_id = ?", task); got != "abc123|pushed||0" {
+		t.Errorf("old landing = %q, want it untouched with no retro texts", got)
+	}
+	exec(t, s.db, `UPDATE landings SET retro_texts = '[]', retro_pending = 1 WHERE task_id = ?`, task)
+	if _, err := s.db.Exec(`UPDATE landings SET retro_pending = 2 WHERE task_id = ?`, task); err == nil {
+		t.Error("retro_pending 2 was taken, want the CHECK to refuse it")
+	}
+}

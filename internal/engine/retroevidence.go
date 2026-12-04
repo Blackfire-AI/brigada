@@ -19,7 +19,8 @@ const retroEffectRetros = 3
 
 // retroGuidanceTx is a retro task's guidance, in the place
 // taskWorkerGuidanceTx and taskReviewerGuidanceTx give an ordinary
-// task's: the evidence, and no role text or skill (§14.2). ok is false
+// task's: the evidence and the listed files, and no role text or skill
+// (§14.2, §14.3). ok is false
 // for a task that is no retro.
 func retroGuidanceTx(tx *sql.Tx, taskID int64) (opts []prompt.Option, ok bool, err error) {
 	retro, err := retroTaskTx(tx, taskID)
@@ -30,7 +31,13 @@ func retroGuidanceTx(tx *sql.Tx, taskID int64) (opts []prompt.Option, ok bool, e
 	if err != nil {
 		return nil, false, err
 	}
-	return []prompt.Option{prompt.WithRetroEvidence(evidence)}, true, nil
+	// The work and fix prompts list the files the retro may edit
+	// (§14.3), as the grant carries them for the scope check.
+	files, err := retroFilesTx(tx, taskID)
+	if err != nil {
+		return nil, false, err
+	}
+	return []prompt.Option{prompt.WithRetroEvidence(evidence), prompt.WithRetroFiles(files)}, true, nil
 }
 
 // retroEvidenceTx composes the evidence of a retro task (§14.2): a share

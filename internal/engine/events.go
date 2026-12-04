@@ -121,6 +121,8 @@ const (
 	evDispatchResumed         = "dispatch_resumed"           // a pause was lifted (§8.3): Origin the lifted pause's, Caller who asked; a plain log record, in no inbox, waking no turn
 	evRetroOffered            = "retro_offered"              // a closing plan found enough flagged tasks no retro has taken (§14.1): Plan the closing plan, Tasks the offered ids in the order they settled, Count the flagged tasks after the cursor, Reason one line per task — id, title, skills and flags. A judgment event: it lands in the inbox and wakes the foreman
 	evRetroLapsed             = "retro_lapsed"               // an offer no retro task was bound to lapsed at the next plan's close (§14.1): Plan the closing plan, Tasks the lapsed offer's; the cursor stays. A plain log record, waking no turn
+	evRetroApplied            = "retro_applied"              // a landed retro's texts were stored once its commit was published (§14.4): Commit the landed commit, RetroTexts each text changed with its old and new digest, Reason the keys. A plain log record, waking no turn
+	evRetroApplyFailed        = "retro_apply_failed"         // a landed retro's texts were not applied at its publication (§14.4) — one failed validation, or the landing carried none — and the store kept every text it had: Commit the landed commit, Reason why. A judgment event: it lands in the inbox and wakes the foreman
 )
 
 // eventPayload is the small JSON an event row carries: the fields the
@@ -211,10 +213,13 @@ type eventPayload struct {
 	Paths      []string `json:"paths,omitempty"`
 	// Ref is the published ref a conflict round merges (§7.1): the land
 	// target, or the waiting ref, its landing's squash conflicted on.
-	Ref   string  `json:"ref,omitempty"`
-	Agent int64   `json:"agent,omitempty"`
-	Score float64 `json:"score,omitempty"`
-	Pick  string  `json:"pick,omitempty"`
+	Ref string `json:"ref,omitempty"`
+	// RetroTexts are the texts a retro_applied event's application
+	// changed, each with its old and new digest (§14.4, §14.5).
+	RetroTexts []retroTextDigest `json:"retro_texts,omitempty"`
+	Agent      int64             `json:"agent,omitempty"`
+	Score      float64           `json:"score,omitempty"`
+	Pick       string            `json:"pick,omitempty"`
 	// Placement is how a review job's picked reviewer relates to its
 	// author (issue #126): cross_family, same_family, same_agent — or
 	// unknown when the author's family is not known. Computed at the

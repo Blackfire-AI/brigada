@@ -67,6 +67,9 @@ type landRecordJSON struct {
 	Predecessor string `json:"predecessor,omitempty"`
 	// Gate is the land_ready gate's evidence, nil when none ran.
 	Gate *landGateJSON `json:"gate,omitempty"`
+	// RetroTexts are, for a landed retro member, the listed files its
+	// squashed commit changed, read from that commit (§12.3, §14.4).
+	RetroTexts []engine.RetroText `json:"retro_texts,omitempty"`
 }
 
 // pushRecordJSON is a push phase's completion (§7.1): the landing
@@ -286,6 +289,7 @@ type landOutcome struct {
 	pushRejected bool
 	pushErr      string
 	predecessor  string
+	retroTexts   []engine.RetroText
 }
 
 func (o *landOutcome) record() landRecordJSON {
@@ -300,6 +304,7 @@ func (o *landOutcome) record() landRecordJSON {
 		ConflictRef:   o.conflictRef,
 		CheckLog:      o.checkLog,
 		Predecessor:   o.predecessor,
+		RetroTexts:    o.retroTexts,
 	}
 }
 
@@ -400,6 +405,13 @@ func (r *jobRun) landAttempt(ctx context.Context, dir string) (*landOutcome, err
 			o.conflictRef = onto
 		}
 		return o, nil
+	}
+	// A retro's texts ride its landing record, read from the squashed
+	// commit itself (§14.4).
+	if len(grant.RetroFiles) > 0 {
+		if o.retroTexts, err = r.retroTexts(ctx, dir, commit, grant.RetroFiles); err != nil {
+			return nil, err
+		}
 	}
 	failed, output, err := r.landCheck(ctx, dir, fmt.Sprintf("job-%d-check.log", grant.JobID), "")
 	if err != nil {

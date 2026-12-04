@@ -8,23 +8,19 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"strings"
 
 	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 )
 
-// Skill and role files (§5.9, §5.10) may carry a version header written by
-// brigada: an HTML comment, `<!-- brigada: version=… digest=… -->`. A role
-// file holds it as its first line; a SKILL.md keeps its frontmatter first
-// and holds it right after the closing `---`. The header is no part of the
-// text: every digest, and the text the engine stores, is over the whole
-// file except the header, so an edit to any other byte shows.
+// The role and skill files' header and frontmatter are read as the
+// engine's shared readers read them (engine.StripRoleHeader and kin), so
+// the runner reading a landed retro's commit sends the texts an import
+// would (§14.4).
 
 // headerRe matches a header at the start of its input, with its line end.
-var headerRe = regexp.MustCompile(`^<!--[ \t]*brigada:[^\n]*?-->[ \t]*(\r?\n)?`)
+var headerRe = engine.FileHeaderRe
 
 // maxHeaderBytes is the room a header may take on top of a text's bound.
 const maxHeaderBytes = 512
@@ -40,82 +36,11 @@ func textDigest(text string) string {
 }
 
 // stripRoleHeader drops a role file's first-line header.
-func stripRoleHeader(text string) string {
-	return headerRe.ReplaceAllString(text, "")
-}
+func stripRoleHeader(text string) string { return engine.StripRoleHeader(text) }
 
 // splitSkillFile splits a SKILL.md into its frontmatter lines and the
-// text without the header after the closing delimiter. The frontmatter
-// stays part of the text.
-func splitSkillFile(text string) (front []string, stripped string, err error) {
-	rest, ok := strings.CutPrefix(text, "---\n")
-	if !ok {
-		if rest, ok = strings.CutPrefix(text, "---\r\n"); !ok {
-			return nil, "", errors.New("must start with a `---` frontmatter line")
-		}
-	}
-	off := len(text) - len(rest)
-	for len(rest) > 0 {
-		line, tail, _ := strings.Cut(rest, "\n")
-		consumed := len(rest) - len(tail)
-		if strings.TrimRight(line, "\r") == "---" {
-			end := off + consumed
-			return front, text[:end] + headerRe.ReplaceAllString(text[end:], ""), nil
-		}
-		front = append(front, strings.TrimRight(line, "\r"))
-		off += consumed
-		rest = tail
-	}
-	return nil, "", errors.New("frontmatter is not closed by a `---` line")
-}
-
-// parseSkillFrontmatter reads name, description and the optional for; any
-// other key is refused.
-func parseSkillFrontmatter(lines []string) (name, desc, forRole string, err error) {
-	seen := map[string]bool{}
-	for _, l := range lines {
-		if strings.TrimSpace(l) == "" || strings.HasPrefix(strings.TrimSpace(l), "#") {
-			continue
-		}
-		if l[0] == ' ' || l[0] == '\t' {
-			return "", "", "", fmt.Errorf("frontmatter line %q: nested values are not supported", l)
-		}
-		k, v, ok := strings.Cut(l, ":")
-		if !ok {
-			return "", "", "", fmt.Errorf("frontmatter line %q: want `key: value`", l)
-		}
-		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
-		if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
-			v = v[1 : len(v)-1]
-		}
-		if seen[k] {
-			return "", "", "", fmt.Errorf("frontmatter key %q appears twice", k)
-		}
-		seen[k] = true
-		switch k {
-		case "name":
-			name = v
-		case "description":
-			desc = v
-		case "for":
-			forRole = v
-		default:
-			return "", "", "", fmt.Errorf("frontmatter key %q is not allowed; want name, description and optionally for", k)
-		}
-	}
-	if name == "" {
-		return "", "", "", errors.New("frontmatter has no name")
-	}
-	if desc == "" {
-		return "", "", "", errors.New("frontmatter has no description")
-	}
-	switch forRole {
-	case "", engine.SkillForWorker, engine.SkillForReviewer, engine.SkillForBoth:
-	default:
-		return "", "", "", fmt.Errorf("frontmatter for %q must be worker, reviewer or both", forRole)
-	}
-	return name, desc, forRole, nil
-}
+// text without the header after the closing delimiter.
+func splitSkillFile(text string) ([]string, string, error) { return engine.SplitSkillFile(text) }
 
 // resolveInRepo resolves rel under root through symlinks and requires the
 // result to stay inside the repository. Refusals start with label.
@@ -202,32 +127,23 @@ func readSkill(root, dirName, file, sdir string) (engine.Skill, error) {
 	if err != nil {
 		return engine.Skill{}, fmt.Errorf("%s: %w", file, err)
 	}
-	front, text, err := splitSkillFile(string(b))
+	s, err := engine.ParseSkillFile(dirName, string(b))
 	if err != nil {
 		return engine.Skill{}, fmt.Errorf("%s: %w", file, err)
-	}
-	name, desc, forRole, err := parseSkillFrontmatter(front)
-	if err != nil {
-		return engine.Skill{}, fmt.Errorf("%s: %w", file, err)
-	}
-	if name != dirName {
-		return engine.Skill{}, fmt.Errorf("%s: frontmatter name %q must equal the directory name %q", file, name, dirName)
-	}
-	if len(text) > engine.MaxSkillBytes {
-		return engine.Skill{}, fmt.Errorf("%s: skill %s is %d bytes, over the %d byte limit; shorten it (nothing is truncated)", file, name, len(text), engine.MaxSkillBytes)
 	}
 	tree, err := skillTreeDigest(sdir)
 	if err != nil {
 		return engine.Skill{}, fmt.Errorf("%s: %w", file, err)
 	}
-	return engine.Skill{Name: name, Description: desc, For: forRole, Text: text, Digest: textDigest(text), TreeDigest: tree}, nil
+	s.TreeDigest = tree
+	return s, nil
 }
 
 // skillTreeDigest hashes the regular files below dir: sorted slash paths,
 // each with its content, SKILL.md without its header. Symlinks are not
 // followed.
 func skillTreeDigest(dir string) (string, error) {
-	var rels []string
+	files := map[string]string{}
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -237,29 +153,18 @@ func skillTreeDigest(dir string) (string, error) {
 			if err != nil {
 				return err
 			}
-			rels = append(rels, filepath.ToSlash(rel))
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			files[filepath.ToSlash(rel)] = string(b)
 		}
 		return nil
 	})
 	if err != nil {
 		return "", err
 	}
-	sort.Strings(rels)
-	h := sha256.New()
-	for _, rel := range rels {
-		b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
-		if err != nil {
-			return "", err
-		}
-		text := string(b)
-		if rel == "SKILL.md" {
-			if _, text, err = splitSkillFile(text); err != nil {
-				return "", err
-			}
-		}
-		fmt.Fprintf(h, "%s\x00%d\x00%s\x00", rel, len(text), text)
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return engine.SkillTreeDigest(files)
 }
 
 // effectiveSkillsDir is the skills directory the client reads: the one

@@ -229,3 +229,55 @@ func TestLandBatchRetroPathCheck(t *testing.T) {
 		}
 	}
 }
+
+// TestLandBatchRetroTexts: a landed retro member's record carries the
+// texts its squashed commit changed, read from that commit (§12.3,
+// §14.4): a role file without its header, a skill as an import sends it
+// with its tree digest, and a SKILL.md the import's reading refuses with
+// the refusal; a plain member's record carries none.
+func TestLandBatchRetroTexts(t *testing.T) {
+	t.Parallel()
+	remote := newRemote(t)
+	listed := []string{"AGENTS.md", "kit/skills/*/SKILL.md"}
+	skill := "---\nname: y\ndescription: why it fails\n---\n<!-- brigada: version=1 digest=abc -->\nreproduce first\n"
+	a := batchMember(t, remote, 1, "main", nil, map[string]string{"a.txt": "a\n"})
+	b := batchMember(t, remote, 2, "main", nil, map[string]string{
+		"AGENTS.md":             "<!-- brigada: version=1 digest=abc -->\nrules\n",
+		"kit/skills/y/SKILL.md": skill,
+		"kit/skills/z/SKILL.md": "no frontmatter\n",
+	})
+	b.RetroFiles = listed
+	members := []engine.LandMember{a, b}
+	r, dir := batchRun(t, remote, engine.GateAuto, "", members...)
+
+	settled, errMsg, _ := batchLoop(r, dir)
+	if errMsg != "" {
+		t.Fatalf("the batch stopped: %s", errMsg)
+	}
+	wantOutcomes(t, settled, members, "1:landed", "2:landed")
+	if texts := settled[1].Record.RetroTexts; len(texts) != 0 {
+		t.Errorf("the plain member carries texts %+v, want none", texts)
+	}
+	byPath := map[string]engine.RetroText{}
+	for _, x := range settled[2].Record.RetroTexts {
+		byPath[x.Path] = x
+	}
+	if len(byPath) != 3 {
+		t.Fatalf("retro texts = %+v, want the three changed files", settled[2].Record.RetroTexts)
+	}
+	if x := byPath["AGENTS.md"]; x.Text != "rules\n" || x.Skill != nil || x.Error != "" {
+		t.Errorf("the role file = %+v, want its text without the header", x)
+	}
+	tree, err := engine.SkillTreeDigest(map[string]string{"SKILL.md": skill})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "---\nname: y\ndescription: why it fails\n---\nreproduce first\n"
+	if x := byPath["kit/skills/y/SKILL.md"]; x.Skill == nil || x.Skill.Name != "y" || x.Skill.Description != "why it fails" ||
+		x.Skill.Text != want || x.Skill.TreeDigest != tree || x.Skill.Digest == "" {
+		t.Errorf("the skill = %+v (%+v), want it as an import sends it", x, x.Skill)
+	}
+	if x := byPath["kit/skills/z/SKILL.md"]; x.Skill != nil || !strings.Contains(x.Error, "frontmatter") {
+		t.Errorf("the unreadable skill = %+v, want the import's refusal", x)
+	}
+}

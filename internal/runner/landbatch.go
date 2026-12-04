@@ -137,6 +137,9 @@ func (r *jobRun) reportLandProgress(ctx context.Context, entries ...any) {
 type landStackMember struct {
 	member engine.LandMember
 	commit string
+	// retroTexts are a retro member's texts, read from its commit
+	// (§14.4).
+	retroTexts []engine.RetroText
 }
 
 // landBatchAttempt is one attempt's result: the survivors a rejected
@@ -364,12 +367,20 @@ func (r *jobRun) landBatchAttempt(ctx context.Context, dir string, settled map[i
 		// attempt never leaves it to the job's error: it is landed, not
 		// parked (§7.1).
 		if sha := publishedSHA(onTarget[m.TaskID], m); sha != "" {
+			texts, err := r.memberRetroTexts(ctx, dir, sha, m)
+			if err != nil {
+				return nil, err
+			}
 			settled[m.TaskID] = landMemberJSON{TaskID: m.TaskID, Outcome: landMemberLanded,
-				Record: &landRecordJSON{TargetBranch: target, Commit: sha, CheckPassed: true, Pushed: "pushed"}}
+				Record: &landRecordJSON{TargetBranch: target, Commit: sha, CheckPassed: true, Pushed: "pushed", RetroTexts: texts}}
 			continue
 		}
 		if sha := publishedSHA(onWait[m.TaskID], m); sha != "" {
-			rec := &landRecordJSON{TargetBranch: target, Commit: sha, CheckPassed: true, Pushed: "waiting"}
+			texts, err := r.memberRetroTexts(ctx, dir, sha, m)
+			if err != nil {
+				return nil, err
+			}
+			rec := &landRecordJSON{TargetBranch: target, Commit: sha, CheckPassed: true, Pushed: "waiting", RetroTexts: texts}
 			if grant.GatePush == engine.GateNever {
 				rec.Pushed, rec.PushCmd = "local", landPushCmd(target)
 			}
@@ -485,7 +496,11 @@ func (r *jobRun) landBatchAttempt(ctx context.Context, dir string, settled map[i
 			r.landResetTo(ctx, dir, last)
 			continue
 		}
-		res.survivors = append(res.survivors, landStackMember{member: m, commit: commit})
+		texts, err := r.memberRetroTexts(ctx, dir, commit, m)
+		if err != nil {
+			return nil, err
+		}
+		res.survivors = append(res.survivors, landStackMember{member: m, commit: commit, retroTexts: texts})
 		last = commit
 	}
 	if len(res.survivors) == 0 {
@@ -541,7 +556,7 @@ func (r *jobRun) landBatchAttempt(ctx context.Context, dir string, settled map[i
 		r.landPub = pub
 	}
 	for _, s := range res.survivors {
-		rec := &landRecordJSON{TargetBranch: target, Commit: s.commit, CheckPassed: true}
+		rec := &landRecordJSON{TargetBranch: target, Commit: s.commit, CheckPassed: true, RetroTexts: s.retroTexts}
 		switch grant.GatePush {
 		case engine.GateAsk:
 			rec.Pushed = "waiting"
