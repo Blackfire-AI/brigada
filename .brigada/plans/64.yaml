@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 64
-title: "land_check project setting: let a project skip the land job's check rerun"
+title: "Retro: turn the record of troubled tasks into instruction and skill changes (#295)"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-10-28T14:58:37.930806Z
-updated: 2026-10-28T18:31:45.724858Z
+state: reviewing
+created: 2026-12-04T08:24:23.290384149Z
+updated: 2026-12-04T08:24:23.290384149Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -15,13 +15,148 @@ updated: 2026-10-28T18:31:45.724858Z
 # session of the dep's author.
 # States are the engine's (§6.1), rounds the fix and review rounds
 # spent (§7), question the worker's open question (§3), when it has one.
+# Optional tier (light, standard, heavy) and effort (low, medium, high, max)
+# describe the model needed and how hard it should think (§6.1);
+# review_tier and review_effort do the same for its reviews (§7, §8); caps
+# override the task's fix_rounds, review_rounds and restart budgets (§6.1);
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1).
 tasks:
-  - id: 210
-    name: ""
-    title: "land_check project setting: let a project skip the land job's check rerun"
+  - id: 358
+    name: "store"
+    title: "#295 part 1: retro store — migrations and retro-sourced role/skill rows"
     class: "implement"
     deps: []
     base: ""
-    state: cancelled
-    branch: "brigada/task-210"
+    effort: medium
+    skills: ["schema-migration"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 359
+    name: "setting"
+    title: "#295 part 1b: retro_min_tasks project setting"
+    class: "implement"
+    deps: []
+    base: ""
+    effort: low
+    skills: ["config-setting"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 360
+    name: "selection"
+    title: "#295 part 2: engine retro selection — flags, the offer, the cursor"
+    class: "implement"
+    deps: ["store", "setting"]
+    base: ""
+    tier: heavy
+    effort: medium
+    wait_landed: true
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 361
+    name: "retro-task"
+    title: "#295 part 3a: the retro task — plan_create, refusals, outcomes"
+    class: "implement"
+    deps: ["selection"]
+    base: "selection"
+    continue: "selection"
+    tier: heavy
+    effort: medium
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 362
+    name: "recover"
+    title: "#295 part 3b: retro mark in the plan file, recover, retiring a retro that changed nothing"
+    class: "implement"
+    deps: ["retro-task"]
+    base: "retro-task"
+    continue: "retro-task"
+    tier: heavy
+    effort: medium
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 363
+    name: "prompts"
+    title: "#295 part 4: retro prompts — evidence block and work/fix/review templates"
+    class: "implement"
+    deps: ["recover"]
+    base: "recover"
+    tier: heavy
+    effort: medium
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 364
+    name: "runner-scope"
+    title: "#295 part 5a: retro capability, lease rule, listed files, scope and land path checks"
+    class: "implement"
+    deps: ["recover"]
+    base: "recover"
+    tier: heavy
+    effort: medium
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 365
+    name: "apply"
+    title: "#295 part 5b: retro texts in the completion and application at publication"
+    class: "implement"
+    deps: ["prompts", "runner-scope"]
+    base: ""
+    tier: heavy
+    effort: medium
+    wait_landed: true
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 366
+    name: "import"
+    title: "#295 part 6: client import — digest and ancestry rule, behind retro"
+    class: "implement"
+    deps: ["store"]
+    base: "store"
+    effort: medium
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 367
+    name: "surfaces"
+    title: "#295 part 7a: retro in status, history and the plan-done notification"
+    class: "implement"
+    deps: ["apply", "import"]
+    base: ""
+    effort: medium
+    skills: ["surface-parity"]
+    wait_landed: true
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 368
+    name: "texts"
+    title: "#295 part 7b: foreman.md defaults version, GUIDE, CHANGELOG, COMPATIBILITY"
+    class: "implement"
+    deps: ["surfaces"]
+    base: "surfaces"
+    effort: medium
+    skills: ["docs-change"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 369
+    name: "e2e"
+    title: "#295 part 8: retro end-to-end test, close §14 (Closes #295)"
+    class: "implement"
+    deps: ["texts"]
+    base: "texts"
+    tier: heavy
+    effort: medium
+    state: pending
+    branch: ""
     rounds: 0
