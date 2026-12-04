@@ -166,7 +166,8 @@ func (e *Engine) ImportSkills(ctx context.Context, repoURL string, skills []Skil
 		return nil, err
 	}
 	err = e.store.Update(ctx, func(tx *sql.Tx) error {
-		return e.importSkillsTx(tx, repoURL, in, names)
+		_, _, err := e.importSkillsTx(tx, repoURL, in, names, nil)
+		return err
 	})
 	if err != nil {
 		if errors.Is(err, ErrInvalidSetting) {
@@ -180,41 +181,91 @@ func (e *Engine) ImportSkills(ctx context.Context, repoURL string, skills []Skil
 // importSkillsTx is ImportSkills' store step inside one transaction, with
 // the skills already validated (validateSkills fills their defaults), so
 // the whole-project import (ImportProject) shares the transaction the
-// skills write rides and rolls back with it.
-func (e *Engine) importSkillsTx(tx *sql.Tx, repoURL string, in []Skill, names []string) error {
+// skills write rides and rolls back with it. A skill whose stored text a
+// landed retro wrote follows §14.4 (RetroPrecedence, with ancestors the
+// client's answer on the retro's commit): unchanged, it keeps the retro
+// text and source and takes the file's tree digest; behind, it keeps the
+// stored row whole and is returned in behind; an edit applies and is
+// returned in applied, naming the retro text it replaces. A skill a
+// retro added (no replaced digest) that the import lacks is behind the
+// retro when the working copy lacks its commit, and stays as stored;
+// with the commit present its file was deleted or the retro reverted,
+// and it goes as any skill missing from an import does.
+func (e *Engine) importSkillsTx(tx *sql.Tx, repoURL string, in []Skill, names []string, ancestors RetroAncestors) (applied []ConfigChange, behind []RetroBehindItem, err error) {
 	now := e.cfg.Now()
 	if _, err := e.sweepTx(tx, now); err != nil {
-		return err
+		return nil, nil, err
 	}
 	var project int64
-	err := lookupProjectTx(tx, repoURL, "id", &project)
+	err = lookupProjectTx(tx, repoURL, "id", &project)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		project, err = createProjectTx(tx, repoURL, setupDefaultBranch, "", "", now)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 	case err != nil:
-		return fmt.Errorf("read the project of %s: %w", RedactRepoURL(repoURL), err)
+		return nil, nil, fmt.Errorf("read the project of %s: %w", RedactRepoURL(repoURL), err)
 	}
 	if err := activeProjectTx(tx, project); err != nil {
-		return err
+		return nil, nil, err
+	}
+	prev, err := projectSkillsTx(tx, project)
+	if err != nil {
+		return nil, nil, err
 	}
 	if _, err := tx.Exec("DELETE FROM skills WHERE project_id = ?", project); err != nil {
-		return fmt.Errorf("replace the skills of project %d: %w", project, err)
+		return nil, nil, fmt.Errorf("replace the skills of project %d: %w", project, err)
 	}
 	for _, s := range in {
-		if _, err := tx.Exec(`INSERT INTO skills (project_id, name, description, for_role, text, digest, tree_digest)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`, project, s.Name, s.Description, s.For, s.Text, s.Digest, s.TreeDigest); err != nil {
-			return fmt.Errorf("import skill %s of project %d: %w", s.Name, project, err)
+		row := s
+		row.Source, row.RetroCommit, row.ReplacedDigest = SourceImported, "", ""
+		if p, ok := prev[s.Name]; ok && p.Source == SourceRetro {
+			switch RetroPrecedence(p.Digest, p.ReplacedDigest, s.Digest, ancestors.Has(p.RetroCommit)) {
+			case RetroUnchanged:
+				row = p
+				row.TreeDigest = s.TreeDigest
+			case RetroBehind:
+				row = p
+				behind = append(behind, RetroBehindItem{Key: "skill." + s.Name, Commit: p.RetroCommit})
+			default:
+				applied = append(applied, ConfigChange{Key: "skill." + s.Name, Old: retroReplacedLine(p.RetroCommit, p.Text), New: instructionsSummary(s.Text)})
+			}
 		}
+		if _, err := tx.Exec(`INSERT INTO skills (project_id, name, description, for_role, text, digest, tree_digest, source, retro_commit, replaced_digest)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, project, row.Name, row.Description, row.For, row.Text, row.Digest, row.TreeDigest,
+			row.Source, row.RetroCommit, row.ReplacedDigest); err != nil {
+			return nil, nil, fmt.Errorf("import skill %s of project %d: %w", s.Name, project, err)
+		}
+	}
+	inFile := make(map[string]bool, len(in))
+	for _, s := range in {
+		inFile[s.Name] = true
+	}
+	kept := make([]Skill, 0, len(prev))
+	for _, p := range prev {
+		kept = append(kept, p)
+	}
+	sortSkills(kept)
+	for _, p := range kept {
+		if inFile[p.Name] || p.Source != SourceRetro || p.ReplacedDigest != "" || ancestors.Has(p.RetroCommit) {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT INTO skills (project_id, name, description, for_role, text, digest, tree_digest, source, retro_commit, replaced_digest)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, project, p.Name, p.Description, p.For, p.Text, p.Digest, p.TreeDigest,
+			p.Source, p.RetroCommit, p.ReplacedDigest); err != nil {
+			return nil, nil, fmt.Errorf("keep skill %s of project %d: %w", p.Name, project, err)
+		}
+		behind = append(behind, RetroBehindItem{Key: "skill." + p.Name, Commit: p.RetroCommit})
 	}
 	reason := "skills: none (imported)"
 	if len(names) > 0 {
 		reason = fmt.Sprintf("skills: %s (imported)", strings.Join(names, ","))
 	}
-	_, err = appendEventTx(tx, evProjectSettingSet, project, 0, 0, eventPayload{Reason: reason}, now)
-	return err
+	if _, err = appendEventTx(tx, evProjectSettingSet, project, 0, 0, eventPayload{Reason: reason}, now); err != nil {
+		return nil, nil, err
+	}
+	return applied, behind, nil
 }
 
 // Skills lists the repo's project's imported skills by name. A repo with

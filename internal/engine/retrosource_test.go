@@ -107,10 +107,21 @@ func TestRetroSourceRoundTrip(t *testing.T) {
 	if ri.Source != SourceLocal || ri.RetroCommit != "" || ri.ReplacedDigest != "" || ri.Provenance != SourceLocal {
 		t.Errorf("reviewer after a local set = %+v, want local with no retro commit", ri)
 	}
-	// An import replaces the retro skills with imported ones.
-	for _, s := range e.importSkills(Skill{Name: "bugfix", Text: "reproduce first"}) {
-		if s.Source != SourceImported || s.RetroCommit != "" || s.ReplacedDigest != "" {
-			t.Errorf("skill after an import = %+v, want imported", s)
+	// An import of an edited file replaces the retro skill it names with
+	// an imported one. (A file still holding the text the retro replaced
+	// would be behind it and keep the retro's, §14.4.) The skill the
+	// retro added, which this import lacks with no word on the retro's
+	// commit, is behind the retro and stays as stored (§14.4).
+	for _, s := range e.importSkills(Skill{Name: "bugfix", Text: "reproduce first, step by step"}) {
+		switch s.Name {
+		case "triage":
+			if s.Source != SourceRetro || s.RetroCommit != "c0ffee1234567890" {
+				t.Errorf("the retro's added skill after an import lacking it = %+v, want it kept", s)
+			}
+		default:
+			if s.Source != SourceImported || s.RetroCommit != "" || s.ReplacedDigest != "" {
+				t.Errorf("skill after an import = %+v, want imported", s)
+			}
 		}
 	}
 }

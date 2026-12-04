@@ -471,3 +471,32 @@ func TestStatusSectionsRetroSource(t *testing.T) {
 		t.Errorf("RetroSource of a local row = %q, want none", got)
 	}
 }
+
+// TestStatusSectionsBehindRetro: a role file or skill behind a landed
+// retro shows `behind retro <commit>` in place of `changed since import`
+// (§14.4), the commit cut as in `(retro <commit>)`.
+func TestStatusSectionsBehindRetro(t *testing.T) {
+	changed := true
+	st := Status{
+		RoleInstructions: []engine.StatusRoleInstructions{
+			{ProjectID: 1, Role: "reviewer", State: "file", Source: engine.SourceRetro, RetroCommit: "c0ffee1234567890", Bytes: 9, Digest: "d1", BehindRetro: true},
+			{ProjectID: 1, Role: "foreman", State: "file", Source: engine.SourceRetro, RetroCommit: "c0ffee1234567890", Bytes: 9, Digest: "d2", ChangedSinceImport: &changed},
+		},
+		Skills: []engine.StatusSkill{
+			{ProjectID: 1, Name: "bugfix", Description: "fix a bug", Digest: "d3", Source: engine.SourceRetro, RetroCommit: "c0ffee1234567890", BehindRetro: true},
+		},
+	}
+	out := StatusSections(st)
+	for _, want := range []string{
+		"reviewer instructions (project #1): file, 9 bytes, sha256 d1 (retro c0ffee123456), behind retro c0ffee123456",
+		"foreman instructions (project #1): file, 9 bytes, sha256 d2 (retro c0ffee123456), changed since import true",
+		"skill bugfix (project #1): fix a bug, sha256 d3, used 0 times (retro c0ffee123456), behind retro c0ffee123456",
+	} {
+		if !strings.Contains(out, want+"\n") && !strings.HasSuffix(out, want) {
+			t.Errorf("status lacks the line %q:\n%s", want, out)
+		}
+	}
+	if strings.Count(out, "changed since import") != 1 {
+		t.Errorf("status = %q, want changed since import on the foreman alone", out)
+	}
+}

@@ -134,10 +134,17 @@ type StatusRoleInstructions struct {
 	Digest        string `json:"digest,omitempty"`
 	GeneratedFrom string `json:"generated_from,omitempty"`
 	// RetroCommit is the landed commit of the retro that stored the
-	// text, set when Source is retro (§14.4, §14.5).
-	RetroCommit        string `json:"retro_commit,omitempty"`
-	Edited             *bool  `json:"edited"`
+	// text, set when Source is retro (§14.4, §14.5), and ReplacedDigest
+	// the digest of the text it replaced.
+	RetroCommit    string `json:"retro_commit,omitempty"`
+	ReplacedDigest string `json:"replaced_digest,omitempty"`
+	Edited         *bool  `json:"edited"`
+	// ChangedSinceImport compares the client's current file digest with
+	// the stored text's; BehindRetro stands in for it on a file still
+	// holding the text a retro replaced, in a working copy without the
+	// retro's commit (§14.4).
 	ChangedSinceImport *bool  `json:"changed_since_import"`
+	BehindRetro        bool   `json:"behind_retro,omitempty"`
 	Text               string `json:"text,omitempty"`
 }
 
@@ -149,12 +156,16 @@ type StatusSkill struct {
 	TimesUsed   int    `json:"times_used"`
 	TreeDigest  string `json:"tree_digest,omitempty"`
 	// Source is imported, or retro for a text a landed retro stored,
-	// with RetroCommit its landed commit (§14.4, §14.5).
-	Source      string `json:"source,omitempty"`
-	RetroCommit string `json:"retro_commit,omitempty"`
+	// with RetroCommit its landed commit and ReplacedDigest the digest of
+	// the text it replaced, '' for a skill it added (§14.4, §14.5).
+	Source         string `json:"source,omitempty"`
+	RetroCommit    string `json:"retro_commit,omitempty"`
+	ReplacedDigest string `json:"replaced_digest,omitempty"`
 	// ChangedSinceImport compares the client's current file and tree
 	// digests with the imported ones; nil when the client sent none.
+	// BehindRetro stands in for it as for a role (§14.4).
 	ChangedSinceImport *bool `json:"changed_since_import"`
+	BehindRetro        bool  `json:"behind_retro,omitempty"`
 }
 
 func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleInstructions, []StatusSkill, error) {
@@ -202,7 +213,7 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 			// of the text.
 			if ri.State != RoleStateNotConfigured {
 				s.Source, s.Bytes, s.Digest = ri.Source, ri.Bytes, ri.Digest
-				s.RetroCommit = ri.RetroCommit
+				s.RetroCommit, s.ReplacedDigest = ri.RetroCommit, ri.ReplacedDigest
 			}
 			if ri.Source == SourceGenerated {
 				// A seeded row names the defaults version it was recorded
@@ -219,7 +230,7 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 			}
 			roles = append(roles, s)
 		}
-		sr, err := tx.Query(`SELECT s.name, s.description, s.digest, s.tree_digest, s.source, s.retro_commit,
+		sr, err := tx.Query(`SELECT s.name, s.description, s.digest, s.tree_digest, s.source, s.retro_commit, s.replaced_digest,
    (SELECT count(*) FROM tasks t JOIN plans p ON p.id = t.plan_id
     WHERE p.project_id = s.project_id AND t.skills != '' AND EXISTS
     (SELECT 1 FROM json_each(t.skills) j WHERE json_extract(j.value, '$.name') = s.name))
@@ -229,7 +240,7 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 		}
 		for sr.Next() {
 			s := StatusSkill{ProjectID: p.id}
-			if err := sr.Scan(&s.Name, &s.Description, &s.Digest, &s.TreeDigest, &s.Source, &s.RetroCommit, &s.TimesUsed); err != nil {
+			if err := sr.Scan(&s.Name, &s.Description, &s.Digest, &s.TreeDigest, &s.Source, &s.RetroCommit, &s.ReplacedDigest, &s.TimesUsed); err != nil {
 				sr.Close()
 				return nil, nil, err
 			}

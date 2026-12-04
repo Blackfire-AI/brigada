@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/lifecycle"
 	"github.com/Blackfire-AI/brigada/internal/store"
 )
@@ -362,5 +365,188 @@ func TestProjectShowRetroSource(t *testing.T) {
 	}
 	if l := lineWith(show, "skill bugfix:"); !strings.Contains(l, " (retro c0ffee123456)") {
 		t.Errorf("skill line = %q, want (retro c0ffee123456)\n%s", l, show)
+	}
+}
+
+// TestProjectImportBehindRetro: §14.4's precedence at the client. A
+// working copy without a landed retro's commit, whose files still hold
+// the texts the retro replaced and which lacks the skill the retro
+// added, is behind it: the import says `behind retro <commit>` per file
+// and keeps the stored texts, the worker's instructions setting naming
+// the retro's worker text, and status and `project show` say the same
+// in place of changed since import. Once the commit is pulled the files
+// are unchanged and the retro texts stay; reverting the retro and
+// importing restores the old texts and removes the added skill.
+func TestProjectImportBehindRetro(t *testing.T) {
+	ctx, state := startSettingsEngine(t)
+	write := importRepo(t)
+	run1 := func(args ...string) (int, string, string) { return runWithStdin(t, ctx, state, "", args) }
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	importOut := func() string {
+		t.Helper()
+		code, out, stderr := run1("project", "import", "--yes")
+		if code != 0 {
+			t.Fatalf("import = %d %q %q", code, out, stderr)
+		}
+		return out
+	}
+	settingLine := func(text string) string {
+		return fmt.Sprintf("instructions=%d bytes, sha256 %s (imported ", len(text), textDigest(text)[:12])
+	}
+
+	write(projectFile("instructions:\n  reviewer: rev.md\n  worker: work.md\n"))
+	writeRepoFile(t, "rev.md", "review rules\n")
+	writeRepoFile(t, "work.md", "work rules\n")
+	writeRepoFile(t, ".brigada/skills/bugfix/SKILL.md", "---\nname: bugfix\ndescription: fix a bug\n---\nreproduce first\n")
+	git("add", "-A")
+	git("commit", "-q", "-m", "base")
+	importOut()
+
+	// The retro's commit, on a branch this working copy has not merged:
+	// it changes the two role files and bugfix and adds triage.
+	git("checkout", "-q", "-b", "retro")
+	writeRepoFile(t, "rev.md", "review rules\nname the failing case\n")
+	writeRepoFile(t, "work.md", "work rules\nrun the package's tests\n")
+	writeRepoFile(t, ".brigada/skills/bugfix/SKILL.md", "---\nname: bugfix\ndescription: fix a bug\n---\nreproduce first, then fix\n")
+	writeRepoFile(t, ".brigada/skills/triage/SKILL.md", "---\nname: triage\ndescription: sort a report\n---\nread the log first\n")
+	git("add", "-A")
+	git("commit", "-q", "-m", "retro")
+	commit := git("rev-parse", "HEAD")
+	revText, err := readRoleFile(".", "reviewer", "rev.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workText, err := readRoleFile(".", "worker", "work.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := readSkills(".", ".brigada/skills")
+	if err != nil || len(read) != 2 {
+		t.Fatalf("read the retro's skills: %v %+v", err, read)
+	}
+	skills := map[string]engine.Skill{}
+	for _, sk := range read {
+		skills[sk.Name] = sk
+	}
+	git("checkout", "-q", "-")
+
+	// Stand in for the retro's application, which a later change builds:
+	// the store holds the retro's texts with the digests they replaced.
+	st, err := store.Open(context.Background(), lifecycle.PathsOf(state).Store)
+	if err != nil {
+		t.Fatalf("open the store: %v", err)
+	}
+	err = st.Update(context.Background(), func(tx *sql.Tx) error {
+		for role, text := range map[string]string{"reviewer": revText, "worker": workText} {
+			if _, err := tx.Exec(`UPDATE role_instructions SET replaced_digest = digest, text = ?, digest = ?, source = 'retro', settings_version = '', retro_commit = ? WHERE role = ?`,
+				text, textDigest(text), commit, role); err != nil {
+				return err
+			}
+		}
+		fix := skills["bugfix"]
+		if _, err := tx.Exec(`UPDATE skills SET replaced_digest = digest, text = ?, digest = ?, tree_digest = ?, source = 'retro', retro_commit = ? WHERE name = 'bugfix'`,
+			fix.Text, fix.Digest, fix.TreeDigest, commit); err != nil {
+			return err
+		}
+		tri := skills["triage"]
+		if tri.For == "" {
+			tri.For = engine.SkillForBoth
+		}
+		_, err := tx.Exec(`INSERT INTO skills (project_id, name, description, for_role, text, digest, tree_digest, source, retro_commit, replaced_digest)
+			SELECT project_id, 'triage', ?, ?, ?, ?, ?, 'retro', ?, '' FROM skills WHERE name = 'bugfix'`,
+			tri.Description, tri.For, tri.Text, tri.Digest, tri.TreeDigest, commit)
+		return err
+	})
+	st.Close()
+	if err != nil {
+		t.Fatalf("store the retro's texts: %v", err)
+	}
+	short := commit[:12]
+
+	// Behind: the import keeps the retro's texts and says so per file.
+	out := importOut()
+	for _, want := range []string{
+		"  instructions.reviewer: behind retro " + short + ";",
+		"  instructions.worker: behind retro " + short + ";",
+		"  skill.bugfix: behind retro " + short + ";",
+		"  skill.triage: behind retro " + short + ";",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("import output lacks %q:\n%s", want, out)
+		}
+	}
+	_, show, _ := run1("project", "show")
+	for _, prefix := range []string{"instructions.reviewer:", "instructions.worker:", "skill bugfix:", "skill triage:"} {
+		if l := lineWith(show, prefix); !strings.Contains(l, " (retro "+short+")") || !strings.HasSuffix(l, ", behind retro "+short) {
+			t.Errorf("%s line = %q, want the retro text kept and behind retro\n%s", prefix, l, show)
+		}
+	}
+	if strings.Contains(show, "removed since the last import") {
+		t.Errorf("project show calls the retro's added skill removed:\n%s", show)
+	}
+	// The worker's text is the instructions setting (§5.9): it names the
+	// retro's worker text, the one in effect, not the file's.
+	if l := lineWith(show, "instructions="); !strings.HasPrefix(l, settingLine(workText)) {
+		t.Errorf("instructions setting = %q, want %q…\n%s", l, settingLine(workText), show)
+	}
+	_, status, _ := run1("status")
+	for _, want := range []string{
+		"instructions.reviewer rev.md: behind retro " + short,
+		"instructions.worker work.md: behind retro " + short,
+		"skill bugfix: behind retro " + short,
+		"skill triage: behind retro " + short,
+	} {
+		if lineWith(status, want) == "" {
+			t.Errorf("status lacks %q:\n%s", want, status)
+		}
+	}
+	if strings.Contains(status, "changed since the last import") || strings.Contains(status, "removed since the last import") {
+		t.Errorf("status flags a file behind a retro as changed or removed:\n%s", status)
+	}
+
+	// Pulled: the files hold the retro's texts, which stay.
+	git("merge", "-q", "--ff-only", "retro")
+	out = importOut()
+	if strings.Contains(out, "behind retro") || strings.Contains(out, "retro "+short+" ") {
+		t.Errorf("an import of the pulled retro = %q, want the files unchanged", out)
+	}
+	_, show, _ = run1("project", "show")
+	for _, prefix := range []string{"instructions.reviewer:", "instructions.worker:", "skill triage:"} {
+		if l := lineWith(show, prefix); !strings.Contains(l, " (retro "+short+")") || strings.Contains(l, "behind") {
+			t.Errorf("%s line after the pull = %q, want the retro text, not behind", prefix, l)
+		}
+	}
+
+	// Undo: the reverted files hold the replaced texts in a working copy
+	// that has the retro's commit, so they are edits and apply, and the
+	// added skill, gone with the commit present, is removed.
+	git("revert", "--no-edit", "HEAD")
+	out = importOut()
+	for _, want := range []string{"  instructions.reviewer: retro " + short + " ", "  instructions.worker: retro " + short + " ", "  skill.bugfix: retro " + short + " "} {
+		if !strings.Contains(out, want) {
+			t.Errorf("import after the revert lacks %q:\n%s", want, out)
+		}
+	}
+	_, show, _ = run1("project", "show")
+	for prefix, text := range map[string]string{"instructions.reviewer:": "review rules\n", "instructions.worker:": "work rules\n"} {
+		if l := lineWith(show, prefix); strings.Contains(l, "retro") || !strings.Contains(l, "sha256 "+textDigest(text)) {
+			t.Errorf("%s line after the revert = %q, want the old text imported", prefix, l)
+		}
+	}
+	if l := lineWith(show, "skill bugfix:"); strings.Contains(l, "retro") {
+		t.Errorf("skill line after the revert = %q, want imported", l)
+	}
+	if l := lineWith(show, "skill triage:"); l != "" {
+		t.Errorf("the retro's added skill after the revert = %q, want it removed", l)
+	}
+	if l := lineWith(show, "instructions="); !strings.HasPrefix(l, settingLine("work rules\n")) {
+		t.Errorf("instructions setting after the revert = %q, want %q…", l, settingLine("work rules\n"))
 	}
 }

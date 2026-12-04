@@ -515,7 +515,14 @@ func runProjectImportWarn(ctx context.Context, args []string, stdout, stderr io.
 	if code != 0 {
 		return code
 	}
-	res, err := client.ImportProjectConfigFull(ctx, repo, content, instructions, roles, skills, yes)
+	// A role text or skill a landed retro stored is kept against a file
+	// that still holds the text it replaced in a working copy without its
+	// commit (§14.4): the client asks git, the engine compares digests.
+	var ancestors engine.RetroAncestors
+	if root, err := gitRoot(filepath.Dir(file)); err == nil {
+		ancestors = retroAncestors(ctx, client, repo, root)
+	}
+	res, err := client.ImportProjectConfigRetro(ctx, repo, content, instructions, roles, skills, yes, ancestors)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -532,13 +539,16 @@ func runProjectImportWarn(ctx context.Context, args []string, stdout, stderr io.
 			fmt.Fprintln(stdout, "not imported; nothing changed (--yes accepts the replacement)")
 			return 1
 		}
-		if res, err = client.ImportProjectConfigFull(ctx, repo, content, instructions, roles, skills, true); err != nil {
+		if res, err = client.ImportProjectConfigRetro(ctx, repo, content, instructions, roles, skills, true, ancestors); err != nil {
 			return fail(stderr, err)
 		}
 	}
 	fmt.Fprintf(stdout, "imported %s (hash %s)\n", engine.ProjectConfigPath, shortHash(res.Hash))
 	for _, c := range res.Applied {
 		fmt.Fprintf(stdout, "  %s: %s -> %s\n", c.Key, c.Old, c.New)
+	}
+	for _, b := range res.Behind {
+		fmt.Fprintf(stdout, "  %s: %s; the working copy lacks its commit, the stored text stays\n", b.Key, api.BehindRetro(b.Commit))
 	}
 	for _, c := range res.Conflicts {
 		if strings.HasPrefix(c.Key, "instructions.") {
@@ -575,7 +585,7 @@ func reportGuidanceChanges(ctx context.Context, client *api.Client, root string,
 	if err != nil || project == 0 || (len(cfg.RoleFiles) == 0 && effectiveSkillsDir(root, cfg) == "") {
 		return
 	}
-	st, err := client.StatusWithFileDigests(ctx, project, currentFileDigests(root, cfg))
+	st, err := guidanceStatus(ctx, client, root, project, currentFileDigests(root, cfg))
 	if err != nil {
 		return
 	}

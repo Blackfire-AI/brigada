@@ -246,20 +246,37 @@ func StatusSections(st Status) string {
 		if in.Edited != nil {
 			line += fmt.Sprintf(", edited %t", *in.Edited)
 		}
-		if in.ChangedSinceImport != nil {
-			line += fmt.Sprintf(", changed since import %t", *in.ChangedSinceImport)
-		}
+		line += importComparison(in.BehindRetro, in.RetroCommit, in.ChangedSinceImport)
 		lines = append(lines, line)
 	}
 	for _, skill := range st.Skills {
 		line := fmt.Sprintf("skill %s (project #%d): %s, sha256 %s, used %d times", skill.Name, skill.ProjectID, skill.Description, skill.Digest, skill.TimesUsed)
 		line += RetroSource(skill.Source, skill.RetroCommit)
-		if skill.ChangedSinceImport != nil {
-			line += fmt.Sprintf(", changed since import %t", *skill.ChangedSinceImport)
-		}
+		line += importComparison(skill.BehindRetro, skill.RetroCommit, skill.ChangedSinceImport)
 		lines = append(lines, line)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// importComparison renders how a role file or skill compares with its
+// stored text: ", behind retro <commit>" for a file behind a landed
+// retro (§14.4), in place of ", changed since import <bool>"; "" when
+// the client sent no digest.
+func importComparison(behind bool, commit string, changed *bool) string {
+	switch {
+	case behind:
+		return ", " + BehindRetro(commit)
+	case changed != nil:
+		return fmt.Sprintf(", changed since import %t", *changed)
+	}
+	return ""
+}
+
+// BehindRetro words a role file or skill behind a landed retro (§14.4),
+// "behind retro <commit>", the commit cut to 12 characters as in
+// "(retro <commit>)".
+func BehindRetro(commit string) string {
+	return "behind retro " + shortVersion(commit)
 }
 
 // HeldWait words why one held job waits (§8.1): a runner slot, a free

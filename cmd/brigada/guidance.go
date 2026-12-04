@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 
 	"github.com/Blackfire-AI/brigada/internal/api"
@@ -36,12 +38,75 @@ func localProjectFile() (string, engine.ProjectConfig, bool) {
 	return root, cfg, true
 }
 
+// commitName is what a stored retro commit must look like before the
+// client hands it to git: hex, never an option or a revision expression.
+var commitName = regexp.MustCompile(`^[0-9a-fA-F]{4,64}$`)
+
+// gitHasCommit reports whether the working copy at root has commit among
+// HEAD's ancestors (§14.4). A commit git cannot find, or any other
+// failure, counts as absent.
+func gitHasCommit(root, commit string) bool {
+	if !commitName.MatchString(commit) {
+		return false
+	}
+	return exec.Command("git", "-C", root, "merge-base", "--is-ancestor", commit, "HEAD").Run() == nil
+}
+
+// retroAncestors asks git, for every retro commit the project's stored
+// role texts and skills name, whether the working copy at root has it
+// (§14.4). Nil when the engine has no such project or cannot say, so
+// every commit counts as absent and an import never undoes a retro.
+func retroAncestors(ctx context.Context, client *api.Client, repo, root string) engine.RetroAncestors {
+	got, err := client.ProjectSettings(ctx, repo)
+	if err != nil || got.ProjectID == 0 {
+		return nil
+	}
+	st, err := client.StatusWithFileDigests(ctx, got.ProjectID, api.FileDigests{})
+	if err != nil {
+		return nil
+	}
+	out := engine.RetroAncestors{}
+	ask := func(project int64, source, commit string) {
+		if project != got.ProjectID || source != engine.SourceRetro {
+			return
+		}
+		if _, ok := out[commit]; !ok {
+			out[commit] = gitHasCommit(root, commit)
+		}
+	}
+	for _, r := range st.RoleInstructions {
+		ask(r.ProjectID, r.Source, r.RetroCommit)
+	}
+	for _, s := range st.Skills {
+		ask(s.ProjectID, s.Source, s.RetroCommit)
+	}
+	return out
+}
+
+// guidanceStatus is the project's status with the working copy's file
+// digests (§5.9, §5.10) and §14.4's precedence applied: a file behind a
+// landed retro shows `behind retro <commit>` in place of changed since
+// import, git answering for the retro's commit in the working copy at
+// root.
+func guidanceStatus(ctx context.Context, client *api.Client, root string, project int64, d api.FileDigests) (api.Status, error) {
+	st, err := client.StatusWithFileDigests(ctx, project, d)
+	if err != nil {
+		return st, err
+	}
+	engine.MarkBehindRetro(st.RoleInstructions, st.Skills, project, d.Roles, d.Skills, func(commit string) bool {
+		return root != "" && gitHasCommit(root, commit)
+	})
+	return st, nil
+}
+
 // skillDelta compares the skills on disk with the imported ones: the names
 // added to the skills directory and removed from it since the import —
 // the named skills_dir, or the default when the file names none and it
 // exists. A changed skill is the engine's comparison of digests, not
 // this one. ok is false when the directory cannot be read, so nothing is
-// called removed by mistake.
+// called removed by mistake. A skill a retro added that the working copy
+// lacks without the retro's commit is behind the retro, not removed
+// (§14.4).
 func skillDelta(st api.Status, project int64, cfg engine.ProjectConfig, root string) (added, removed []string, err error) {
 	dir := effectiveSkillsDir(root, cfg)
 	if dir == "" {
@@ -61,7 +126,9 @@ func skillDelta(st api.Status, project int64, cfg engine.ProjectConfig, root str
 			continue
 		}
 		imported[s.Name] = true
-		if !onDisk[s.Name] {
+		// A skill a retro added that a working copy without the retro's
+		// commit lacks is behind the retro, not removed (§14.4).
+		if !onDisk[s.Name] && !s.BehindRetro {
 			removed = append(removed, s.Name)
 		}
 	}
@@ -76,17 +143,26 @@ func skillDelta(st api.Status, project int64, cfg engine.ProjectConfig, root str
 }
 
 // guidanceChangeLines words every role file and skill that differs from the
-// last import (§5.9, §5.10): changed, added or removed. Nothing stored
+// last import (§5.9, §5.10): changed, added or removed, or behind a landed
+// retro whose commit the working copy lacks (§14.4). Nothing stored
 // changes until the next explicit import.
 func guidanceChangeLines(st api.Status, project int64, cfg engine.ProjectConfig, root string) []string {
 	var lines []string
 	for _, r := range st.RoleInstructions {
-		if r.ProjectID == project && r.ChangedSinceImport != nil && *r.ChangedSinceImport {
+		switch {
+		case r.ProjectID != project:
+		case r.BehindRetro:
+			lines = append(lines, fmt.Sprintf("instructions.%s %s: %s; the working copy lacks its commit and an import keeps the retro's text", r.Role, cfg.RoleFiles[r.Role], api.BehindRetro(r.RetroCommit)))
+		case r.ChangedSinceImport != nil && *r.ChangedSinceImport:
 			lines = append(lines, fmt.Sprintf("instructions.%s %s: changed since the last import; brigada project import applies it", r.Role, cfg.RoleFiles[r.Role]))
 		}
 	}
 	for _, s := range st.Skills {
-		if s.ProjectID == project && s.ChangedSinceImport != nil && *s.ChangedSinceImport {
+		switch {
+		case s.ProjectID != project:
+		case s.BehindRetro:
+			lines = append(lines, fmt.Sprintf("skill %s: %s; the working copy lacks its commit and an import keeps the retro's text", s.Name, api.BehindRetro(s.RetroCommit)))
+		case s.ChangedSinceImport != nil && *s.ChangedSinceImport:
 			lines = append(lines, fmt.Sprintf("skill %s: changed since the last import; brigada project import applies it", s.Name))
 		}
 	}
@@ -118,7 +194,7 @@ func printGuidance(ctx context.Context, client *api.Client, stdout io.Writer, pr
 	if hasCfg {
 		d = currentFileDigests(root, cfg)
 	}
-	st, err := client.StatusWithFileDigests(ctx, project, d)
+	st, err := guidanceStatus(ctx, client, root, project, d)
 	if err != nil {
 		return
 	}
@@ -141,7 +217,10 @@ func printGuidance(ctx context.Context, client *api.Client, stdout io.Writer, pr
 		if r.Edited != nil {
 			line += fmt.Sprintf(", edited %t", *r.Edited)
 		}
-		if r.ChangedSinceImport != nil {
+		switch {
+		case r.BehindRetro:
+			line += ", " + api.BehindRetro(r.RetroCommit)
+		case r.ChangedSinceImport != nil:
 			line += fmt.Sprintf(", changed since import %t", *r.ChangedSinceImport)
 		}
 		fmt.Fprintln(stdout, line)
@@ -154,7 +233,10 @@ func printGuidance(ctx context.Context, client *api.Client, stdout io.Writer, pr
 		skills++
 		line := fmt.Sprintf("skill %s: %s, sha256 %s", s.Name, s.Description, s.Digest)
 		line += api.RetroSource(s.Source, s.RetroCommit)
-		if s.ChangedSinceImport != nil {
+		switch {
+		case s.BehindRetro:
+			line += ", " + api.BehindRetro(s.RetroCommit)
+		case s.ChangedSinceImport != nil:
 			line += fmt.Sprintf(", changed since import %t", *s.ChangedSinceImport)
 		}
 		fmt.Fprintln(stdout, line)

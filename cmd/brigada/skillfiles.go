@@ -279,9 +279,11 @@ func effectiveSkillsDir(root string, cfg engine.ProjectConfig) string {
 
 // currentFileDigests are the digests of the files cfg names as they are on
 // disk now, for status to compare with what was imported. A file that
-// cannot be read is left out: its state is unknown.
+// cannot be read is left out: its state is unknown. Skills stays nil
+// unless the skills directory was read, so a skill missing from it is
+// known to be missing (§14.4).
 func currentFileDigests(root string, cfg engine.ProjectConfig) api.FileDigests {
-	d := api.FileDigests{Roles: map[string]string{}, Skills: map[string]engine.SkillFileDigest{}}
+	d := api.FileDigests{Roles: map[string]string{}}
 	for role, rel := range cfg.RoleFiles {
 		if text, err := readRoleFile(root, role, rel); err == nil {
 			d.Roles[role] = textDigest(text)
@@ -289,6 +291,7 @@ func currentFileDigests(root string, cfg engine.ProjectConfig) api.FileDigests {
 	}
 	if dir := effectiveSkillsDir(root, cfg); dir != "" {
 		if skills, err := readSkills(root, dir); err == nil {
+			d.Skills = map[string]engine.SkillFileDigest{}
 			for _, s := range skills {
 				d.Skills[s.Name] = engine.SkillFileDigest{Digest: s.Digest, Tree: s.TreeDigest}
 			}
