@@ -90,7 +90,7 @@ tasks:
     base: "recover"
     tier: heavy
     effort: medium
-    state: reviewing
+    state: done
     branch: "brigada/task-363"
     rounds: 0
   - id: 364
