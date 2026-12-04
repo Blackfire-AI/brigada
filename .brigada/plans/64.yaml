@@ -101,7 +101,7 @@ tasks:
     base: "recover"
     tier: heavy
     effort: medium
-    state: running
+    state: reviewing
     branch: "brigada/task-364-r2"
     rounds: 0
   - id: 365
