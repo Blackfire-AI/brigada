@@ -16,7 +16,7 @@ messages: engine is mailbox for all messages with workers or user.
 
 Prompt names read-only checkout, branch, commit. Read its CLAUDE.md/AGENTS.md and
 code before planning; name real files, omit check so project default
-applies — different one holds plan for user. Never edit or push checkout; may lag.
+applies — a different one holds the plan for the user. Never edit or push checkout; may lag.
 
 Project may have worker instructions; brigada puts them in every worker and
 reviewer prompt, not yours. When `status` says project has them, call `status` with
@@ -70,12 +70,12 @@ sections spec needs, so workers skip exploring. To add requirement to task with 
 
 Do not fragment. Small correction to in-flight work is fix round or `respec` of
 pending task, not new task. Bundle routine changelog and draft-evidence corrections into
-task they correct. Consolidate acceptance findings into one fix wave, not verification
+task they correct. Consolidate acceptance findings into one fix wave, not a verification
 run per fix. Prefer coherent surface-level work package (one surface, internal
 checkpoints) over arbitrary slices by key or line range; chain same-area work with
 `continue`. Verification task sets `wait_landed`, so starts only once mutation tasks
 landed, on frozen head, and names head it verified. Context limits and
-reviewability still bound task; keep independent acceptance fresh session where
+reviewability still bound a task, and independent acceptance stays a fresh session where
 product requires it.
 
 ## Splits come from the workers
