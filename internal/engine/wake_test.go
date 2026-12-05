@@ -621,3 +621,20 @@ func TestTheWakePromptCarriesTheEventsWhole(t *testing.T) {
 		t.Errorf("wake prompt carries the title's raw newline: %q", prompt)
 	}
 }
+
+// TestRetroOfferedWakeLineSaysHowToAnswer: a retro_offered line carries
+// its task lines and the answer note; other kinds get no note (#303).
+func TestRetroOfferedWakeLineSaysHowToAnswer(t *testing.T) {
+	got := wakeEventText(evRetroOffered, `{"reason":"t1 first task\nt2 second task"}`)
+	if !strings.HasPrefix(got, "t1 first task\nt2 second task") {
+		t.Errorf("retro_offered line = %q, want the task lines first", got)
+	}
+	for _, w := range []string{"plan_create", "exactly one task with retro set", "only a spec", "lapses at the next plan's close"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("retro_offered line = %q, missing %q", got, w)
+		}
+	}
+	if other := wakeEventText(evTaskFailed, `{"reason":"boom"}`); other != "boom" {
+		t.Errorf("task_failed line = %q, want it unchanged", other)
+	}
+}
