@@ -80,8 +80,8 @@ tasks:
     base: "base-prompt"
     effort: medium
     skills: ["cli-flag", "surface-parity"]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-503"
     rounds: 0
   - id: 504
     name: "base-convert"
