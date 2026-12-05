@@ -54,6 +54,8 @@ The terms used by [product.md](product.md) and [design.md](design.md). Where a d
 - **Result block:** the JSON a task worker's final message ends with: `status` (`done`, `needs_help`, `failed`), `summary`, `question`, `branch` (§5.4). A review job's block is the verdict block.
 - **Verdict block:** the block a review job's final message ends with: the verdict (`approve` or `changes`) plus findings. An approve without substantive findings counts as `no_verdict` and is retried with another reviewer (§7).
 - **`needs_help`:** a task worker's status when it needs a decision. Its `question` carries the question or a proposed split, and the foreman decides.
+- **Base**: the shipped default text of a role, read from the running binary, which a role on `base: default` puts ahead of the project's rules for that role; the project's file then holds only what it adds (§5.9).
+- **Rules**: a role's project text, the file the `instructions` map names; on `base: default` it holds only what the project adds after the base, on `base: none` the role's whole text (§5.9).
 - **Retro**: an implement task with the `retro` field set, which changes the project's role instructions and task skills from the record of flagged tasks, offered to the foreman by the engine and applied to the store when its commit is published (§14).
 - **Flagged task**: a settled implement task whose record holds one of the seven flags §14.1 lists, which also says what flags nothing; a closing plan counts them for a retro offer.
 - **Outcome:** the recorded result of a task on an agent (check passed, review approved within the rounds, or not). Outcomes feed the dispatcher's scores and `brigada stats`.
