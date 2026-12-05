@@ -238,7 +238,7 @@ func runWithStdin(t *testing.T, ctx context.Context, state, stdin string, args [
 	projectStdin = strings.NewReader(stdin)
 	t.Cleanup(func() { projectStdin = os.Stdin })
 	n := 1
-	if args[0] == "project" {
+	if args[0] == "project" || args[0] == "instructions" {
 		n = 2
 	}
 	full := append(append(append([]string{}, args[:n]...), "--state-dir", state), args[n:]...)

@@ -41,6 +41,9 @@ Commands:
 	instructions diff <role|skill>
 	                Compare a role file or skill with the default it was
 	                generated from and with the new default.
+	instructions show [role]
+	                Print a role's effective text: its base, then the
+	                project's rules.
 	attach          Attach to this repo's foreman and chat (what a bare
 	                brigada runs).
 	ask <message>   Send the foreman a message without attaching.

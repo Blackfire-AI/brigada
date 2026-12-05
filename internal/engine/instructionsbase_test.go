@@ -184,3 +184,46 @@ func TestTaskKeepsBaseAcrossUpgrade(t *testing.T) {
 		t.Errorf("a new task's worker = %+v, want the new base", got)
 	}
 }
+
+// TestStatusShowsBase: status names each role's base (§5.9 'Visible'): on
+// default its defaults version and digest with the rules' own size, on
+// none or an absent key just none; asked for the text it carries the two
+// layers apart.
+func TestStatusShowsBase(t *testing.T) {
+	e := newEnv(t)
+	e.importBase("instructions_base:\n  worker: default\n  reviewer: none\n")
+	e.setRole(RoleWorker, "my rules\n")
+	e.setRole(RoleReviewer, "rev rules")
+	st, err := e.eng.StatusWithInstructions(e.ctx, e.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range st.RoleInstructions {
+		switch r.Role {
+		case RoleWorker:
+			live, err := liveRoleBase(RoleWorker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Base != InstructionsBaseDefault || r.BaseVersion != live.Version || r.BaseDigest != live.Digest || r.BaseBytes != len(live.Text) || r.Bytes != len("my rules\n") {
+				t.Errorf("worker = %+v, want default %s %s with the rules' size", r, live.Version, live.Digest)
+			}
+			if r.BaseText != live.Text || r.RulesText != "my rules\n" {
+				t.Errorf("worker layers = %q / %q", r.BaseText, r.RulesText)
+			}
+		case RoleReviewer, RoleForeman, RolePlanReview:
+			if r.Base != InstructionsBaseNone || r.BaseVersion != "" || r.BaseDigest != "" || r.BaseText != "" {
+				t.Errorf("%s = %+v, want base none", r.Role, r)
+			}
+		}
+	}
+	plain, err := e.eng.Status(e.ctx, e.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range plain.RoleInstructions {
+		if r.BaseText != "" || r.RulesText != "" {
+			t.Errorf("%s carries text without being asked", r.Role)
+		}
+	}
+}

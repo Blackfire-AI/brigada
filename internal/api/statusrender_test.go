@@ -538,3 +538,19 @@ func TestStatusSectionsRetroGuidanceWarning(t *testing.T) {
 		t.Errorf("warning without the flag:\n%s", out)
 	}
 }
+
+func TestBaseSummary(t *testing.T) {
+	for in, want := range map[string]engine.StatusRoleInstructions{
+		"":                                {},
+		"base none, ":                     {Base: "none"},
+		"base default 1.6.0, sha256 ab, ": {Base: "default", BaseVersion: "1.6.0", BaseDigest: "ab"},
+	} {
+		if got := BaseSummary(want); got != in {
+			t.Errorf("BaseSummary(%+v) = %q, want %q", want, got, in)
+		}
+	}
+	st := Status{RoleInstructions: []engine.StatusRoleInstructions{{Role: "worker", ProjectID: 1, State: "file", Bytes: 4, Digest: "d", Base: "default", BaseVersion: "1.6.0", BaseDigest: "ab"}}}
+	if got := StatusSections(st); !strings.Contains(got, "worker instructions (project #1): base default 1.6.0, sha256 ab, file, 4 bytes, sha256 d") {
+		t.Errorf("row = %q", got)
+	}
+}

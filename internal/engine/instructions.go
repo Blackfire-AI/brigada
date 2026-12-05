@@ -147,6 +147,17 @@ type StatusRoleInstructions struct {
 	ChangedSinceImport *bool  `json:"changed_since_import"`
 	BehindRetro        bool   `json:"behind_retro,omitempty"`
 	Text               string `json:"text,omitempty"`
+	// Base is the role's base setting, default or none (§5.9 'Visible');
+	// on default BaseVersion, BaseDigest and BaseBytes name the shipped
+	// text in this binary's defaults it composes. Bytes is the rules'
+	// size. BaseText and RulesText are the two layers, set only when the
+	// text was asked for: `brigada instructions show` prints them.
+	Base        string `json:"base"`
+	BaseVersion string `json:"base_version,omitempty"`
+	BaseDigest  string `json:"base_digest,omitempty"`
+	BaseBytes   int    `json:"base_bytes,omitempty"`
+	BaseText    string `json:"base_text,omitempty"`
+	RulesText   string `json:"rules_text,omitempty"`
 	// RetroGuidanceMissing marks a configured foreman text with no
 	// retro-offer guidance: a text kept from before retro offers existed.
 	// It is set only while the project's retro_min_tasks is above 0.
@@ -214,7 +225,14 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 			if err != nil {
 				return nil, nil, err
 			}
-			s := StatusRoleInstructions{ProjectID: p.id, RepoURL: RedactRepoURL(p.repo), Role: role, State: ri.State}
+			s := StatusRoleInstructions{ProjectID: p.id, RepoURL: RedactRepoURL(p.repo), Role: role, State: ri.State, Base: InstructionsBaseNone}
+			base, err := roleBaseTx(tx, p.id, role)
+			if err != nil {
+				return nil, nil, err
+			}
+			if base != nil {
+				s.Base, s.BaseVersion, s.BaseDigest, s.BaseBytes = InstructionsBaseDefault, base.Version, base.Digest, base.Bytes
+			}
 			// A role that is not configured runs nothing (§5.9 'Three
 			// states, no hidden fallback'): its state is all it shows,
 			// with no size or digest of empty text, no provenance and no
@@ -236,10 +254,7 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 				}
 			}
 			if withText {
-				base, err := roleBaseTx(tx, p.id, role)
-				if err != nil {
-					return nil, nil, err
-				}
+				s.BaseText, s.RulesText = baseText(base), ri.Text
 				s.Text = prompt.RoleInstructionsSection(role, baseText(base), ri.Text)
 			}
 			roles = append(roles, s)

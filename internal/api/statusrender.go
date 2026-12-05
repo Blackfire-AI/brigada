@@ -240,7 +240,7 @@ func StatusSections(st Status) string {
 	}
 
 	for _, in := range st.RoleInstructions {
-		line := fmt.Sprintf("%s instructions (project #%d): %s", in.Role, in.ProjectID, in.State)
+		line := fmt.Sprintf("%s instructions (project #%d): %s%s", in.Role, in.ProjectID, BaseSummary(in), in.State)
 		if in.State == "file" {
 			line += fmt.Sprintf(", %d bytes, sha256 %s", in.Bytes, in.Digest)
 		}
@@ -264,6 +264,19 @@ func StatusSections(st Status) string {
 		lines = append(lines, line)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// BaseSummary words a role's base for a status row (§5.9 'Visible'): "base
+// default <version>, sha256 <digest>, " or "base none, ", ahead of the
+// state; empty for a row that names no base.
+func BaseSummary(in engine.StatusRoleInstructions) string {
+	switch in.Base {
+	case engine.InstructionsBaseDefault:
+		return fmt.Sprintf("base default %s, sha256 %s, ", in.BaseVersion, in.BaseDigest)
+	case "":
+		return ""
+	}
+	return "base " + in.Base + ", "
 }
 
 // RetroOfferLines words a project's open retro offer (§14.1, §14.5): a
