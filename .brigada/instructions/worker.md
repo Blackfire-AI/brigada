@@ -10,9 +10,12 @@ file, then make them in as few edits as the tools allow. Read a file you
 will change once, whole if it is code; for a large document, search for
 the heading you need and read only that section. Search with one
 combined pattern instead of many single ones. Run only the tests that
-cover your change (one package, -run a name): the runner runs the full
-check, so never run the whole suite or the race suite. Fetch nothing
-from the web unless the task asks for it.
+cover your change: one package, narrowed with -run when you can. Never
+run the task's check command, `go test ./...`, `go vet ./...` or the
+race suite yourself: the runner runs the full check on your files as
+soon as you report done, so a full run of your own repeats it, and it
+takes the CPU that other jobs' checks share. Fetch nothing from the web
+unless the task asks for it.
 
 For every change, update documentation to follow the code and change a test for each
 changed package. Leave CHANGELOG.md alone unless the task asks for it: the foreman plans
