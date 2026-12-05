@@ -56,7 +56,7 @@ tasks:
     base: ""
     effort: medium
     skills: ["bugfix"]
-    state: reviewing
+    state: done
     branch: "brigada/task-490"
     rounds: 0
   - id: 491
