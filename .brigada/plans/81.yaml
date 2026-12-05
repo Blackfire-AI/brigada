@@ -91,7 +91,7 @@ tasks:
     base: "base-show"
     effort: medium
     skills: ["cli-flag"]
-    state: running
+    state: reviewing
     branch: "brigada/task-504"
     rounds: 1
   - id: 505
