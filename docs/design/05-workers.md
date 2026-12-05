@@ -321,7 +321,7 @@ Which wins is §13.1's rule: a local override, then the last imported file value
 
 ### The base and the project's rules
 
-**Not built.** Today every role file holds the role's whole text, which is `base: none` below, and an absent `instructions_base` key means `none` for every role, init's value included. The base layer, its setting, its bound and its prompt placement, the rules-only files init writes, `brigada instructions show` and `brigada instructions convert`, and the retro's base reference (§14.2) are not built.
+**Not built.** Today every role file holds the role's whole text, which is `base: none` below: init writes no `instructions_base` key, and an absent key means `none` for every role. The base layer, its setting, its bound and its prompt placement, the rules-only files init writes, `brigada instructions show` and `brigada instructions convert`, and the retro's base reference (§14.2) are not built.
 
 **Two layers.** A role's effective text is its base followed by the project's rules for that role. The base is the shipped default of that role in the running binary's defaults version, read from the binary. The rules are the file the `instructions` map names, holding only what the project adds: its conventions, its local judgment, what retros learned (§14). The contract (above) wins over both; the rules win over the base on a conflict, since they are the project's judgment about its own repository. A brigada upgrade that changes a default reaches every project on `base: default` with no merge, and the project's rules stay as they are.
 
@@ -356,7 +356,7 @@ At run time the engine never falls back to a text in the binary: the base is in 
 
 **Upgrade of an existing project:** the store migration that ships with this section writes, per role, the default text into the store of every project that has none for that role (a project with `instructions_file` keeps its worker text and gains the other three), with the provenance `generated from <version>, by upgrade`, and the next `brigada init` writes the matching files; otherwise every project that upgraded the binary without rerunning init would lose its foreman's and plan reviewer's guidance silently, the common case. Contract-only is reached by explicit choice alone.
 
-**Upgrade to the base layer.** The release that builds the base writes no `instructions_base` into an existing project, so every existing role stays `none` and runs exactly the text it ran. `status` names, per role on `none` whose file came from a default, `brigada instructions convert <role>`; for a file still equal to the default it was generated from, the command converts it to an empty rules file without a question.
+**Upgrade to the base layer.** The release that builds the base writes no `instructions_base` into an existing project, so every existing role stays `none` and runs exactly the text it ran. `status` names, per role on `none` whose file came from a default, `brigada instructions convert <role>`; for a file still equal to the default it was generated from, the command lists no changed line, and the user's confirmation turns it into an empty rules file.
 
 ### Prompt placement and bounds
 
