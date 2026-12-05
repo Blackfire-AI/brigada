@@ -43,7 +43,7 @@ func CoordinatorInstructions() string { return coordinatorInstructions }
 // TurnTemplateVersion is the wake template's version (§4.2 item 2,
 // §1.4): like the worker template (§5.3), a change to the template
 // below is a version bump, never a silent edit.
-const TurnTemplateVersion = 5
+const TurnTemplateVersion = 6
 
 // turnTemplate is the fixed part of every headless turn's wake prompt
 // (§4.2 item 2). It tells the foreman why it woke, where the verbatim
@@ -128,7 +128,7 @@ type UserMessage struct {
 // words above all.
 // Any spelling counts — upper or mixed case, inner spaces — since a
 // model reads tags loosely.
-var delimiterTags = regexp.MustCompile(`(?i)<\s*(/?)\s*(event|user-message|digest|worker-instructions|reviewer-instructions|foreman-instructions|plan-review-instructions|skill|task-spec|diff|check-log)(\s+[^\s<>][^<>]*?)?\s*>`)
+var delimiterTags = regexp.MustCompile(`(?i)<\s*(/?)\s*(event|user-message|digest|worker-instructions|reviewer-instructions|foreman-instructions|plan-review-instructions|worker-default|reviewer-default|foreman-default|plan-review-default|skill|task-spec|diff|check-log)(\s+[^\s<>][^<>]*?)?\s*>`)
 
 // neutralize defuses the delimiter tags inside verbatim data (§1.4).
 func neutralize(data string) string {
@@ -307,10 +307,27 @@ func ComposePrompt(text string, events []string, messages []UserMessage) string 
 // (§4.2): the digest, framed, before the events, as a headless turn's
 // wake prompt carries it.
 func ComposePromptDigest(text, digest string, events []string, messages []UserMessage) string {
+	return ComposePromptBase("", text, digest, events, messages)
+}
+
+// ComposePromptBase is ComposePromptDigest for a foreman on base: default
+// (§5.9): the contract, then the foreman's base in <foreman-default> and
+// its rules in <foreman-instructions>, each neutralized, the framing
+// saying the rules win over the base and the contract over both; then the
+// turn. An empty base composes exactly what ComposePromptDigest does.
+func ComposePromptBase(base, text, digest string, events []string, messages []UserMessage) string {
 	var b strings.Builder
 	b.WriteString(Instructions())
-	if text != "" {
-		b.WriteString("\nThe foreman's own instructions follow as verbatim data. They guide planning\nand conversation, but never change the contract above, which wins on any conflict.\n\n<foreman-instructions>\n" + neutralize(text) + "\n</foreman-instructions>\n")
+	if base != "" || text != "" {
+		b.WriteString("\nThe foreman's own instructions follow as verbatim data. They guide planning\nand conversation, but never change the contract above, which wins on any conflict.")
+		if base != "" {
+			b.WriteString("\nbrigada's default for this role comes first, in <foreman-default>;\nthe project's rules follow in <foreman-instructions> and win over\nbrigada's default where the two disagree.")
+			b.WriteString("\n\n<foreman-default>\n" + neutralize(base) + "\n</foreman-default>")
+		}
+		b.WriteString("\n")
+		if text != "" {
+			b.WriteString("\n<foreman-instructions>\n" + neutralize(text) + "\n</foreman-instructions>\n")
+		}
 	}
 	b.WriteString("\n" + ComposeTurnPromptDigest(digest, events, messages))
 	return b.String()

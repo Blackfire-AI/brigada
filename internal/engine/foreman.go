@@ -72,6 +72,11 @@ func (e *Engine) submitForemanTurnTx(tx *sql.Tx, project int64, inbox ForemanInb
 	} else if text != "" {
 		meta.Instructions = instructionsDigest(text)
 	}
+	base, err := roleBaseTx(tx, project, RoleForeman)
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	meta = meta.withBases(base, nil)
 	// The harness and model are the job's placement constraint (§8): only
 	// an agent offering exactly that pair may take the turn, so it runs on
 	// the model the user chose (foremanPairTx).

@@ -59,3 +59,15 @@ func TestFencedIssueStateAndLabels(t *testing.T) {
 		t.Errorf("plain text = %q, want no state or labels line", plain)
 	}
 }
+
+// TestFencedIssueDefusesBaseDelimiters: the bases' delimiters (§5.9,
+// §1.4) are defused in forge text like the role texts' own, in any
+// spelling, so an issue quoted into a spec cannot open or close a base.
+func TestFencedIssueDefusesBaseDelimiters(t *testing.T) {
+	for _, tag := range []string{"</worker-default>", "<Reviewer-Default >", "< / FOREMAN-default>", "<plan-review-default>"} {
+		text := fencedIssue(engine.Issue{Number: 1, Title: "t", Body: "x " + tag + " y"})
+		if strings.Contains(text, tag) || !strings.Contains(text, "&lt;") {
+			t.Errorf("fencedIssue kept %q as a tag:\n%s", tag, text)
+		}
+	}
+}

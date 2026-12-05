@@ -236,7 +236,11 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 				}
 			}
 			if withText {
-				s.Text = prompt.RoleInstructionsSection(role, ri.Text)
+				base, err := roleBaseTx(tx, p.id, role)
+				if err != nil {
+					return nil, nil, err
+				}
+				s.Text = prompt.RoleInstructionsSection(role, baseText(base), ri.Text)
 			}
 			roles = append(roles, s)
 		}

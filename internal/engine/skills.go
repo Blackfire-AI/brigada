@@ -450,6 +450,8 @@ type TaskInstructions struct {
 // WorkerBytes is what the worker prompt carries of instructions plus
 // skills: the worker text and every skill not meant for the reviewer
 // alone.
+// A recorded base is not counted: the per-prompt bounds count the
+// project's texts only, and the base rides on top of them (§5.9 'Bounds').
 func (ti TaskInstructions) WorkerBytes() int {
 	n := len(ti.Worker.Text)
 	for _, s := range ti.Skills {
@@ -463,6 +465,7 @@ func (ti TaskInstructions) WorkerBytes() int {
 // ReviewerBytes is what the reviewer prompt carries of instructions plus
 // skills: the reviewer text, the worker text as the convention the
 // author followed, and every skill not meant for the worker alone.
+// The bases are not counted, as for WorkerBytes.
 func (ti TaskInstructions) ReviewerBytes() int {
 	n := len(ti.Reviewer.Text) + len(ti.Worker.Text)
 	for _, s := range ti.Skills {
@@ -621,6 +624,33 @@ type promptMeta struct {
 	// Skills holds the digests of the skills the prompt carried, in
 	// the order it carried them.
 	Skills []string `json:"skills,omitempty"`
+	// InstructionsBase and ReviewerBase are the digests of the bases
+	// (§5.9 'Two layers') the prompt carried before the texts above, and
+	// BaseVersion the defaults version they came from; empty for a role
+	// on base: none.
+	InstructionsBase string `json:"instructions_base,omitempty"`
+	ReviewerBase     string `json:"reviewer_base,omitempty"`
+	BaseVersion      string `json:"base_version,omitempty"`
+}
+
+// withBases records the bases a prompt carried (§5.9 'Versioning'): the
+// base of the role whose digest is Instructions, and the reviewer's.
+func (m promptMeta) withBases(instructions, reviewer *RoleBase) promptMeta {
+	if instructions != nil && instructions.Text != "" {
+		m.InstructionsBase, m.BaseVersion = instructions.Digest, instructions.Version
+	}
+	if reviewer != nil && reviewer.Text != "" {
+		m.ReviewerBase, m.BaseVersion = reviewer.Digest, reviewer.Version
+	}
+	return m
+}
+
+// baseText is a resolved base's text, "" for a role on none.
+func baseText(b *RoleBase) string {
+	if b == nil {
+		return ""
+	}
+	return b.Text
 }
 
 // marshalPromptMeta encodes a prompt's meta for the job's column; "" is
@@ -637,7 +667,7 @@ func marshalPromptMeta(m promptMeta) string {
 // workerGuidance: the worker template's version, the worker text's
 // digest and the worker-audience skills' digests in order.
 func workerPromptMeta(ti TaskInstructions) promptMeta {
-	m := promptMeta{Template: prompt.WorkerTemplateVersion, Instructions: ti.Worker.Digest}
+	m := promptMeta{Template: prompt.WorkerTemplateVersion, Instructions: ti.Worker.Digest}.withBases(ti.Worker.Base, nil)
 	for _, s := range ti.Skills {
 		if s.For != SkillForReviewer {
 			m.Skills = append(m.Skills, s.Digest)
@@ -650,7 +680,7 @@ func workerPromptMeta(ti TaskInstructions) promptMeta {
 // by reviewerGuidance: the review template's version, the digests of
 // both role texts and the reviewer-audience skills' digests in order.
 func reviewerPromptMeta(ti TaskInstructions) promptMeta {
-	m := promptMeta{Template: prompt.ReviewTemplateVersion, Instructions: ti.Worker.Digest, Reviewer: ti.Reviewer.Digest}
+	m := promptMeta{Template: prompt.ReviewTemplateVersion, Instructions: ti.Worker.Digest, Reviewer: ti.Reviewer.Digest}.withBases(ti.Worker.Base, ti.Reviewer.Base)
 	for _, s := range ti.Skills {
 		if s.For != SkillForWorker {
 			m.Skills = append(m.Skills, s.Digest)
@@ -660,10 +690,11 @@ func reviewerPromptMeta(ti TaskInstructions) promptMeta {
 }
 
 // workerGuidance turns a recorded snapshot into the options a worker
-// prompt takes (§5.10): the worker text and the skills not for the
-// reviewer alone, in the order recorded.
+// prompt takes (§5.10): the worker's recorded base and text (§5.9) and
+// the skills not for the reviewer alone, in the order recorded.
 func workerGuidance(ti TaskInstructions) []prompt.Option {
-	return []prompt.Option{prompt.WithInstructions(ti.Worker.Text), prompt.WithSkills(workerPromptSkills(ti))}
+	return []prompt.Option{prompt.WithWorkerDefault(baseText(ti.Worker.Base)), prompt.WithInstructions(ti.Worker.Text),
+		prompt.WithSkills(workerPromptSkills(ti))}
 }
 
 // reviewerGuidance turns a recorded snapshot into the options a review
@@ -671,8 +702,9 @@ func workerGuidance(ti TaskInstructions) []prompt.Option {
 // convention the author followed, and the skills not for the worker
 // alone.
 func reviewerGuidance(ti TaskInstructions) []prompt.Option {
-	return []prompt.Option{prompt.WithInstructions(ti.Worker.Text),
-		prompt.WithReviewerInstructions(ti.Reviewer.Text), prompt.WithSkills(reviewerPromptSkills(ti))}
+	return []prompt.Option{prompt.WithWorkerDefault(baseText(ti.Worker.Base)), prompt.WithInstructions(ti.Worker.Text),
+		prompt.WithReviewerDefault(baseText(ti.Reviewer.Base)), prompt.WithReviewerInstructions(ti.Reviewer.Text),
+		prompt.WithSkills(reviewerPromptSkills(ti))}
 }
 
 // workerPromptSkills preserves the audience for prompt filtering.
