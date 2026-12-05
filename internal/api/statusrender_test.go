@@ -530,7 +530,7 @@ func TestStatusSectionsRetroGuidanceWarning(t *testing.T) {
 		{ProjectID: 1, Role: "worker", State: "file", Bytes: 4, Digest: "d2"},
 	}}
 	out := StatusSections(st)
-	if strings.Count(out, "no retro-offer guidance") != 1 || !strings.Contains(out, "## Retro offers") {
+	if strings.Count(out, "no retro-offer guidance") != 1 || !strings.Contains(out, "brigada instructions diff foreman") || !strings.Contains(out, "brigada init --take-default foreman") {
 		t.Errorf("status lacks the one warning:\n%s", out)
 	}
 	st.RoleInstructions[0].RetroGuidanceMissing = false

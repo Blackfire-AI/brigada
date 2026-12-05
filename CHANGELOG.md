@@ -11,7 +11,7 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `status` warns, under each foreman row, when the foreman's text has no retro-offer guidance, so a text that predates retro offers is found; the warning names the `## Retro offers` section to add (#303).
+- `status` warns, under each foreman row, when retros are on (`retro_min_tasks` above 0) and the foreman's text has no retro-offer guidance, so a text that predates retro offers is found; the warning names `brigada instructions diff foreman` and `brigada init --take-default foreman` (#303).
 
 ## [1.7.0] - 2026-12-04
 

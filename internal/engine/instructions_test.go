@@ -338,6 +338,10 @@ func TestStatusRetroGuidanceMissing(t *testing.T) {
 	}
 	e.setRole(RoleForeman, "an old foreman text")
 	e.setRole(RoleWorker, "an old worker text")
+	if get(RoleForeman).RetroGuidanceMissing {
+		t.Error("foreman text without retro_offered warns with retros off")
+	}
+	e.setSettings(`{"retro_min_tasks": 1}`)
 	if !get(RoleForeman).RetroGuidanceMissing {
 		t.Error("foreman text without retro_offered does not warn")
 	}
