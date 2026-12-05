@@ -5,9 +5,9 @@
 plan: 78
 title: "Retro offers reach a foreman with old role text (#303) and the operator skill (#304)"
 repo: "github.com/Blackfire-AI/brigada"
-state: needs_foreman
+state: reviewing
 created: 2026-12-05T20:07:52.42480484Z
-updated: 2026-12-05T20:08:57.903892017Z
+updated: 2026-12-05T20:09:39.368168597Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -45,6 +45,30 @@ tasks:
     tier: light
     effort: low
     skills: ["docs-change"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 490
+    name: "status-retro-warning"
+    title: "#303 part 2: status warns on a foreman text without retro guidance"
+    class: "implement"
+    deps: []
+    base: ""
+    effort: medium
+    skills: ["bugfix"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 491
+    name: "retro-docs"
+    title: "#303 part 3: docs and CHANGELOG for the retro wake note and status warning"
+    class: "implement"
+    deps: ["offer-wake", "status-retro-warning"]
+    base: ""
+    tier: light
+    effort: low
+    skills: ["docs-change"]
+    wait_landed: true
     state: pending
     branch: ""
     rounds: 0
