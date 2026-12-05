@@ -5,9 +5,9 @@
 plan: 81
 title: "#311: compress the shipped role defaults and default skills (defaults 1.6.0)"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: reviewing
 created: 2026-12-05T22:07:34.208605099Z
-updated: 2026-12-05T22:26:56.722357638Z
+updated: 2026-12-05T22:27:56.290593441Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -58,16 +58,15 @@ tasks:
     tier: heavy
     effort: medium
     skills: ["config-setting", "schema-migration"]
-    state: needs_foreman
+    state: cancelled
     branch: ""
     rounds: 0
-    question: "Can this task be re-run on a base that contains 12dd4bcd (main or brigada/landed), or can main be merged into brigada/task-499 first? At bfc70fb5 the base lacks docs/design/05-workers.md §5.9 'The base and the project's rules' and the instructions_base key in §13.1."
   - id: 502
     name: "base-prompt"
     title: "#310 part 2: base prompt placement, delimiters and bounds (Refs #310)"
     class: "implement"
-    deps: ["base-setting"]
-    base: "base-setting"
+    deps: ["base-setting-2"]
+    base: "base-setting-2"
     tier: heavy
     effort: medium
     state: pending
@@ -114,5 +113,17 @@ tasks:
     base: "skills"
     effort: medium
     state: cancelled
+    branch: ""
+    rounds: 0
+  - id: 510
+    name: "base-setting-2"
+    title: "#310 part 1: instructions_base setting, composition and task record (Refs #310)"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: heavy
+    effort: medium
+    skills: ["config-setting", "schema-migration"]
+    state: pending
     branch: ""
     rounds: 0
