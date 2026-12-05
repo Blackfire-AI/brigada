@@ -5,9 +5,9 @@
 plan: 78
 title: "Retro offers reach a foreman with old role text (#303) and the operator skill (#304)"
 repo: "github.com/Blackfire-AI/brigada"
-state: reviewing
+state: needs_foreman
 created: 2026-12-05T20:07:52.42480484Z
-updated: 2026-12-05T20:07:52.42480484Z
+updated: 2026-12-05T20:08:57.903892017Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
