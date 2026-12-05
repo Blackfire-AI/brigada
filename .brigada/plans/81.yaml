@@ -124,6 +124,6 @@ tasks:
     tier: heavy
     effort: medium
     skills: ["config-setting", "schema-migration"]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
