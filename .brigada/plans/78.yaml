@@ -33,8 +33,8 @@ tasks:
     base: ""
     effort: medium
     skills: ["bugfix"]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-488-r1"
     rounds: 0
   - id: 489
     name: "operator-skill"
