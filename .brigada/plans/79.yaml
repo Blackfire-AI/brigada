@@ -5,9 +5,9 @@
 plan: 79
 title: "#305: land job skips the landing check on an identical tree"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: done
 created: 2026-12-05T20:24:49.832697841Z
-updated: 2026-12-05T20:36:01.940784878Z
+updated: 2026-12-05T21:06:45.829401349Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
