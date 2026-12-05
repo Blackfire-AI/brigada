@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 80
-title: "brigada history --plan N: one plan's timeline"
+title: "#303 follow-up: retro-guidance warning only when retros are on; point at instructions diff"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-10-28T17:27:09.430272Z
-updated: 2026-10-28T18:31:49.073318Z
+state: reviewing
+created: 2026-12-05T21:08:04.043500065Z
+updated: 2026-12-05T21:08:04.043500065Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -15,13 +15,24 @@ updated: 2026-10-28T18:31:49.073318Z
 # session of the dep's author.
 # States are the engine's (§6.1), rounds the fix and review rounds
 # spent (§7), question the worker's open question (§3), when it has one.
+# Optional tier (light, standard, heavy) and effort (low, medium, high, max)
+# describe the model needed and how hard it should think (§6.1);
+# review_tier and review_effort do the same for its reviews (§7, §8); caps
+# override the task's fix_rounds, review_rounds and restart budgets (§6.1);
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 226
-    name: ""
-    title: "brigada history --plan N: one plan's timeline"
+  - id: 496
+    name: "retro-warning-followup"
+    title: "#303 follow-up: status warns on missing retro guidance only when retros are on, and names `brigada instructions diff foreman`"
     class: "implement"
     deps: []
     base: ""
-    state: cancelled
-    branch: "brigada/task-226"
+    effort: medium
+    skills: ["bugfix"]
+    state: pending
+    branch: ""
     rounds: 0
