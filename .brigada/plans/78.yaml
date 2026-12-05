@@ -69,6 +69,6 @@ tasks:
     effort: low
     skills: ["docs-change"]
     wait_landed: true
-    state: reviewing
+    state: done
     branch: "brigada/task-491"
     rounds: 0
