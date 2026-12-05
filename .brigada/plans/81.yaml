@@ -34,9 +34,9 @@ tasks:
     effort: medium
     review_tier: standard
     review_effort: medium
-    state: reviewing
+    state: running
     branch: "brigada/task-499"
-    rounds: 0
+    rounds: 1
   - id: 500
     name: "skills"
     title: "#311 part 2: compressed default skills in defaults 1.6.0"
