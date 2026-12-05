@@ -75,6 +75,7 @@ func summaryOf(it Item, withWork bool) string {
 		Pushed     string `json:"pushed"`
 		PushCmd    string `json:"push_cmd"`
 		AfterLand  string `json:"after_land_error"`
+		CheckReuse int64  `json:"check_reused_job"`
 		TierAsked  string `json:"tier_asked"`
 		TierServed string `json:"tier_served"`
 		EffortFrom string `json:"effort_from"`
@@ -170,6 +171,9 @@ func summaryOf(it Item, withWork bool) string {
 		add("pushed", p.Pushed)
 		add("push_cmd", p.PushCmd)
 		add("after_land_error", p.AfterLand)
+		if p.CheckReuse != 0 {
+			add("check", strings.TrimPrefix(CheckReused(p.CheckReuse), "check "))
+		}
 	}
 	add("reason", p.Reason)
 	// A time-capped or stalled run's task_failed names the branch its

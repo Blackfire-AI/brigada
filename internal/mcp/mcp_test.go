@@ -576,3 +576,36 @@ func TestStatusRoleGuidanceParity(t *testing.T) {
 		t.Fatalf("status: %s", rendered)
 	}
 }
+
+// TestPlanCreateSchemaHasRetro guards that plan_create's listed input
+// schema keeps a retro property on its task items (#303).
+func TestPlanCreateSchemaHasRetro(t *testing.T) {
+	s := start(t, newEnv(t))
+	a := s.call(2, "tools/list", nil)
+	if a.Error != nil {
+		t.Fatalf("tools/list: %d %s", a.Error.Code, a.Error.Message)
+	}
+	var res struct {
+		Tools []struct {
+			Name        string         `json:"name"`
+			InputSchema map[string]any `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(a.Result, &res); err != nil {
+		t.Fatalf("decode tools/list result %s: %v", a.Result, err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name != "plan_create" {
+			continue
+		}
+		props, _ := tool.InputSchema["properties"].(map[string]any)
+		tasks, _ := props["tasks"].(map[string]any)
+		items, _ := tasks["items"].(map[string]any)
+		itemProps, _ := items["properties"].(map[string]any)
+		if _, ok := itemProps["retro"]; !ok {
+			t.Errorf("plan_create task items have no retro property: %v", itemProps)
+		}
+		return
+	}
+	t.Error("plan_create is not listed")
+}

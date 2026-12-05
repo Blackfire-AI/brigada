@@ -140,6 +140,9 @@ type landStackMember struct {
 	// retroTexts are a retro member's texts, read from its commit
 	// (§14.4).
 	retroTexts []engine.RetroText
+	// checkReused is the job whose passing check the member reused on an
+	// identical tree (§7.1), 0 when its check ran in the batch.
+	checkReused int64
 }
 
 // landBatchAttempt is one attempt's result: the survivors a rejected
@@ -483,11 +486,16 @@ func (r *jobRun) landBatchAttempt(ctx context.Context, dir string, settled map[i
 		}
 		// The check runs on the whole stack through this member's commit;
 		// a failure is the member just added, the stack's one addition
-		// since the last passing check.
-		header := fmt.Sprintf("land batch job %d: task %d, commit %s\n", grant.JobID, m.TaskID, commit)
-		bad, output, err := r.landCheck(ctx, dir, fmt.Sprintf("job-%d-task-%d-check.log", grant.JobID, m.TaskID), header)
-		if err != nil {
-			return nil, err
+		// since the last passing check. A stack whose tree is the member's
+		// approved head's — the stack beneath it is what its branch was
+		// based on — reuses the check that head passed (§7.1).
+		reused := r.landCheckReuse(ctx, dir, m.ApprovedHead, m.ApprovedCheck)
+		bad, output := false, ""
+		if reused == 0 {
+			header := fmt.Sprintf("land batch job %d: task %d, commit %s\n", grant.JobID, m.TaskID, commit)
+			if bad, output, err = r.landCheck(ctx, dir, fmt.Sprintf("job-%d-task-%d-check.log", grant.JobID, m.TaskID), header); err != nil {
+				return nil, err
+			}
 		}
 		if bad {
 			settled[m.TaskID] = landMemberJSON{TaskID: m.TaskID, Outcome: landMemberParked,
@@ -500,7 +508,7 @@ func (r *jobRun) landBatchAttempt(ctx context.Context, dir string, settled map[i
 		if err != nil {
 			return nil, err
 		}
-		res.survivors = append(res.survivors, landStackMember{member: m, commit: commit, retroTexts: texts})
+		res.survivors = append(res.survivors, landStackMember{member: m, commit: commit, retroTexts: texts, checkReused: reused})
 		last = commit
 	}
 	if len(res.survivors) == 0 {
@@ -556,7 +564,8 @@ func (r *jobRun) landBatchAttempt(ctx context.Context, dir string, settled map[i
 		r.landPub = pub
 	}
 	for _, s := range res.survivors {
-		rec := &landRecordJSON{TargetBranch: target, Commit: s.commit, CheckPassed: true, RetroTexts: s.retroTexts}
+		rec := &landRecordJSON{TargetBranch: target, Commit: s.commit, CheckPassed: true, RetroTexts: s.retroTexts,
+			CheckReusedJob: s.checkReused}
 		switch grant.GatePush {
 		case engine.GateAsk:
 			rec.Pushed = "waiting"

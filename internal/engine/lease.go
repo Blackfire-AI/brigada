@@ -183,7 +183,14 @@ type LeaseGrant struct {
 	// recorded it: the runner refuses to land any other. Empty when the
 	// result recorded none.
 	ApprovedHead string
-	Attempt      int64 // leases taken on the job, this one included
+	// ApprovedCheck is, for a land job's squash phase (§7.1 "An identical
+	// tree is not checked again"), the record of the job that pushed
+	// ApprovedHead: its id and the digest of the check command and setup
+	// its passing check ran. nil when that job recorded none — no check,
+	// a check that did not pass, a job older than the record — or the
+	// task has extra repositories; the landing then runs its check.
+	ApprovedCheck *CheckedBy
+	Attempt       int64 // leases taken on the job, this one included
 	// ResumeSessionID is the harness session the key's last run ended
 	// on (§4.2), for a session-mode job to resume; empty when the key
 	// never ran or the job is fresh.

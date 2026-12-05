@@ -53,6 +53,12 @@ type landRecord struct {
 	// squashed commit changed, read by the runner from that commit
 	// (§12.3, §14.4); kept with the landing until the commit is published.
 	RetroTexts []RetroText `json:"retro_texts,omitempty"`
+	// CheckReusedJob is the job whose passing check the landing reused
+	// (§7.1 "An identical tree is not checked again"): the squashed
+	// result had the approved head's tree and the job's recorded command
+	// and setup were the ones the land job would run, so no check ran
+	// here. 0 when the landing ran its check, or had none to run.
+	CheckReusedJob int64 `json:"check_reused_job,omitempty"`
 }
 
 // pushRecord is a push phase's completion (§7.1): the land job, reused
@@ -1354,9 +1360,11 @@ func (e *Engine) landSucceededTx(tx *sql.Tx, job *jobRow, rec landRecord, now ti
 	if pushed == "" {
 		pushed = "waiting"
 	}
-	if _, err := tx.Exec(`INSERT INTO landings (task_id, project_id, target_branch, commit_sha, pushed, push_cmd, after_land_error, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		job.TaskID, job.ProjectID, rec.TargetBranch, rec.Commit, pushed, rec.PushCmd, rec.AfterLandErr, fmtTime(now)); err != nil {
+	if _, err := tx.Exec(`INSERT INTO landings (task_id, project_id, target_branch, commit_sha, pushed, push_cmd, after_land_error,
+		check_reused_job, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		job.TaskID, job.ProjectID, rec.TargetBranch, rec.Commit, pushed, rec.PushCmd, rec.AfterLandErr,
+		rec.CheckReusedJob, fmtTime(now)); err != nil {
 		return fmt.Errorf("record the landing of task %d: %w", job.TaskID, err)
 	}
 	// A retro's texts wait with its landing for the commit's publication
@@ -1378,7 +1386,7 @@ func (e *Engine) landSucceededTx(tx *sql.Tx, job *jobRow, rec landRecord, now ti
 	}
 	if _, err := appendEventTx(tx, evTaskLanded, job.ProjectID, job.TaskID, job.ID,
 		eventPayload{Status: taskDone, Branch: rec.TargetBranch, Commit: rec.Commit, Pushed: pushed,
-			PushCmd: rec.PushCmd, AfterLandError: rec.AfterLandErr}, now); err != nil {
+			PushCmd: rec.PushCmd, AfterLandError: rec.AfterLandErr, CheckReusedJob: rec.CheckReusedJob}, now); err != nil {
 		return err
 	}
 	if err := e.releaseDependentLandsTx(tx, job.TaskID, now); err != nil {
@@ -2035,6 +2043,10 @@ func (e *Engine) landLeaseGrantTx(tx *sql.Tx, j *jobRow, owner int64, leaseID st
 	if err != nil {
 		return nil, err
 	}
+	approvedCheck, err := approvedCheckTx(tx, j.TaskID)
+	if err != nil {
+		return nil, err
+	}
 	retroFiles, err := retroFilesTx(tx, j.TaskID)
 	if err != nil {
 		return nil, err
@@ -2090,6 +2102,7 @@ func (e *Engine) landLeaseGrantTx(tx *sql.Tx, j *jobRow, owner int64, leaseID st
 		ExtraRepos:     extraRepos,
 		Branch:         branch,
 		ApprovedHead:   approvedHead,
+		ApprovedCheck:  approvedCheck,
 		RetroFiles:     retroFiles,
 		LandTarget:     target,
 		DefaultBranch:  defaultBranch,
@@ -2151,6 +2164,48 @@ func approvedHeadTx(tx *sql.Tx, taskID int64) (string, error) {
 	var head headField
 	_ = json.Unmarshal([]byte(jobResultText(authored)), &head)
 	return strings.TrimSpace(head.Head), nil
+}
+
+// CheckedBy is the record of the job that pushed a landing's approved
+// head (§7.1 "An identical tree is not checked again"): the job's id and
+// Record, the digest of the check command and setup its passing check
+// ran, as the runner reported it. The land job compares Record with the
+// command and setup it would run now; it never infers them from the task.
+type CheckedBy struct {
+	JobID  int64  `json:"job_id"`
+	Record string `json:"record"`
+}
+
+// approvedCheckTx reads the record of the job that pushed the task's
+// approved head (§7.1): its last done author job — the one
+// approvedHeadTx reads the head from, a fix round's when one pushed it.
+// nil when that job recorded no passing check — none ran, it did not
+// pass, or the job predates the record — and when the task has extra
+// repositories, whose heads feed a check without being part of the
+// tree: the landing then runs its check as before.
+func approvedCheckTx(tx *sql.Tx, taskID int64) (*CheckedBy, error) {
+	var c CheckedBy
+	var check string
+	err := tx.QueryRow(`SELECT id, check_record, COALESCE(check_result, '') FROM jobs
+		WHERE task_id = ? AND kind IN ('work', 'fix') AND status = 'done' ORDER BY id DESC LIMIT 1`, taskID).
+		Scan(&c.JobID, &c.Record, &check)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read the check record of task %d: %w", taskID, err)
+	}
+	if _, ran := parseCheckResult(check); c.Record == "" || !ran || !checkPassed(check) {
+		return nil, nil
+	}
+	extras, err := taskExtraReposTx(tx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if len(extras) > 0 {
+		return nil, nil
+	}
+	return &c, nil
 }
 
 // LandDecision is what releasing or cancelling a land-gate hold did

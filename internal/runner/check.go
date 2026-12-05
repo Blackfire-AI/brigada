@@ -2,10 +2,14 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os/exec"
 	"time"
+
+	"github.com/Blackfire-AI/brigada/internal/engine"
 )
 
 // checkTailBytes is how much of the check's output the result keeps
@@ -98,6 +102,28 @@ func runCheckIn(ctx context.Context, dir, command string, timeout time.Duration,
 		res.TimedOut = true
 	}
 	return res
+}
+
+// checkRecord is the digest of what a check runs (§7.1 "An identical
+// tree is not checked again"): its command and the setup the runner runs
+// before it. A work or fix job whose check passed reports it with the
+// completion, and a land job compares the record of the job that pushed
+// the approved head with its own: equal digests mean the same command
+// after the same setup. "" when there is no command, which records
+// nothing.
+func checkRecord(command string, setup *engine.SetupSpec) string {
+	if command == "" {
+		return ""
+	}
+	b, err := json.Marshal(struct {
+		Command string            `json:"command"`
+		Setup   *engine.SetupSpec `json:"setup,omitempty"`
+	}{command, setup})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // exitCode reads a command's exit status; -1 when it died to a signal

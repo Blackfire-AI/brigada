@@ -317,3 +317,43 @@ func TestStatusRoleGuidance(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusRetroGuidanceMissing(t *testing.T) {
+	e := newEnv(t)
+	get := func(role string) StatusRoleInstructions {
+		st, err := e.eng.Status(e.ctx, e.project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range st.RoleInstructions {
+			if r.Role == role {
+				return r
+			}
+		}
+		t.Fatalf("no %s row", role)
+		return StatusRoleInstructions{}
+	}
+	if get(RoleForeman).RetroGuidanceMissing {
+		t.Error("not configured foreman warns")
+	}
+	e.setRole(RoleForeman, "an old foreman text")
+	e.setRole(RoleWorker, "an old worker text")
+	if get(RoleForeman).RetroGuidanceMissing {
+		t.Error("foreman text without retro_offered warns with retros off")
+	}
+	e.setSettings(`{"retro_min_tasks": 1}`)
+	if !get(RoleForeman).RetroGuidanceMissing {
+		t.Error("foreman text without retro_offered does not warn")
+	}
+	if get(RoleWorker).RetroGuidanceMissing {
+		t.Error("worker role warns")
+	}
+	def, err := defaults.ArchiveRoleText(defaults.Version, RoleForeman)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.setRole(RoleForeman, def)
+	if get(RoleForeman).RetroGuidanceMissing {
+		t.Error("default foreman text warns")
+	}
+}

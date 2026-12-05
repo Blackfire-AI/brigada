@@ -124,6 +124,12 @@ func TestRenderLanding(t *testing.T) {
 	if got := summary(landed); got != want {
 		t.Errorf("task_landed summary = %q, want %q", got, want)
 	}
+	// A landing whose check was skipped on an identical tree names the
+	// job whose check it reused (§7.1), never reading as a missing check.
+	reused := Item{Type: TypeEvent, Kind: "task_landed", Payload: []byte(`{"status":"done","branch":"main","commit":"9f21ab3","pushed":"pushed","check_reused_job":41}`)}
+	if got, want := summary(reused), "branch=main status=done commit=9f21ab3 pushed=pushed check=skipped on an identical tree, reusing job 41's"; got != want {
+		t.Errorf("task_landed summary = %q, want %q", got, want)
+	}
 	pushed := Item{Type: TypeEvent, Kind: "task_pushed", Payload: []byte(`{"status":"done","branch":"main","commit":"9f21ab3","pushed":"pushed"}`)}
 	if got := summary(pushed); got != "branch=main status=done commit=9f21ab3 pushed=pushed" {
 		t.Errorf("task_pushed summary = %q", got)

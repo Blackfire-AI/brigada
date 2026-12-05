@@ -253,6 +253,9 @@ func StatusSections(st Status) string {
 		}
 		line += importComparison(in.BehindRetro, in.RetroCommit, in.ChangedSinceImport)
 		lines = append(lines, line)
+		if in.RetroGuidanceMissing {
+			lines = append(lines, fmt.Sprintf("warning: %s instructions (project #%d) have no retro-offer guidance; run `brigada instructions diff foreman` to compare them with the shipped default and add its '## Retro offers' section, or `brigada init --take-default foreman` to reset them to it", in.Role, in.ProjectID))
+		}
 	}
 	for _, skill := range st.Skills {
 		line := fmt.Sprintf("skill %s (project #%d): %s, sha256 %s, used %d times", skill.Name, skill.ProjectID, skill.Description, skill.Digest, skill.TimesUsed)

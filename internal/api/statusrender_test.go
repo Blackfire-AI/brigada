@@ -521,3 +521,20 @@ func TestStatusSectionsRetroOffer(t *testing.T) {
 		t.Errorf("status without an offer = %q, want no offer line", got)
 	}
 }
+
+// TestStatusSectionsRetroGuidanceWarning: a foreman text with no
+// retro-offer guidance gets one warning line naming the fix.
+func TestStatusSectionsRetroGuidanceWarning(t *testing.T) {
+	st := Status{RoleInstructions: []engine.StatusRoleInstructions{
+		{ProjectID: 1, Role: "foreman", State: "file", Bytes: 9, Digest: "d1", RetroGuidanceMissing: true},
+		{ProjectID: 1, Role: "worker", State: "file", Bytes: 4, Digest: "d2"},
+	}}
+	out := StatusSections(st)
+	if strings.Count(out, "no retro-offer guidance") != 1 || !strings.Contains(out, "brigada instructions diff foreman") || !strings.Contains(out, "brigada init --take-default foreman") {
+		t.Errorf("status lacks the one warning:\n%s", out)
+	}
+	st.RoleInstructions[0].RetroGuidanceMissing = false
+	if out = StatusSections(st); strings.Contains(out, "retro-offer guidance") {
+		t.Errorf("warning without the flag:\n%s", out)
+	}
+}

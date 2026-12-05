@@ -96,6 +96,21 @@ func TestTableBlankNumberAndTitle(t *testing.T) {
 	}
 }
 
+// TestTableCheckReused: a landing that reused its approved head's check
+// says so beside its title (§7.1); one that ran its check shows the title
+// alone.
+func TestTableCheckReused(t *testing.T) {
+	rows := tableRows(t, []Item{
+		readableEvent("task_landed", 6, 0, `{"commit":"1234567890","check_reused_job":41}`),
+		readableEvent("task_landed", 6, 0, `{"commit":"1234567890"}`),
+	}, Titles{Tasks: map[int64]string{6: "six"}})
+	want := "10-20 15:02  task  #6  landed  six · check skipped on an identical tree, reusing job 41's  1234567\n" +
+		"10-20 15:02  task  #6  landed  six                                                         1234567\n"
+	if got := tableText(t, rows, FitWidths(rows), term.Style{}); got != want {
+		t.Errorf("table =\n%s\nwant\n%s", got, want)
+	}
+}
+
 func TestTableBranchReview(t *testing.T) {
 	rows := tableRows(t, []Item{
 		readableEvent("review_verdict", 0, 2900, `{"status":"approve","branch":"fix/x"}`),

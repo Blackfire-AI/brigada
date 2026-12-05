@@ -160,6 +160,10 @@ type eventPayload struct {
 	// AfterLandError is an after_land command's failure, reported in the
 	// record and the history, never undone (§6.3).
 	AfterLandError string `json:"after_land_error,omitempty"`
+	// CheckReusedJob is, on a task_landed whose landing check was
+	// skipped on an identical tree (§7.1), the job whose passing check
+	// the landing reused.
+	CheckReusedJob int64  `json:"check_reused_job,omitempty"`
 	Question       string `json:"question,omitempty"` // the worker's question (§5.4)
 	// ParkKind is the kind of the parking event a task_unattended names.
 	ParkKind string `json:"park_kind,omitempty"`

@@ -26,6 +26,7 @@ type wordsPayload struct {
 	Removed     int64   `json:"lines_removed"`
 	Reason      string  `json:"reason"`
 	Commit      string  `json:"commit"`
+	CheckReused int64   `json:"check_reused_job"`
 	Tasks       []int64 `json:"tasks"`
 	RetroTexts  []struct {
 		Key string `json:"key"`
@@ -42,6 +43,14 @@ func StoppedWork(branch string, files, added, removed int64) string {
 		text += fmt.Sprintf(" (%d files changed, +%d/-%d against the base)", files, added, removed)
 	}
 	return text
+}
+
+// CheckReused words a landing whose check was skipped on an identical
+// tree (§7.1): the job whose passing check it reused, so a skip never
+// reads as a missing check. The history's words, columns and key=value
+// summary all say it this way.
+func CheckReused(job int64) string {
+	return "check skipped on an identical tree, reusing job " + strconv.FormatInt(job, 10) + "'s"
 }
 
 // EventWords is an event in plain words, or false when its kind is not on
@@ -77,10 +86,14 @@ func EventWords(it Item, clock func(stamp string) string) (string, bool) {
 	case "task_done":
 		return task + " done", true
 	case "task_landed":
+		words := task + " landed"
 		if p.Pushed == "waiting" || p.Pushed == "local" {
-			return task + " landed, push waits", true
+			words += ", push waits"
 		}
-		return task + " landed", true
+		if p.CheckReused != 0 {
+			words += "; " + CheckReused(p.CheckReused)
+		}
+		return words, true
 	case "task_pushed":
 		return task + " pushed", true
 	case "task_failed":
@@ -166,10 +179,14 @@ func EventColumns(it Item, clock func(stamp string) string) (EventCols, bool) {
 	case "task_done":
 		return task("done")
 	case "task_landed":
+		cols := EventCols{Kind: "task", Number: it.TaskID, What: "landed"}
 		if p.Pushed == "waiting" || p.Pushed == "local" {
-			return task("landed, push waits")
+			cols.What = "landed, push waits"
 		}
-		return task("landed")
+		if p.CheckReused != 0 {
+			cols.Subject = CheckReused(p.CheckReused)
+		}
+		return cols, true
 	case "task_pushed":
 		return task("pushed")
 	case "task_failed":

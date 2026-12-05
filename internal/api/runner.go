@@ -203,6 +203,7 @@ func (s *Server) handleComplete(w http.ResponseWriter, r *http.Request, runnerID
 		Result:      req.Result,
 		Error:       req.Error,
 		CheckResult: req.CheckResult,
+		CheckRecord: req.CheckRecord,
 		SessionID:   req.SessionID,
 		Outcome:     req.Outcome,
 		ErrorKind:   req.ErrorKind,
@@ -424,6 +425,10 @@ type completeRequest struct {
 	// "artifacts" field here is ignored.
 	Outcome     string `json:"outcome,omitempty"`
 	CheckResult string `json:"check_result"`
+	// CheckRecord is, beside a passing check, the digest of the check
+	// command and setup the job ran (§7.1 "An identical tree is not
+	// checked again"); the engine keeps it on the job.
+	CheckRecord string `json:"check_record,omitempty"`
 	SessionID   string `json:"session_id"`
 	// ErrorKind and LimitUntil ride with an error: the failure's kind —
 	// the CLI's own, or the job's infrastructure (a failed setup §5.7,
@@ -522,6 +527,11 @@ type jobGrant struct {
 	// Branch the approving review judged: the runner lands that head or
 	// nothing. Empty when the author's result recorded none.
 	ApprovedHead string `json:"approved_head,omitempty"`
+	// ApprovedCheck is, for a land job's squash phase (§7.1 "An identical
+	// tree is not checked again"), the record of the job that pushed
+	// ApprovedHead: its id and its passing check's command and setup
+	// digest. Absent when the landing must run its check.
+	ApprovedCheck *engine.CheckedBy `json:"approved_check,omitempty"`
 	// LandTarget is, for a land job (§7.1), the branch the task's diff
 	// is squashed onto. Empty for every other kind.
 	LandTarget string `json:"land_target,omitempty"`
@@ -630,6 +640,7 @@ func jobGrantOf(g *engine.LeaseGrant) *jobGrant {
 		SeedBranch:      g.SeedBranch,
 		Branch:          g.Branch,
 		ApprovedHead:    g.ApprovedHead,
+		ApprovedCheck:   g.ApprovedCheck,
 		LandTarget:      g.LandTarget,
 		DefaultBranch:   g.DefaultBranch,
 		LandCommit:      g.LandCommit,

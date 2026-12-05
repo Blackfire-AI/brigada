@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/Blackfire-AI/brigada/internal/defaults"
 	"github.com/Blackfire-AI/brigada/internal/prompt"
@@ -146,6 +147,10 @@ type StatusRoleInstructions struct {
 	ChangedSinceImport *bool  `json:"changed_since_import"`
 	BehindRetro        bool   `json:"behind_retro,omitempty"`
 	Text               string `json:"text,omitempty"`
+	// RetroGuidanceMissing marks a configured foreman text with no
+	// retro-offer guidance: a text kept from before retro offers existed.
+	// It is set only while the project's retro_min_tasks is above 0.
+	RetroGuidanceMissing bool `json:"retro_guidance_missing,omitempty"`
 }
 
 type StatusSkill struct {
@@ -200,6 +205,10 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 	var roles []StatusRoleInstructions
 	var skills []StatusSkill
 	for _, p := range projects {
+		retroMin, err := retroMinTasksTx(tx, p.id)
+		if err != nil {
+			return nil, nil, err
+		}
 		for _, role := range RoleKeys {
 			ri, err := roleInstructionTx(tx, p.id, p.repo, role)
 			if err != nil {
@@ -214,6 +223,7 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 			if ri.State != RoleStateNotConfigured {
 				s.Source, s.Bytes, s.Digest = ri.Source, ri.Bytes, ri.Digest
 				s.RetroCommit, s.ReplacedDigest = ri.RetroCommit, ri.ReplacedDigest
+				s.RetroGuidanceMissing = role == RoleForeman && retroMin > 0 && !strings.Contains(ri.Text, "retro_offered")
 			}
 			if ri.Source == SourceGenerated {
 				// A seeded row names the defaults version it was recorded

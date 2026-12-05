@@ -5,6 +5,14 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The `retro_offered` wake line ends with how to answer the offer: a `plan_create` holding one task with `retro` set and only a spec, or nothing, and that an unanswered offer lapses and is offered again (#303).
+
+### Added
+
+- `status` warns, under each foreman row, when retros are on (`retro_min_tasks` above 0) and the foreman's text has no retro-offer guidance, so a text that predates retro offers is found; the warning names `brigada instructions diff foreman` and `brigada init --take-default foreman` (#303).
+
 ## [1.7.0] - 2026-12-04
 
 Adds the retro: with `retro_min_tasks` set, brigada offers the foreman a retro once enough troubled tasks have settled, and a landed retro changes the project's role files and skills. It is experimental and off by default. Four store migrations (0096 to 0099): once a 1.7.0 engine has opened the store, an older binary refuses it. Update the runners with the engine and restart both after you upgrade.

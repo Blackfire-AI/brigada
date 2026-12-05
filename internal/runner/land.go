@@ -70,6 +70,9 @@ type landRecordJSON struct {
 	// RetroTexts are, for a landed retro member, the listed files its
 	// squashed commit changed, read from that commit (§12.3, §14.4).
 	RetroTexts []engine.RetroText `json:"retro_texts,omitempty"`
+	// CheckReusedJob is the job whose passing check the landing reused
+	// on an identical tree (§7.1), 0 when the check ran here.
+	CheckReusedJob int64 `json:"check_reused_job,omitempty"`
 }
 
 // pushRecordJSON is a push phase's completion (§7.1): the landing
@@ -290,21 +293,23 @@ type landOutcome struct {
 	pushErr      string
 	predecessor  string
 	retroTexts   []engine.RetroText
+	checkReused  int64
 }
 
 func (o *landOutcome) record() landRecordJSON {
 	return landRecordJSON{
-		TargetBranch:  o.target,
-		Commit:        o.commit,
-		CheckPassed:   o.checkOK,
-		Pushed:        o.pushed,
-		PushCmd:       o.pushCmd,
-		AfterLandErr:  o.afterErr,
-		ConflictFiles: o.conflict,
-		ConflictRef:   o.conflictRef,
-		CheckLog:      o.checkLog,
-		Predecessor:   o.predecessor,
-		RetroTexts:    o.retroTexts,
+		TargetBranch:   o.target,
+		Commit:         o.commit,
+		CheckPassed:    o.checkOK,
+		Pushed:         o.pushed,
+		PushCmd:        o.pushCmd,
+		AfterLandErr:   o.afterErr,
+		ConflictFiles:  o.conflict,
+		ConflictRef:    o.conflictRef,
+		CheckLog:       o.checkLog,
+		Predecessor:    o.predecessor,
+		RetroTexts:     o.retroTexts,
+		CheckReusedJob: o.checkReused,
 	}
 }
 
@@ -413,9 +418,14 @@ func (r *jobRun) landAttempt(ctx context.Context, dir string) (*landOutcome, err
 			return nil, err
 		}
 	}
-	failed, output, err := r.landCheck(ctx, dir, fmt.Sprintf("job-%d-check.log", grant.JobID), "")
-	if err != nil {
-		return nil, err
+	// The result may be the very tree the approved head's own check
+	// passed on (§7.1): that check is reused, and none runs here.
+	o.checkReused = r.landCheckReuse(ctx, dir, grant.ApprovedHead, grant.ApprovedCheck)
+	failed, output := false, ""
+	if o.checkReused == 0 {
+		if failed, output, err = r.landCheck(ctx, dir, fmt.Sprintf("job-%d-check.log", grant.JobID), ""); err != nil {
+			return nil, err
+		}
 	}
 	if failed {
 		// §7.1: the check's failure is the landing's outcome; the log is
@@ -682,6 +692,39 @@ func (r *jobRun) landCheck(ctx context.Context, dir, name, header string) (faile
 		r.cfg.Log.WarnContext(ctx, "save the landing check log", "job_id", grant.JobID, "err", err)
 	}
 	return true, check.Output, nil
+}
+
+// landCheckReuse names the job whose passing check the landing at the
+// clone's HEAD reuses (§7.1 "An identical tree is not checked again"), or
+// 0 when the check must run. It reuses one only when the land job has a
+// check to run and no extra repositories — whose heads feed a check
+// without being part of the tree — the job that pushed approvedHead
+// recorded a passing check (checked), that record's command and setup
+// are the ones this job would run, and HEAD's tree is approvedHead's. A
+// target that moved since the task's base changes the tree, so its
+// landing runs the check; anything git cannot answer runs it too.
+func (r *jobRun) landCheckReuse(ctx context.Context, dir, approvedHead string, checked *engine.CheckedBy) int64 {
+	grant := r.grant
+	if grant.CheckCmd == "" || checked == nil || checked.JobID == 0 || approvedHead == "" || len(grant.ExtraRepos) > 0 {
+		return 0
+	}
+	if checked.Record == "" || checked.Record != checkRecord(grant.CheckCmd, grant.Setup) {
+		return 0
+	}
+	head, err := r.landText(ctx, dir, "rev-parse", "--verify", "HEAD^{tree}")
+	if err != nil {
+		return 0
+	}
+	approved, err := r.landText(ctx, dir, "rev-parse", "--verify", approvedHead+"^{tree}")
+	if err != nil {
+		return 0
+	}
+	if h := strings.TrimSpace(head); h == "" || h != strings.TrimSpace(approved) {
+		return 0
+	}
+	r.cfg.Log.InfoContext(ctx, "the landing's tree is the approved head's; reusing its check",
+		"job_id", grant.JobID, "approved_head", approvedHead, "checked_by", checked.JobID)
+	return checked.JobID
 }
 
 // runLandPushPhase performs the push phase of an already-recorded
