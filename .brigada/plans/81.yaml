@@ -102,8 +102,8 @@ tasks:
     base: "base-convert"
     tier: heavy
     effort: medium
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-505"
     rounds: 0
   - id: 509
     name: "roles-tool"
