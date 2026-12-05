@@ -7,7 +7,7 @@ title: "#305: land job skips the landing check on an identical tree"
 repo: "github.com/Blackfire-AI/brigada"
 state: reviewing
 created: 2026-12-05T20:24:49.832697841Z
-updated: 2026-12-05T20:28:50.055353223Z
+updated: 2026-12-05T20:29:28.547079707Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -31,6 +31,7 @@ tasks:
     class: "implement"
     deps: []
     base: ""
+    tier: heavy
     effort: medium
     skills: ["schema-migration"]
     state: pending
