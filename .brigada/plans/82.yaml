@@ -33,6 +33,6 @@ tasks:
     base: ""
     effort: medium
     skills: ["surface-parity"]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-511"
     rounds: 0
