@@ -11,6 +11,7 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The `instructions_base` key of `.brigada/project.yaml` (experimental): a map from each role to `default` or `none`, saying whether the role's text builds on brigada's shipped default; an absent key, or a role it leaves out, is `none`, so every existing project runs exactly the texts it ran. A task records each role's base with its defaults version and digest when it is created (migration 0101), so an upgrade never changes a created task's text. Prompts do not carry the base yet (#310).
 - `status` warns, under each foreman row, when retros are on (`retro_min_tasks` above 0) and the foreman's text has no retro-offer guidance, so a text that predates retro offers is found; the warning names `brigada instructions diff foreman` and `brigada init --take-default foreman` (#303).
 
 ## [1.7.0] - 2026-12-04

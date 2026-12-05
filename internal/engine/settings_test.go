@@ -120,6 +120,7 @@ func TestProjectSettingsView(t *testing.T) {
 		{Key: SettingTracker, Value: "auto", Default: true, Source: SourceDefault},
 		{Key: SettingTrackerURL, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingInstructions, Value: "none", Default: true, Source: SourceDefault},
+		{Key: configKeyInstructionsBase, Value: "none", Default: true, Source: SourceDefault},
 		{Key: configKeySkillsDir, Value: DefaultSkillsDir, Default: true, Source: SourceDefault},
 	}
 	if len(got.Settings) != len(want) {
@@ -134,7 +135,7 @@ func TestProjectSettingsView(t *testing.T) {
 		t.Errorf("stored settings %s lost an unrelated key", raw)
 	}
 	read, err := e.eng.ProjectSettings(e.ctx, envRepo)
-	if err != nil || read == nil || len(read.Settings) != len(SettingKeys)+1 || read.Settings[0].Value != "3" {
+	if err != nil || read == nil || len(read.Settings) != len(SettingKeys)+2 || read.Settings[0].Value != "3" {
 		t.Fatalf("read = %+v, %v", read, err)
 	}
 	if none, err := e.eng.ProjectSettings(e.ctx, "https://example.invalid/none.git"); err != nil || none != nil {
