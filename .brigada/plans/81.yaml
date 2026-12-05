@@ -7,7 +7,7 @@ title: "#311: compress the shipped role defaults and default skills (defaults 1.
 repo: "github.com/Blackfire-AI/brigada"
 state: reviewing
 created: 2026-12-05T22:07:34.208605099Z
-updated: 2026-12-05T22:22:39.359282071Z
+updated: 2026-12-05T22:23:18.524614522Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
