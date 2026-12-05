@@ -68,21 +68,44 @@ func retroRunnerRegisteredTx(tx *sql.Tx) (bool, error) {
 // instructions map, in role order, less a role under a local override and
 // a role no import recorded a file for, then the pattern
 // <skills_dir>/*/SKILL.md over the skills directory the task recorded.
-// The engine names them, never the worker or the foreman.
+// The engine names them, never the worker or the foreman. A role file
+// holds the project's rules alone on base: default (§5.9); the base is
+// the binary's and never a file, so no listed path names it, and the
+// retro's prompts carry it as reference data instead (retroGuidanceTx).
 func retroFilesTx(tx *sql.Tx, taskID int64) ([]string, error) {
 	retro, err := retroTaskTx(tx, taskID)
 	if err != nil || !retro {
 		return nil, err
 	}
-	var project int64
-	if err := tx.QueryRow(`SELECT p.project_id FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE t.id = ?`, taskID).
-		Scan(&project); err != nil {
-		return nil, fmt.Errorf("read the project of retro task %d: %w", taskID, err)
+	project, err := taskProjectTx(tx, taskID)
+	if err != nil {
+		return nil, err
 	}
 	skillsDir, err := taskSkillsDirTx(tx, taskID)
 	if err != nil {
 		return nil, err
 	}
+	roles, err := retroRoleFilesTx(tx, project)
+	if err != nil {
+		return nil, err
+	}
+	files := []string{}
+	for _, r := range roles {
+		files = append(files, r.path)
+	}
+	return append(files, path.Join(skillsDir, retroSkillFile)), nil
+}
+
+// retroRoleFile is one listed role of a retro (§14.2, §14.3) and the
+// file holding its text.
+type retroRoleFile struct {
+	role, path string
+}
+
+// retroRoleFilesTx lists a project's roles a retro may edit, in role
+// order, each with its file: a role an import recorded a file for and no
+// local override holds.
+func retroRoleFilesTx(tx *sql.Tx, project int64) ([]retroRoleFile, error) {
 	paths := map[string]string{}
 	rows, err := tx.Query("SELECT role, path FROM role_instructions WHERE project_id = ? AND source <> ? AND path <> ''", project, SourceLocal)
 	if err != nil {
@@ -101,13 +124,23 @@ func retroFilesTx(tx *sql.Tx, taskID int64) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read the role files of project %d: %w", project, err)
 	}
-	files := []string{}
+	var out []retroRoleFile
 	for _, role := range RoleKeys {
 		if p, ok := paths[role]; ok {
-			files = append(files, p)
+			out = append(out, retroRoleFile{role: role, path: p})
 		}
 	}
-	return append(files, path.Join(skillsDir, retroSkillFile)), nil
+	return out, nil
+}
+
+// taskProjectTx reads the project of a task through its plan.
+func taskProjectTx(tx *sql.Tx, taskID int64) (int64, error) {
+	var project int64
+	if err := tx.QueryRow(`SELECT p.project_id FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE t.id = ?`, taskID).
+		Scan(&project); err != nil {
+		return 0, fmt.Errorf("read the project of task %d: %w", taskID, err)
+	}
+	return project, nil
 }
 
 // recordRoleFilesTx keeps the file the import's instructions map names

@@ -627,7 +627,8 @@ type promptMeta struct {
 	// InstructionsBase and ReviewerBase are the digests of the bases
 	// (§5.9 'Two layers') the prompt carried before the texts above, and
 	// BaseVersion the defaults version they came from; empty for a role
-	// on base: none.
+	// on base: none. A retro's prompts carry no role text, and their
+	// BaseVersion names the version of the base references (§14.2).
 	InstructionsBase string `json:"instructions_base,omitempty"`
 	ReviewerBase     string `json:"reviewer_base,omitempty"`
 	BaseVersion      string `json:"base_version,omitempty"`
@@ -777,10 +778,10 @@ func taskWorkerGuidanceTx(tx *sql.Tx, taskID int64) ([]prompt.Option, string, er
 	}
 	// A retro's prompts carry its evidence and no role text or skill
 	// (§14.2); the note rides them as any worker prompt's.
-	if retro, ok, err := retroGuidanceTx(tx, taskID); err != nil {
+	if retro, baseVersion, ok, err := retroGuidanceTx(tx, taskID); err != nil {
 		return nil, "", err
 	} else if ok {
-		return append(retro, prompt.WithTaskNote(note)), marshalPromptMeta(promptMeta{Template: prompt.RetroWorkerTemplateVersion}), nil
+		return append(retro, prompt.WithTaskNote(note)), marshalPromptMeta(promptMeta{Template: prompt.RetroWorkerTemplateVersion, BaseVersion: baseVersion}), nil
 	}
 	return append(workerGuidance(ti), prompt.WithSkillsDir(dir), prompt.WithTaskNote(note)), marshalPromptMeta(workerPromptMeta(ti)), nil
 }
@@ -798,10 +799,10 @@ func taskReviewerGuidanceTx(tx *sql.Tx, taskID int64) ([]prompt.Option, string, 
 	if err != nil {
 		return nil, "", err
 	}
-	if retro, ok, err := retroGuidanceTx(tx, taskID); err != nil {
+	if retro, baseVersion, ok, err := retroGuidanceTx(tx, taskID); err != nil {
 		return nil, "", err
 	} else if ok {
-		return retro, marshalPromptMeta(promptMeta{Template: prompt.RetroReviewTemplateVersion}), nil
+		return retro, marshalPromptMeta(promptMeta{Template: prompt.RetroReviewTemplateVersion, BaseVersion: baseVersion}), nil
 	}
 	return append(reviewerGuidance(ti), prompt.WithSkillsDir(dir)), marshalPromptMeta(reviewerPromptMeta(ti)), nil
 }

@@ -158,9 +158,10 @@ type StatusRoleInstructions struct {
 	BaseBytes   int    `json:"base_bytes,omitempty"`
 	BaseText    string `json:"base_text,omitempty"`
 	RulesText   string `json:"rules_text,omitempty"`
-	// RetroGuidanceMissing marks a configured foreman text with no
-	// retro-offer guidance: a text kept from before retro offers existed.
-	// It is set only while the project's retro_min_tasks is above 0.
+	// RetroGuidanceMissing marks a configured foreman text on base: none
+	// with no retro-offer guidance: a text kept from before retro offers
+	// existed. It is set only while the project's retro_min_tasks is above
+	// 0; on base: default the base carries the guidance (§14.5).
 	RetroGuidanceMissing bool `json:"retro_guidance_missing,omitempty"`
 }
 
@@ -241,7 +242,10 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 			if ri.State != RoleStateNotConfigured {
 				s.Source, s.Bytes, s.Digest = ri.Source, ri.Bytes, ri.Digest
 				s.RetroCommit, s.ReplacedDigest = ri.RetroCommit, ri.ReplacedDigest
-				s.RetroGuidanceMissing = role == RoleForeman && retroMin > 0 && !strings.Contains(ri.Text, "retro_offered")
+				// On base: default the base carries the retro-offer
+				// guidance, and the rules hold only what the project adds
+				// (§14.5), so only a text on none can lack it.
+				s.RetroGuidanceMissing = role == RoleForeman && base == nil && retroMin > 0 && !strings.Contains(ri.Text, "retro_offered")
 			}
 			if ri.Source == SourceGenerated {
 				// A seeded row names the defaults version it was recorded

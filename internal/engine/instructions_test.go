@@ -318,6 +318,8 @@ func TestStatusRoleGuidance(t *testing.T) {
 	}
 }
 
+// TestStatusRetroGuidanceMissing: with retros on, a foreman text on base:
+// none with no retro-offer guidance warns; on base: default it never does.
 func TestStatusRetroGuidanceMissing(t *testing.T) {
 	e := newEnv(t)
 	get := func(role string) StatusRoleInstructions {
@@ -355,5 +357,16 @@ func TestStatusRetroGuidanceMissing(t *testing.T) {
 	e.setRole(RoleForeman, def)
 	if get(RoleForeman).RetroGuidanceMissing {
 		t.Error("default foreman text warns")
+	}
+	// The warning is for base: none alone (§14.5): on default the base
+	// carries the guidance, and the rules hold only what the project adds.
+	e.setRole(RoleForeman, "an old foreman text")
+	e.setBaseAll(InstructionsBaseDefault)
+	if r := get(RoleForeman); r.RetroGuidanceMissing || r.Base != InstructionsBaseDefault {
+		t.Errorf("foreman rules on base default = %+v, want no warning", r)
+	}
+	e.setBaseAll(InstructionsBaseNone)
+	if !get(RoleForeman).RetroGuidanceMissing {
+		t.Error("foreman text without retro_offered on base none does not warn")
 	}
 }

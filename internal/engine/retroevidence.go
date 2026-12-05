@@ -19,25 +19,68 @@ const retroEffectRetros = 3
 
 // retroGuidanceTx is a retro task's guidance, in the place
 // taskWorkerGuidanceTx and taskReviewerGuidanceTx give an ordinary
-// task's: the evidence and the listed files, and no role text or skill
-// (§14.2, §14.3). ok is false
-// for a task that is no retro.
-func retroGuidanceTx(tx *sql.Tx, taskID int64) (opts []prompt.Option, ok bool, err error) {
+// task's: the evidence, the listed files and, for each listed role on
+// base: default, that role's base as read-only reference data, and no
+// role text or skill (§14.2, §14.3). baseVersion is the defaults
+// version of the bases carried, "" for none. ok is false for a task that is no
+// retro.
+func retroGuidanceTx(tx *sql.Tx, taskID int64) (opts []prompt.Option, baseVersion string, ok bool, err error) {
 	retro, err := retroTaskTx(tx, taskID)
 	if err != nil || !retro {
-		return nil, false, err
+		return nil, "", false, err
 	}
 	evidence, err := retroEvidenceTx(tx, taskID)
 	if err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 	// The work and fix prompts list the files the retro may edit
 	// (§14.3), as the grant carries them for the scope check.
 	files, err := retroFilesTx(tx, taskID)
 	if err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
-	return []prompt.Option{prompt.WithRetroEvidence(evidence), prompt.WithRetroFiles(files)}, true, nil
+	bases, baseVersion, err := retroBasesTx(tx, taskID)
+	if err != nil {
+		return nil, "", false, err
+	}
+	return []prompt.Option{prompt.WithRetroEvidence(evidence), prompt.WithRetroFiles(files), prompt.WithRetroBases(bases)}, baseVersion, true, nil
+}
+
+// retroBasesTx resolves the base of each listed role of a retro on base:
+// default (§14.2): brigada's shipped default in the running binary, which
+// the role's rules file builds on, with the defaults version it came from.
+// A role on none, under a local override or not configured carries none.
+// The references together are bounded at prompt.RetroBasesBound bytes,
+// on top of the evidence; each shipped base is within 8192 bytes (a test
+// in internal/defaults), so the bound holds by construction and a breach
+// is refused rather than cut.
+func retroBasesTx(tx *sql.Tx, taskID int64) ([]prompt.RetroBase, string, error) {
+	project, err := taskProjectTx(tx, taskID)
+	if err != nil {
+		return nil, "", err
+	}
+	roles, err := retroRoleFilesTx(tx, project)
+	if err != nil {
+		return nil, "", err
+	}
+	var bases []prompt.RetroBase
+	version, total := "", 0
+	for _, r := range roles {
+		base, err := roleBaseTx(tx, project, r.role)
+		if err != nil {
+			return nil, "", err
+		}
+		if base == nil || base.Text == "" {
+			continue
+		}
+		total += len(base.Text)
+		bases = append(bases, prompt.RetroBase{Role: r.role, File: r.path, Text: base.Text})
+		version = base.Version
+	}
+	if total > prompt.RetroBasesBound {
+		return nil, "", fmt.Errorf("the base references of retro task %d are %d bytes, over the %d-byte bound", taskID, total, prompt.RetroBasesBound)
+	}
+	return bases, version, nil
 }
 
 // retroEvidenceTx composes the evidence of a retro task (§14.2): a share

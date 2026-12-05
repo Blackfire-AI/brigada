@@ -108,7 +108,7 @@ var workerTemplate = strings.ReplaceAll(workerTemplateSrc, "%FENCE%", "```")
 // or check result can close its own section and pose as template text.
 // Any spelling counts — upper or mixed case, inner spaces — since a
 // model reads tags loosely.
-var delimiterTags = regexp.MustCompile(`(?i)<\s*(/?)\s*(skill|diff|event|user-message|digest|task-spec|task-note|task-skill|feedback|check-result|check-command|project-instructions|foreman-instructions|plan-review-instructions|worker-instructions|reviewer-instructions|worker-default|reviewer-default|foreman-default|plan-review-default|fix-summary|plan-review-input|check-log|conflict-merge|retro-evidence|retro-files)(\s+[^\s<>][^<>]*?)?\s*>`)
+var delimiterTags = regexp.MustCompile(`(?i)<\s*(/?)\s*(skill|diff|event|user-message|digest|task-spec|task-note|task-skill|feedback|check-result|check-command|project-instructions|foreman-instructions|plan-review-instructions|worker-instructions|reviewer-instructions|worker-default|reviewer-default|foreman-default|plan-review-default|fix-summary|plan-review-input|check-log|conflict-merge|retro-evidence|retro-files|retro-base)(\s+[^\s<>][^<>]*?)?\s*>`)
 
 // neutralize defuses the delimiter tags inside verbatim data (§1.4).
 func neutralize(data string) string {
@@ -152,6 +152,9 @@ type options struct {
 	evidence string
 	// retroFiles are the retro's listed files (WithRetroFiles).
 	retroFiles []string
+	// retroBases are the bases of the retro's listed roles on base:
+	// default (WithRetroBases), read-only reference data.
+	retroBases []RetroBase
 	// The bases of the four roles (§5.9 'Two layers'): brigada's shipped
 	// default a role on base: default builds on, rendered before the
 	// role's rules in its own delimiters. Empty for a role on none.
@@ -311,6 +314,15 @@ func WithRetroEvidence(evidence string) Option {
 // retro's contract. None names no section, and the contract's rule alone
 // says which files they are.
 func WithRetroFiles(files []string) Option { return func(o *options) { o.retroFiles = files } }
+
+// WithRetroBases adds to a retro's work, fix and review prompts the base
+// of each listed role on base: default (§14.2, §5.9 'Two layers'):
+// brigada's shipped default the role's rules file builds on, as read-only
+// reference data in its own <retro-base> section after the evidence, so a
+// rule the retro writes neither repeats nor contradicts it. The base is
+// never a file the retro edits. None adds nothing, and the prompt is what
+// it was without it.
+func WithRetroBases(bases []RetroBase) Option { return func(o *options) { o.retroBases = bases } }
 
 // WithTaskNote adds the task's pending note (§6.2): words the foreman or
 // the user left for the task's next job, verbatim in their own
@@ -548,6 +560,7 @@ func composeWorkerPrompt(spec, check, followup string, o options) string {
 		b.WriteString(retroWorkerContract)
 		b.WriteString(retroFilesSection(o.retroFiles))
 		b.WriteString(retroEvidenceSection(o.evidence))
+		b.WriteString(retroBasesSection(o.retroBases))
 	} else {
 		b.WriteString(workerInstructionsSection(o.workerBase, o.instructions))
 		b.WriteString(skillsSection(o, false))
@@ -698,6 +711,7 @@ func ComposeReviewPrompt(spec, feedback, checkResult, base, branch string, opts 
 	if o.retro {
 		b.WriteString(refs.Replace(retroReviewTemplate))
 		b.WriteString(retroEvidenceSection(o.evidence))
+		b.WriteString(retroBasesSection(o.retroBases))
 	} else {
 		b.WriteString(refs.Replace(reviewTemplate))
 		b.WriteString(reviewerInstructionsSection(o.reviewerBase, o.reviewer))

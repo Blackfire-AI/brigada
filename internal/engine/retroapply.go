@@ -133,7 +133,12 @@ type retroWrite struct {
 // (§14.2), and retro_applied names each text's old and new digests. Any
 // failure — a text that fails validation, or none carried at all — stores
 // nothing and records retro_apply_failed, a judgment event that wakes the
-// foreman with the reason; the landing stands either way.
+// foreman with the reason; the landing stands either way. A role's text is
+// the project's rules alone and is stored as such: the application never
+// writes a base or the instructions_base setting, so on base: default the
+// role still composes the binary's base followed by the retro's rules
+// (§5.9 'Two layers', §14.2), and a text for any other file — a default's
+// among them — is no listed file and refuses the application.
 func (e *Engine) applyRetroTx(tx *sql.Tx, project, taskID int64, commit string, texts []RetroText, now time.Time) error {
 	writes, why, err := planRetroWritesTx(tx, project, taskID, texts)
 	if err != nil {

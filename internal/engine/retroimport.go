@@ -65,7 +65,9 @@ func retroReplacedLine(commit, text string) string {
 }
 
 // storedRetroRolesTx reads the project's role rows a landed retro stored,
-// keyed by role; none when the repo has no project yet.
+// keyed by role; none when the repo has no project yet. A row holds the
+// project's rules alone, never a base (§5.9), so its digest compares with
+// the role file's as the file holds them, whatever the role's base.
 func storedRetroRolesTx(tx *sql.Tx, repoURL string) (map[string]RoleInstruction, error) {
 	var project int64
 	err := lookupProjectTx(tx, repoURL, "id", &project)
