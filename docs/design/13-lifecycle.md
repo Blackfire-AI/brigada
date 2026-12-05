@@ -122,7 +122,7 @@ It adds no hook and no permission entry, so `plan_approve` and `plan_reject` sta
 
 **`.brigada/project.yaml`.** The portable, versioned, shareable repository configuration, committed by the user so it travels to colleagues and machines. The cost: one brigada-owned file in the user's repo.
 
-Only nonsecret repo-level intent goes in it: the canonical repo identity, the default check, the worker-tool policy, the `instructions` map (repo-relative paths to the project's text per role, read by the client at import; `instructions_file` is its 1.0 alias for the worker text, §5.9), `skills_dir` (§5.10), and project defaults and preferences. Accounts, credentials and tokens, local executable and state paths, detected login state and machine overrides never do; they stay local.
+Only nonsecret repo-level intent goes in it: the canonical repo identity, the default check, the worker-tool policy, the `instructions` map (repo-relative paths to the project's text per role, read by the client at import; `instructions_file` is its 1.0 alias for the worker text, §5.9), the `instructions_base` map (per role `default` or `none`, whether the role's text builds on the shipped default, §5.9), `skills_dir` (§5.10), and project defaults and preferences. Accounts, credentials and tokens, local executable and state paths, detected login state and machine overrides never do; they stay local.
 
 Init writes it additively and reviewably (a new file, or a diff the user approves) and never commits or pushes it — the push probe of §13.1 is the one exception, a scratch ref pushed to and deleted from the remote. The client reads the file and sends its content over the API, so the engine never reads a repo path (product §5 rule 6).
 
