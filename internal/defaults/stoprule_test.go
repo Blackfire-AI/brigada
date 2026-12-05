@@ -38,7 +38,7 @@ func TestMissingSectionRules(t *testing.T) {
 }
 
 // TestRetroOfferRule pins the foreman paragraph on answering a retro offer
-// (defaults 1.5.0, design §14.1) and that older versions do not carry it.
+// (added in defaults 1.5.0, design §14.1) and that older versions do not carry it.
 func TestRetroOfferRule(t *testing.T) {
 	live, err := LiveRoleText("foreman")
 	if err != nil {
