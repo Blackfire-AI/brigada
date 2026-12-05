@@ -197,6 +197,9 @@ type Completion struct {
 	Result      string
 	Error       string
 	CheckResult string
+	// CheckRecord is the digest of the check command and setup a passing
+	// check ran (§7.1), set beside CheckResult.
+	CheckRecord string
 	SessionID   string
 	Outcome     string
 	// ErrorKind sorts an Error: the adapter's kind for a CLI failure
@@ -219,6 +222,7 @@ func (c *Client) Complete(ctx context.Context, jobID int64, leaseID string, comp
 		Result:          comp.Result,
 		Error:           comp.Error,
 		CheckResult:     comp.CheckResult,
+		CheckRecord:     comp.CheckRecord,
 		SessionID:       comp.SessionID,
 		Outcome:         comp.Outcome,
 		ErrorKind:       comp.ErrorKind,

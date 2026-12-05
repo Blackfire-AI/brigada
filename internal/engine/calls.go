@@ -262,6 +262,11 @@ type Completion struct {
 	Result      string
 	Error       string
 	CheckResult string
+	// CheckRecord is, with a passing check, the digest of what the check
+	// ran — its command and the setup run before it (§7.1 "An identical
+	// tree is not checked again"). Kept on the job only beside a check
+	// that ran and passed.
+	CheckRecord string
 	SessionID   string
 	Outcome     string
 	// ErrorKind sorts an Error — "limit" when the CLI hit its
@@ -404,12 +409,16 @@ func (e *Engine) completeTx(tx *sql.Tx, owner, jobID int64, leaseID string, c Co
 		return "", err
 	}
 	accrue := accrualFrom(job.LastLeased, now)
+	checkRecord := ""
+	if _, ran := parseCheckResult(c.CheckResult); ran && checkPassed(c.CheckResult) && c.Error == "" {
+		checkRecord = c.CheckRecord
+	}
 	if _, err := tx.Exec(`UPDATE jobs SET status = ?, result = ?, done_lease = ?,
 		lease_expires_at = NULL, last_leased = NULL, queued_at = NULL,
-		leased_seconds = leased_seconds + ?, updated_at = ?,
+		leased_seconds = leased_seconds + ?, updated_at = ?, check_record = ?,
 		check_result = COALESCE(NULLIF(?, ''), check_result), error_kind = ?,
 		input_tokens = ?, output_tokens = ?, cached_input_tokens = ?, reasoning_tokens = ?, cost_usd = ?, session_cost_usd = ?, wall_seconds = ?, model_calls = ?
-		WHERE id = ?`, status, string(result), leaseID, accrue, fmtTime(now), c.CheckResult, errorKind,
+		WHERE id = ?`, status, string(result), leaseID, accrue, fmtTime(now), checkRecord, c.CheckResult, errorKind,
 		usage.InputTokens, usage.OutputTokens, usage.CachedInputTokens, usage.ReasoningTokens, cost, sessionCost, c.WallSeconds, usage.ModelCalls, job.ID); err != nil {
 		return "", fmt.Errorf("finish job %d: %w", job.ID, err)
 	}

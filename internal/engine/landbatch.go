@@ -420,6 +420,11 @@ type LandMember struct {
 	// by remote evidence"), empty when none did: the runner recognizes the
 	// member's published landing by it as well as by ApprovedHead.
 	RecordedHead string `json:"recorded_head,omitempty"`
+	// ApprovedCheck is the record of the job that pushed ApprovedHead
+	// (§7.1 "An identical tree is not checked again"), as the single
+	// grant's: nil when that job recorded no passing check or the member
+	// has extra repositories, and the member's check then runs.
+	ApprovedCheck *CheckedBy `json:"approved_check,omitempty"`
 }
 
 // The outcomes a batch completion reports per member (§12.3).
@@ -631,6 +636,9 @@ func (e *Engine) landBatchGrantMembersTx(tx *sql.Tx, j *jobRow, now time.Time) (
 			return nil, fmt.Errorf("read task %d: %w", id, err)
 		}
 		if m.ApprovedHead, err = approvedHeadTx(tx, id); err != nil {
+			return nil, err
+		}
+		if m.ApprovedCheck, err = approvedCheckTx(tx, id); err != nil {
 			return nil, err
 		}
 		// A member a lost lease attempted carries the input that attempt

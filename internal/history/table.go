@@ -69,6 +69,15 @@ func EventRow(it Item, loc *time.Location, titles Titles) (TableRow, bool) {
 		title = titles.Plans[cols.Number]
 	case "task":
 		title = titles.Tasks[cols.Number]
+		// A landing that reused its approved head's check says so beside
+		// the title (§7.1), so the skip never reads as a missing check.
+		if it.Kind == "task_landed" && cols.Subject != "" {
+			if title == "" {
+				title = cols.Subject
+			} else {
+				title += " · " + cols.Subject
+			}
+		}
 	case "review":
 		if cols.Number != 0 {
 			title = titles.Tasks[cols.Number]

@@ -944,6 +944,10 @@ func (r *jobRun) finishDone(ctx context.Context, ws *workspace, result *WorkerRe
 		if check.Failed() {
 			// §5.5: a failed check is the job's outcome, not a footnote.
 			result.Status = statusCheckFail
+		} else {
+			// A passing check records what it ran (§7.1): a landing of
+			// this head on an identical tree reuses it.
+			comp.CheckRecord = checkRecord(r.grant.CheckCmd, r.grant.Setup)
 		}
 	}
 	return true
