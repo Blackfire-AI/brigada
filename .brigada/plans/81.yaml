@@ -69,7 +69,7 @@ tasks:
     base: "base-setting-2"
     tier: heavy
     effort: medium
-    state: reviewing
+    state: done
     branch: "brigada/task-502"
     rounds: 0
   - id: 503
@@ -80,7 +80,7 @@ tasks:
     base: "base-prompt"
     effort: medium
     skills: ["cli-flag", "surface-parity"]
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 504
