@@ -81,6 +81,12 @@ exit, at once:
 3. Restart the watcher with `--cursor` and the line's cursor, until
    the work is landed and reported.
 
+A `retro_offered` event is the foreman's to answer: it turns the
+offered tasks' record into a retro task. The operator does not ignore
+it. When an offer is open, or offers keep lapsing (`retro_lapsed`),
+tell the user the offered tasks and their flags, and ask whether to
+have the foreman run the retro.
+
 For detail:
 
 - `brigada status --json`: `plans`, `needs_you`, `report`;
@@ -136,7 +142,10 @@ engine/runner restart procedure:
   `brigada start`.
 
 Finish with the spec reference, what landed, the verification
-evidence, the follow-ups resolved and anything still waiting. Hand
+evidence, the follow-ups resolved and anything still waiting. Report
+a `retro_applied` event (the landed retro's texts were stored) and a
+`retro_apply_failed` event (they were not, and the foreman decides
+next) as well. Hand
 the user nothing mechanical: a command you can run, run it.
 
 ## Instructions and skills
