@@ -69,7 +69,7 @@ tasks:
     base: "base-setting-2"
     tier: heavy
     effort: medium
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 503
@@ -124,6 +124,6 @@ tasks:
     tier: heavy
     effort: medium
     skills: ["config-setting", "schema-migration"]
-    state: reviewing
+    state: done
     branch: "brigada/task-510"
     rounds: 0
