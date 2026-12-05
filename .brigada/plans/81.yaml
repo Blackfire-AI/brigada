@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 81
-title: "Instructions per role (#119) and task skills (#117): design §5.9, §5.10"
+title: "#311: compress the shipped role defaults and default skills (defaults 1.6.0)"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-10-28T20:42:23.229737Z
-updated: 2026-10-30T22:01:21.727837Z
+state: reviewing
+created: 2026-12-05T22:07:34.208605099Z
+updated: 2026-12-05T22:07:34.208605099Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,205 +19,35 @@ updated: 2026-10-30T22:01:21.727837Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 227
-    name: "defaults"
-    title: "Default role texts and eight default skills as embedded files"
+  - id: 499
+    name: "roles"
+    title: "#311 part 1: defaults 1.6.0 with compressed role texts"
     class: "implement"
     deps: []
     base: ""
     effort: medium
-    state: done
-    branch: "brigada/task-227"
-    rounds: 0
-  - id: 228
-    name: "store"
-    title: "Store: role instruction texts, skills, bounds, migration, status fields"
-    class: "implement"
-    deps: ["defaults"]
-    base: "defaults"
-    continue: "defaults"
-    tier: heavy
-    effort: medium
-    state: done
-    branch: "brigada/task-228-r2"
-    rounds: 1
-  - id: 229
-    name: "skills_api"
-    title: "plan_create/plan_amend take skills; re-resolve unstarted tasks"
-    class: "implement"
-    deps: ["store_status"]
-    base: "store_status"
-    continue: "store_status"
-    tier: heavy
-    effort: medium
-    state: retired
-    branch: "brigada/task-229"
-    rounds: 1
-  - id: 230
-    name: "prompts"
-    title: "Prompt composition per role: contract/judgment split, delimiters, skills"
-    class: "implement"
-    deps: ["skills_api"]
-    base: "skills_api"
-    continue: "skills_api"
-    tier: heavy
-    effort: medium
-    state: retired
-    branch: "brigada/task-230-r1"
-    rounds: 0
-  - id: 231
-    name: "record"
-    title: "Record skills and digests in history, stats and the plan file"
-    class: "implement"
-    deps: ["prompts_rt"]
-    base: "prompts_rt"
-    continue: "prompts_rt"
-    effort: medium
-    state: retired
-    branch: "brigada/task-231"
-    rounds: 0
-  - id: 232
-    name: "client"
-    title: "Client: project.yaml instructions map, skills_dir, import, project set"
-    class: "implement"
-    deps: ["record"]
-    base: "record"
-    effort: medium
-    state: retired
-    branch: "brigada/task-232"
-    rounds: 0
-  - id: 233
-    name: "init"
-    title: "brigada init: role files and skills, instructions diff, take-default, remove"
-    class: "implement"
-    deps: ["client_show"]
-    base: "client_show"
-    continue: "client_show"
-    effort: medium
-    state: retired
-    branch: "brigada/task-233"
-    rounds: 1
-  - id: 234
-    name: "docs"
-    title: "Docs: GUIDE, COMPATIBILITY, CHANGELOG, operator files, AGENTS/CLAUDE"
-    class: "implement"
-    deps: ["docs_check"]
-    base: "docs_check"
-    continue: "docs_check"
-    effort: medium
-    state: retired
-    branch: "brigada/task-234-r2"
-    rounds: 0
-  - id: 235
-    name: "store_skills"
-    title: "Store: skills, role snapshots on tasks, per-prompt bounds, status fields"
-    class: "implement"
-    deps: ["store"]
-    base: "store"
-    continue: "store"
-    tier: heavy
-    effort: medium
-    caps: {restart: 4}
-    state: cancelled
-    branch: "brigada/task-235-r4"
-    rounds: 1
-  - id: 236
-    name: "client_show"
-    title: "Client: local overrides, conflicts, project show and status output"
-    class: "implement"
-    deps: ["client_digest"]
-    base: "client_digest"
-    continue: "client_digest"
-    effort: medium
-    state: retired
-    branch: "brigada/task-236"
-    rounds: 2
-  - id: 237
-    name: "init_diff"
-    title: "instructions diff, init --take-default, for roles and skills"
-    class: "implement"
-    deps: ["init"]
-    base: "init"
-    continue: "init"
-    effort: medium
-    state: retired
-    branch: "brigada/task-237"
-    rounds: 1
-  - id: 238
-    name: "store_status"
-    title: "status: per-role instruction fields and skills list"
-    class: "implement"
-    deps: ["store_skills"]
-    base: "store_skills"
-    continue: "store_skills"
-    effort: medium
-    state: retired
-    branch: "brigada/task-238"
-    rounds: 1
-  - id: 239
-    name: "prompts_rt"
-    title: "Runtime resolution of foreman/plan-review texts and job-record provenance"
-    class: "implement"
-    deps: ["prompts"]
-    base: "prompts"
-    continue: "prompts"
-    tier: heavy
-    effort: medium
-    state: retired
-    branch: "brigada/task-239-r1"
-    rounds: 0
-  - id: 240
-    name: "client_digest"
-    title: "Client: SKILL.md parsing, digests, header, change detection"
-    class: "implement"
-    deps: ["client"]
-    base: "client"
-    continue: "client"
-    effort: medium
-    state: retired
-    branch: "brigada/task-240"
-    rounds: 1
-  - id: 241
-    name: "docs_verify"
-    title: "Docs verifier test and generated operator content"
-    class: "implement"
-    deps: ["init_diff"]
-    base: "init_diff"
-    continue: "init_diff"
-    effort: medium
-    state: retired
-    branch: "brigada/task-241"
-    rounds: 0
-  - id: 242
-    name: "docs_check"
-    title: "Docs verifier test: links, anchors, CLI forms, assertions"
-    class: "implement"
-    deps: ["docs_verify"]
-    base: "docs_verify"
-    continue: "docs_verify"
-    effort: medium
-    state: retired
-    branch: "brigada/task-242"
-    rounds: 2
-  - id: 243
-    name: "store_audit"
-    title: "Audit store/instructions surface against design §5.9/§5.10 and fill gaps"
-    class: "implement"
-    deps: []
-    base: ""
-    effort: medium
-    state: cancelled
+    review_tier: standard
+    review_effort: medium
+    skills: ["docs-change"]
+    state: pending
     branch: ""
     rounds: 0
-  - id: 244
-    name: "store_audit2"
-    title: "Audit store/instructions surface against design §5.9/§5.10 and fill gaps"
+  - id: 500
+    name: "skills"
+    title: "#311 part 2: compressed default skills in defaults 1.6.0"
     class: "implement"
-    deps: ["record", "client", "store_status", "prompts_rt"]
-    base: "prompts_rt"
+    deps: ["roles"]
+    base: "roles"
     effort: medium
-    state: retired
-    branch: "brigada/task-244"
+    review_tier: standard
+    review_effort: medium
+    skills: ["docs-change"]
+    state: pending
+    branch: ""
     rounds: 0
