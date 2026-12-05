@@ -69,6 +69,6 @@ tasks:
     effort: low
     skills: ["docs-change"]
     wait_landed: true
-    state: ready
+    state: running
     branch: ""
     rounds: 0
