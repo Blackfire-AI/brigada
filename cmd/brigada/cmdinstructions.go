@@ -19,13 +19,14 @@ import (
 )
 
 var instructionsCommands = map[string]command{
-	"diff": {name: "diff", description: "Compare a role or skill file with the defaults it came from and the new ones.", run: runInstructionsDiff},
-	"show": {name: "show", description: "Print a role's effective text: its base with version and digest, then the project's rules.", run: runInstructionsShow},
+	"convert": {name: "convert", description: "Turn a full copy of a default role file into a rules file on base: default.", run: runInstructionsConvert},
+	"diff":    {name: "diff", description: "Compare a role or skill file with the defaults it came from and the new ones.", run: runInstructionsDiff},
+	"show":    {name: "show", description: "Print a role's effective text: its base with version and digest, then the project's rules.", run: runInstructionsShow},
 }
 
 // runInstructions is the instructions command's dispatch (§5.9).
 func runInstructions(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	return dispatch(ctx, args, stdout, stderr, "instructions", "usage: brigada instructions diff <role|skill> | show [role]", "diff or show", instructionsCommands)
+	return dispatch(ctx, args, stdout, stderr, "instructions", "usage: brigada instructions convert [--yes] <role> | diff <role|skill> | show [role]", "convert, diff or show", instructionsCommands)
 }
 
 // guidanceNames lists the names `instructions diff` and `init --take-default`
@@ -127,6 +128,9 @@ func resolveGuidance(root, name string) (guidanceTarget, error) {
 		default:
 			rel = engine.DefaultRoleFile(role)
 		}
+		if cfg.InstructionsBase[role] == engine.InstructionsBaseDefault {
+			return guidanceTarget{rel: rel, text: rulesFileText(role), what: "rules for " + role + " (on base: default)", name: role, rules: true}, nil
+		}
 		return guidanceTarget{rel: rel, text: text, what: "role " + role, name: role}, nil
 	}
 	for _, skill := range defaults.Skills {
@@ -209,6 +213,10 @@ func runInstructionsDiff(ctx context.Context, args []string, stdout, stderr io.W
 	}
 	if err := wiringSafePath(root, t.rel); err != nil {
 		return fail(stderr, err)
+	}
+	if t.rules {
+		fmt.Fprintf(stdout, "%s (%s)\nrole %s is on base: default: the file holds only your rules, and a new default reaches the role through the base, so there is nothing to diff; brigada instructions show %s prints the effective text\n", t.rel, t.what, name, name)
+		return 0
 	}
 	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(t.rel)))
 	if err != nil {
@@ -530,6 +538,9 @@ func runTakeDefault(stdout, stderr io.Writer, name string) int {
 		return fail(stderr, err)
 	}
 	next := generatedRoleFile(t.text)
+	if t.rules {
+		fmt.Fprintf(stdout, "%s: role %s is on base: default, so the file is reset to an empty rules file\n", t.rel, t.name)
+	}
 	if t.skill {
 		next = generatedSkillFile(t.text)
 	}

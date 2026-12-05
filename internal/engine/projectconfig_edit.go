@@ -185,3 +185,105 @@ found:
 }
 
 func yamlString(s string) string { b, _ := json.Marshal(s); return string(b) }
+
+// ProjectConfigGuidanceBase is ProjectConfigGuidance plus init's base
+// (§5.9, §13.1 step 7): a file with no instructions map and no
+// instructions_file at all is first generation, and gains
+// instructions_base set to base (default or none) for the four roles. An
+// existing project gets no instructions_base from init, so every role
+// keeps running exactly the text it ran.
+func ProjectConfigGuidanceBase(content []byte, base string) ([]byte, error) {
+	if err := ValidateInstructionsBase(RoleWorker, base); err != nil {
+		return nil, err
+	}
+	cfg, err := ParseProjectConfig(content)
+	if err != nil {
+		return nil, err
+	}
+	fresh := cfg.RoleFiles == nil && cfg.InstructionsFile == "" && cfg.InstructionsBase == nil
+	out, err := ProjectConfigGuidance(content)
+	if err != nil || !fresh {
+		return out, err
+	}
+	var add strings.Builder
+	add.WriteString(configKeyInstructionsBase + ":\n")
+	for _, role := range RoleKeys {
+		add.WriteString("  " + role + ": " + base + "\n")
+	}
+	res := string(out)
+	if !strings.HasSuffix(res, "\n") {
+		res += "\n"
+	}
+	next := []byte(res + add.String())
+	if _, err := ParseProjectConfig(next); err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
+// ProjectConfigSetRoleBase sets one role's entry of the instructions_base
+// map, adding the map or the entry when absent and keeping every other
+// line (§5.9, `brigada instructions convert`).
+func ProjectConfigSetRoleBase(content []byte, role, value string) ([]byte, error) {
+	if err := ValidateInstructionsBase(role, value); err != nil {
+		return nil, err
+	}
+	if _, err := ParseProjectConfig(content); err != nil {
+		return nil, err
+	}
+	line := "  " + role + ": " + value
+	lines := strings.Split(string(content), "\n")
+	at, last, entry := -1, -1, -1
+scan:
+	for i, l := range lines {
+		switch {
+		case at < 0:
+			if strings.TrimSpace(stripYAMLComment(l)) == configKeyInstructionsBase+":" && !strings.HasPrefix(l, " ") {
+				at, last = i, i
+			}
+		case strings.HasPrefix(l, " "):
+			t := strings.TrimSpace(stripYAMLComment(l))
+			if t == "" {
+				continue
+			}
+			last = i
+			if strings.HasPrefix(t, role+":") {
+				entry = i
+			}
+		case strings.TrimSpace(l) != "":
+			break scan
+		}
+	}
+	var res []byte
+	switch {
+	case entry >= 0:
+		lines[entry] = line
+		res = []byte(strings.Join(lines, "\n"))
+	case at >= 0:
+		lines = append(lines[:last+1], append([]string{line}, lines[last+1:]...)...)
+		res = []byte(strings.Join(lines, "\n"))
+	default:
+		if _, ok := ParseProjectConfigBaseMap(content); ok {
+			return nil, configErr("cannot find the %s map to complete", configKeyInstructionsBase)
+		}
+		out := string(content)
+		if !strings.HasSuffix(out, "\n") {
+			out += "\n"
+		}
+		res = []byte(out + configKeyInstructionsBase + ":\n" + line + "\n")
+	}
+	if _, err := ParseProjectConfig(res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// ParseProjectConfigBaseMap reports whether content already holds an
+// instructions_base map, which a line scan could not edit.
+func ParseProjectConfigBaseMap(content []byte) (map[string]string, bool) {
+	cfg, err := ParseProjectConfig(content)
+	if err != nil || cfg.InstructionsBase == nil {
+		return nil, false
+	}
+	return cfg.InstructionsBase, true
+}

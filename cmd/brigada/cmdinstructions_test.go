@@ -317,7 +317,7 @@ func TestInstructionsUsage(t *testing.T) {
 		args []string
 		want string
 	}{
-		"no subcommand":   {[]string{"instructions"}, "usage: brigada instructions diff <role|skill>"},
+		"no subcommand":   {[]string{"instructions"}, "usage: brigada instructions convert [--yes] <role> | diff <role|skill>"},
 		"unknown sub":     {[]string{"instructions", "frob"}, "unknown instructions subcommand"},
 		"no name":         {[]string{"instructions", "diff"}, "usage: brigada instructions diff <role|skill>"},
 		"two names":       {[]string{"instructions", "diff", "worker", "bugfix"}, "usage: brigada instructions diff"},

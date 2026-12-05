@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -282,6 +283,10 @@ func instructionsBaseText(raw json.RawMessage) string {
 		if v, ok := m[role]; ok {
 			parts = append(parts, role+"="+v)
 		}
+	}
+	if len(parts) == len(RoleKeys) && !slices.ContainsFunc(RoleKeys, func(r string) bool { return m[r] != InstructionsBaseDefault }) {
+		// Every role on default, as init writes it: one short phrase.
+		return "all roles " + InstructionsBaseDefault
 	}
 	return strings.Join(parts, ", ")
 }

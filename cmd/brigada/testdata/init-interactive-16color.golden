@@ -158,14 +158,15 @@ dsh (experimental): init can't check sign-in.
     qwen-code edit files and run any command without asking
   [1mFiles[0m in this repository (brigada never commits them):
     [32mnew[0m        .brigada/project.yaml                        [90mthe settings above[0m
-    [32mnew[0m        .brigada/instructions/foreman.md             [90mdefault foreman
-                                                            instructions[0m
-    [32mnew[0m        .brigada/instructions/plan_review.md         [90mdefault plan_review
-                                                            instructions[0m
-    [32mnew[0m        .brigada/instructions/worker.md              [90mdefault worker
-                                                            instructions[0m
-    [32mnew[0m        .brigada/instructions/reviewer.md            [90mdefault reviewer
-                                                            instructions[0m
+    [32mnew[0m        .brigada/instructions/foreman.md             [90mrules for foreman
+                                                            (on base: default)[0m
+    [32mnew[0m        .brigada/instructions/plan_review.md         [90mrules for
+                                                            plan_review (on
+                                                            base: default)[0m
+    [32mnew[0m        .brigada/instructions/worker.md              [90mrules for worker
+                                                            (on base: default)[0m
+    [32mnew[0m        .brigada/instructions/reviewer.md            [90mrules for reviewer
+                                                            (on base: default)[0m
     [32mnew[0m        .brigada/skills/bugfix/SKILL.md              [90mdefault skill
                                                             bugfix[0m
     [32mnew[0m        .brigada/skills/cli-flag/SKILL.md            [90mdefault skill

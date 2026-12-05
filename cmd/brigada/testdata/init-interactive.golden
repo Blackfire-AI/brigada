@@ -159,14 +159,15 @@ Plan
     qwen-code edit files and run any command without asking
   Files in this repository (brigada never commits them):
     new        .brigada/project.yaml                        the settings above
-    new        .brigada/instructions/foreman.md             default foreman
-                                                            instructions
-    new        .brigada/instructions/plan_review.md         default plan_review
-                                                            instructions
-    new        .brigada/instructions/worker.md              default worker
-                                                            instructions
-    new        .brigada/instructions/reviewer.md            default reviewer
-                                                            instructions
+    new        .brigada/instructions/foreman.md             rules for foreman
+                                                            (on base: default)
+    new        .brigada/instructions/plan_review.md         rules for
+                                                            plan_review (on
+                                                            base: default)
+    new        .brigada/instructions/worker.md              rules for worker
+                                                            (on base: default)
+    new        .brigada/instructions/reviewer.md            rules for reviewer
+                                                            (on base: default)
     new        .brigada/skills/bugfix/SKILL.md              default skill
                                                             bugfix
     new        .brigada/skills/cli-flag/SKILL.md            default skill

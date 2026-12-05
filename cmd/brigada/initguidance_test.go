@@ -9,6 +9,7 @@ import (
 
 	"github.com/Blackfire-AI/brigada/internal/defaults"
 	"github.com/Blackfire-AI/brigada/internal/engine"
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
 // guidanceRepo is a directory with the project.yaml init would write.
@@ -386,5 +387,125 @@ func TestRemoveGuidance(t *testing.T) {
 	}
 	if readRel(t, root, ".brigada/skills/mine/SKILL.md") != mine {
 		t.Errorf("a user's skill changed")
+	}
+}
+
+// TestInitWritesRulesFilesOnBaseDefault: a new project's init sets
+// instructions_base to default for the four roles and writes rules-only
+// files (§5.9, §13.1 step 7); a rerun leaves an edited rules file alone.
+func TestInitWritesRulesFilesOnBaseDefault(t *testing.T) {
+	root := t.TempDir()
+	base, err := engine.ProjectConfigDefaults(nil, "example.invalid/imported", "true", "none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := engine.ProjectConfigGuidanceBase(base, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := engine.ParseProjectConfig(content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range engine.RoleKeys {
+		if cfg.InstructionsBase[role] != "default" {
+			t.Errorf("instructions_base.%s = %q", role, cfg.InstructionsBase[role])
+		}
+	}
+	files := applyGuidance(t, root, cfg)
+	for _, role := range engine.RoleKeys {
+		got := readRel(t, root, ".brigada/instructions/"+role+".md")
+		if got != generatedRoleFile(rulesFileText(role)) {
+			t.Errorf("%s file = %q, want the rules-only file", role, got)
+		}
+		live, _ := defaults.LiveRoleText(role)
+		if strings.Contains(got, strings.SplitN(live, "\n", 2)[0]) {
+			t.Errorf("%s file holds the default text", role)
+		}
+	}
+	if !strings.Contains(string(content), "instructions_base:") || len(files) == 0 {
+		t.Error("project.yaml lacks the map")
+	}
+	// An edited rules file stays on a rerun, and says nothing about a default.
+	writeRel(t, root, workerRel, "<!-- brigada: version=0.1 digest=abc -->\nMY RULES\n")
+	for _, f := range planGuidance(root, cfg) {
+		if f.rel == workerRel && (string(f.next) != string(f.old) || strings.Contains(f.purpose, "edited since")) {
+			t.Errorf("rerun touched the rules file: %+v", f)
+		}
+	}
+}
+
+// TestInitBaseNoneWritesFullText: --base none writes the complete default
+// under the header and sets none; an existing project gets no base key.
+func TestInitBaseNoneWritesFullText(t *testing.T) {
+	root := t.TempDir()
+	base, err := engine.ProjectConfigDefaults(nil, "example.invalid/imported", "true", "none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := engine.ProjectConfigGuidanceBase(base, "none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := engine.ParseProjectConfig(content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.InstructionsBase["worker"] != "none" {
+		t.Errorf("instructions_base = %v", cfg.InstructionsBase)
+	}
+	applyGuidance(t, root, cfg)
+	live, _ := defaults.LiveRoleText("worker")
+	if got := readRel(t, root, workerRel); got != generatedRoleFile(live) {
+		t.Error("--base none did not write the full default")
+	}
+	// An existing project, with its map or its alias, gains no base.
+	for _, existing := range []string{string(content), "schema: 1\nrepo: \"example.invalid/x\"\ninstructions_file: .brigada/instructions.md\n"} {
+		before, _ := engine.ParseProjectConfig([]byte(existing))
+		out, err := engine.ProjectConfigGuidanceBase([]byte(existing), "default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, _ := engine.ParseProjectConfig(out)
+		if len(after.InstructionsBase) != len(before.InstructionsBase) {
+			t.Errorf("an existing project gained a base:\n%s", out)
+		}
+	}
+	if _, err := engine.ProjectConfigGuidanceBase(base, "sometimes"); err == nil {
+		t.Error("an invalid base was accepted")
+	}
+}
+
+func TestInitBaseFlagUsageError(t *testing.T) {
+	if code, _, errs := runCLI("init", "--base", "sometimes"); code != 2 || !strings.Contains(errs, "--base: want default or none") {
+		t.Errorf("init --base sometimes = %d %q", code, errs)
+	}
+}
+
+// TestInitBaseFlagRunCLI runs init's plan with --base: the default writes
+// rules-only files, none the full text, and a parent-folder run refuses it.
+func TestInitBaseFlagRunCLI(t *testing.T) {
+	for base, want := range map[string]string{"": "rules for worker (on base: default)", "none": "default worker instructions"} {
+		importRepo(t)
+		fakeInitPATH(t, "claude", "codex")
+		fakeInitCodexCatalog(t)
+		args := []string{"--probe", "--signed-in", "claude,codex", "--check", "true", "--tools", "none", "--no-wiring", "--agent", "harness=claude,model=sonnet"}
+		if base != "" {
+			args = append(args, "--base", base)
+		}
+		code, out, errs := initFixedParallel(t, testsupport.ShortStateDir(t), "", args...)
+		if code != 0 || errs != "" {
+			t.Fatalf("init --base %q = %d:\n%s\n%s", base, code, out, errs)
+		}
+		if flat := strings.Join(strings.Fields(out), " "); !strings.Contains(flat, want) {
+			t.Errorf("--base %q: plan lacks %q:\n%s", base, want, out)
+		}
+	}
+}
+
+func TestInitBaseRefusedInParentFolder(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if code, _, errs := runCLI("init", "--probe", "--base", "none"); code != 1 || !strings.Contains(errs, "--base") {
+		t.Errorf("parent-folder init --base = %d %q", code, errs)
 	}
 }

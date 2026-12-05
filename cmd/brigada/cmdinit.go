@@ -65,6 +65,7 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) (code
 	all := fs.Bool("all", false, "in a folder that is not a repository: register every new repository found, without asking")
 	overwrite := fs.Bool("overwrite-config", false, "replace config caps and saved agent lines that already hold another value; without it init adds only missing keys and reports each value it keeps and changes (not used in a parent folder)")
 	takeDefault := fs.String("take-default", "", "reset one role file or default skill (a role: foreman, plan_review, worker, reviewer; or a skill name) to the new default under a fresh header; touches that file and, when project.yaml lacks the role's key, that one map line")
+	baseFlag := fs.String("base", engine.InstructionsBaseDefault, "what a new project's role files hold: default writes rules-only files and sets instructions_base: default for the four roles; none writes the complete default text into each file and sets none (a project that already has role files keeps its setting)")
 	agents := &agentSpecs{}
 	fs.Var(agents, "agent", "--agent once per harness and model, same complete syntax and model defaults as brigada runner")
 	signedIn := map[string]bool{}
@@ -83,6 +84,9 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) (code
 	if len(fs.Args()) != 0 {
 		return usagef(stderr, "init takes no positional arguments; run it inside one repository")
 	}
+	if err := engine.ValidateInstructionsBase(engine.RoleWorker, *baseFlag); err != nil {
+		return usagef(stderr, "--base: want %s or %s", engine.InstructionsBaseDefault, engine.InstructionsBaseNone)
+	}
 	if *takeDefault != "" {
 		// Resets one generated file; no probe, plan or engine (§5.9).
 		return runTakeDefault(stdout, stderr, *takeDefault)
@@ -98,10 +102,14 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) (code
 		}
 	}()
 	parallelProvided := false
+	baseProvided := false
 	parallelAnswered := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "parallel" {
+		switch f.Name {
+		case "parallel":
 			parallelProvided = true
+		case "base":
+			baseProvided = true
 		}
 	})
 	if parallelProvided && (*parallel < 1 || *parallel > 64) {
@@ -124,8 +132,8 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) (code
 		if parallelProvided {
 			return usagef(stderr, "--parallel sets up one repository; this folder is not one")
 		}
-		if *repo != "" || *remote != "" || *check != "" || toolsProvided || len(agents.specs) > 0 || *limited || len(signedIn) > 0 {
-			return usagef(stderr, "--repo, --remote, --check, --tools, --agent, --signed-in and --accept-limited set up one repository; this folder is not one (parent-folder init takes --all, --foreman, --yes, --probe and --no-wiring)")
+		if *repo != "" || *remote != "" || *check != "" || toolsProvided || len(agents.specs) > 0 || *limited || len(signedIn) > 0 || baseProvided {
+			return usagef(stderr, "--repo, --remote, --check, --tools, --agent, --signed-in, --accept-limited and --base set up one repository; this folder is not one (parent-folder init takes --all, --foreman, --yes, --probe and --no-wiring)")
 		}
 		return runInitParent(ctx, cwd, parentOptions{yes: *yes, probe: *probe, all: *all, noWiring: *noWiring, foreman: *foreman}, common, bufio.NewReader(projectStdin), stdout, stderr)
 	}
@@ -886,7 +894,15 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) (code
 	}
 	// The defaults' role files and skills (§5.9, §5.10) are named in the
 	// file init writes.
-	if proposed, err = engine.ProjectConfigGuidance(proposed); err != nil {
+	// A project whose default role files already exist on disk is not new:
+	// init gives it no instructions_base, so a full copy is never put on a
+	// base that would duplicate the default (§5.9).
+	if roleFilesOnDisk(root) {
+		proposed, err = engine.ProjectConfigGuidance(proposed)
+	} else {
+		proposed, err = engine.ProjectConfigGuidanceBase(proposed, *baseFlag)
+	}
+	if err != nil {
 		return fail(stderr, err)
 	}
 	proposedCfg, err := engine.ParseProjectConfig(proposed)

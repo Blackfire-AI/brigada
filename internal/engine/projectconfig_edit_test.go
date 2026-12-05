@@ -144,3 +144,32 @@ func TestProjectConfigDefaultsKeepsWorkerTools(t *testing.T) {
 		t.Fatalf("existing file: %s, %v", kept, err)
 	}
 }
+
+func TestProjectConfigSetRoleBase(t *testing.T) {
+	got, err := ProjectConfigSetRoleBase([]byte("schema: 1\nrepo: \"example.invalid/x\"\n"), "worker", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ParseProjectConfig(got)
+	if err != nil || cfg.InstructionsBase["worker"] != "default" {
+		t.Fatalf("new map: %v %v\n%s", cfg.InstructionsBase, err, got)
+	}
+	got, err = ProjectConfigSetRoleBase(got, "reviewer", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = ProjectConfigSetRoleBase([]byte(strings.Replace(string(got), "worker: default", "worker: none", 1)), "worker", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = ParseProjectConfig(got)
+	if err != nil || cfg.InstructionsBase["worker"] != "default" || cfg.InstructionsBase["reviewer"] != "default" || len(cfg.InstructionsBase) != 2 {
+		t.Fatalf("existing map: %v %v\n%s", cfg.InstructionsBase, err, got)
+	}
+	if _, err := ProjectConfigSetRoleBase(got, "boss", "default"); err == nil {
+		t.Error("unknown role accepted")
+	}
+	if all := instructionsBaseText([]byte(`{"foreman":"default","plan_review":"default","worker":"default","reviewer":"default"}`)); all != "all roles default" {
+		t.Errorf("all-four text = %q", all)
+	}
+}
