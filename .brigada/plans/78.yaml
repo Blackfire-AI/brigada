@@ -56,8 +56,8 @@ tasks:
     base: ""
     effort: medium
     skills: ["bugfix"]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-490"
     rounds: 0
   - id: 491
     name: "retro-docs"
