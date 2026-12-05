@@ -2,6 +2,7 @@
 name: refactor
 description: Restructuring code while preserving observable behavior.
 ---
+
 # refactor
 
 1. Name public API surface code exposes — functions, types,

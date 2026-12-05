@@ -2,9 +2,10 @@
 name: surface-parity
 description: Keeping equivalent behavior consistent across multiple interfaces.
 ---
+
 # surface-parity
 
-1. List sibling surfaces behavior belongs to among CLI, API, MCP tools, UI; name one change starts from.
+1. List sibling surfaces behavior belongs to among CLI, API, MCP tools, UI; name the one this change starts from.
 2. Add behavior to each applicable surface, following that surface's own conventions for options, errors, output.
 3. For surface behavior cannot reach, say why not in summary — technical reason, not silence.
 4. Test each added surface way that surface is tested, same expected behavior everywhere.

@@ -2,6 +2,7 @@
 name: schema-migration
 description: Changing a persistent schema or data migration.
 ---
+
 # schema-migration
 
 1. Take next migration number in sequence; never renumber or

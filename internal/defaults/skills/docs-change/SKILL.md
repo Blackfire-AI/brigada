@@ -2,6 +2,7 @@
 name: docs-change
 description: Changing documentation without changing product behavior.
 ---
+
 # docs-change
 
 1. Write in present tense, describing what code does now; match doc's own voice and structure.

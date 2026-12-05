@@ -2,6 +2,7 @@
 name: bugfix
 description: Correcting behavior that fails for a particular case.
 ---
+
 # bugfix
 
 1. Reproduce bug with new test that fails on the current code;

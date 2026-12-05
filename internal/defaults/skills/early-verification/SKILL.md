@@ -2,6 +2,7 @@
 name: early-verification
 description: Plans that change rendered copy or UI, verified on representative surfaces before the full rollout.
 ---
+
 # early-verification
 
 1. Finish first implementation batch, then stop and verify before

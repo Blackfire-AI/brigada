@@ -7,7 +7,7 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Defaults 1.6.0 compresses the default role texts and task skills, so every prompt carries fewer bytes: the four role texts drop from 10830 to 9570 bytes and the nine skills from 8694 to 7552, with every rule, heading, code span, number and negation kept. A project on an older default sees the change in `brigada instructions diff` and takes it with `brigada init --take-default` (#311).
+- Defaults 1.6.0 compresses the default role texts and task skills, so every prompt carries fewer bytes: the four role texts drop from 10830 to 9572 bytes and the nine skills from 8694 to 7570, with every rule, heading, code span, number and negation kept. A project on an older default sees the change in `brigada instructions diff` and takes it with `brigada init --take-default` (#311).
 - The `retro_offered` wake line ends with how to answer the offer: a `plan_create` holding one task with `retro` set and only a spec, or nothing, and that an unanswered offer lapses and is offered again (#303).
 
 ### Added

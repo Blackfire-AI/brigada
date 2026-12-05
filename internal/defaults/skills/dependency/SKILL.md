@@ -2,6 +2,7 @@
 name: dependency
 description: Adding, upgrading, or removing a software dependency.
 ---
+
 # dependency
 
 1. State need: what new/changed dependency is for, why existing one or
