@@ -91,9 +91,9 @@ tasks:
     base: "base-show"
     effort: medium
     skills: ["cli-flag"]
-    state: reviewing
+    state: running
     branch: "brigada/task-504"
-    rounds: 1
+    rounds: 2
   - id: 505
     name: "base-retro"
     title: "#310 part 5: retro edits rules only with the base as reference (Closes #310)"
