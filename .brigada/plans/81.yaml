@@ -5,9 +5,9 @@
 plan: 81
 title: "#311: compress the shipped role defaults and default skills (defaults 1.6.0)"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: reviewing
 created: 2026-12-05T22:07:34.208605099Z
-updated: 2026-12-05T22:09:22.279578242Z
+updated: 2026-12-05T22:16:29.551592963Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -46,6 +46,62 @@ tasks:
     effort: medium
     review_tier: standard
     review_effort: medium
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 501
+    name: "base-setting"
+    title: "#310 part 1: instructions_base setting, composition and task record (Refs #310)"
+    class: "implement"
+    deps: ["skills"]
+    base: "skills"
+    tier: heavy
+    effort: medium
+    skills: ["config-setting", "schema-migration"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 502
+    name: "base-prompt"
+    title: "#310 part 2: base prompt placement, delimiters and bounds (Refs #310)"
+    class: "implement"
+    deps: ["base-setting"]
+    base: "base-setting"
+    tier: heavy
+    effort: medium
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 503
+    name: "base-show"
+    title: "#310 part 3: status and `brigada instructions show` for the base (Refs #310)"
+    class: "implement"
+    deps: ["base-prompt"]
+    base: "base-prompt"
+    effort: medium
+    skills: ["cli-flag", "surface-parity"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 504
+    name: "base-convert"
+    title: "#310 part 4: `brigada instructions convert` and init step 7 (Refs #310)"
+    class: "implement"
+    deps: ["base-show"]
+    base: "base-show"
+    effort: medium
+    skills: ["cli-flag"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 505
+    name: "base-retro"
+    title: "#310 part 5: retro edits rules only with the base as reference (Closes #310)"
+    class: "implement"
+    deps: ["base-convert"]
+    base: "base-convert"
+    tier: heavy
+    effort: medium
     state: pending
     branch: ""
     rounds: 0
