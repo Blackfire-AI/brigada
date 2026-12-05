@@ -302,7 +302,7 @@ Everything else is **judgment**:
 - the "work economically" paragraphs,
 - the plan review's checks (§7.2).
 
-Judgment is the project's. The binary ships a default judgment per role, the **base**, and the project's own **rules** go in files the project owns; a project builds on the base or replaces it, by an explicit setting, and nothing judgment-like is hard-coded beyond a base the project chose.
+Judgment is the project's. The binary ships a default judgment per role, the **base**, and the project's own **rules** go in files the project owns; a project builds on the base or replaces it, by an explicit setting, and nothing judgment-like in a project's roles is hard-coded beyond a base the project chose. The coordinator, which no project owns, is the exception below.
 
 ### The instruction files
 
@@ -321,7 +321,7 @@ Which wins is §13.1's rule: a local override, then the last imported file value
 
 ### The base and the project's rules
 
-**Not built.** Today every role file holds the role's whole text, which is `base: none` below: init writes no `instructions_base` key, and an absent key means `none` for every role. The base layer, its setting, its bound and its prompt placement, the rules-only files init writes, `brigada instructions show` and `brigada instructions convert`, and the retro's base reference (§14.2) are not built.
+**Not built.** Today every role file holds the role's whole text, which is `base: none` below: init writes no `instructions_base` key, and an absent key means `none` for every role. The base layer, its setting, its bound and its prompt placement, the rules-only files init writes, `brigada instructions show` and `brigada instructions convert`, and the retro's base reference (§14.2) are not built. So today: init writes the full default text into each file (as with `--base none` below), the three states run on the contract alone when a file is absent or empty, `status` shows no base, and a task records no base version. Every other paragraph of §5.9 that names a base or `base: default` describes the design, not the build.
 
 **Two layers.** A role's effective text is its base followed by the project's rules for that role. The base is the shipped default of that role in the running binary's defaults version, read from the binary. The rules are the file the `instructions` map names, holding only what the project adds: its conventions, its local judgment, what retros learned (§14). The contract (above) wins over both; the rules win over the base on a conflict, since they are the project's judgment about its own repository. A brigada upgrade that changes a default reaches every project on `base: default` with no merge, and the project's rules stay as they are.
 
