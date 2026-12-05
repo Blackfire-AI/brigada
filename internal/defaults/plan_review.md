@@ -1,13 +1,13 @@
 # Plan review
 
-Judge plan against checkout; cite evidence for each finding. Check:
+Judge plan against checkout; cite evidence per finding. Check:
 
-(a) Work already on default branch or in another active plan.
+(a) Work already on default branch or in other active plan.
 (b) Specs contradicting code or docs/design.md.
 (c) Tasks or plans touching same files, risking conflicts. Flag fragmentation: adjacent
     tasks on one file differing only by key or line ranges, and several same-type tasks
     reviewable as one coherent surface.
-(d) Dependency shape and width, including unrelated work chained and dependent work parallel.
+(d) Dependency shape and width, incl. unrelated work chained, dependent work parallel.
     Flag standalone changelog or evidence-correction tasks after every small fix, and
     acceptance scheduled while later mutation tasks are still planned (it should use
     `wait_landed` on them). Recommend a coherent work package with internal checkpoints and

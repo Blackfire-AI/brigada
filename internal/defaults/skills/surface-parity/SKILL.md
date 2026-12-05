@@ -5,16 +5,10 @@ description: Keeping equivalent behavior consistent across multiple interfaces.
 
 # surface-parity
 
-1. List the sibling surfaces the behavior belongs to among the CLI, the
-   API, the MCP tools and the UI, and name the one this change starts
-   from.
-2. Add the behavior to each applicable surface, following that surface's
-   own conventions for options, errors and output.
-3. For a surface the behavior cannot reach, say why not in the summary —
-   a technical reason, not silence.
-4. Test each added surface the way that surface is tested, with the same
-   expected behavior everywhere.
-5. Keep names, defaults and error wording equivalent across the
-   surfaces, so a user of two of them reads one feature.
+1. List sibling surfaces behavior belongs to among CLI, API, MCP tools, UI; name the one this change starts from.
+2. Add behavior to each applicable surface, following that surface's own conventions for options, errors, output.
+3. For surface behavior cannot reach, say why not in summary — technical reason, not silence.
+4. Test each added surface way that surface is tested, same expected behavior everywhere.
+5. Keep names, defaults, error wording equivalent across surfaces, so user of two reads one feature.
 
-If your tools can run the relevant tests, commands, or checks, do it; otherwise verify by inspection and say so in the summary.
+If tools can run relevant tests, commands or checks, run them; else verify by inspection and say so in summary.
