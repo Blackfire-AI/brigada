@@ -5,9 +5,9 @@
 plan: 80
 title: "#303 follow-up: retro-guidance warning only when retros are on; point at instructions diff"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: done
 created: 2026-12-05T21:08:04.043500065Z
-updated: 2026-12-05T21:08:47.913328487Z
+updated: 2026-12-05T21:38:07.112061136Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
