@@ -7,7 +7,7 @@ title: "#311: compress the shipped role defaults and default skills (defaults 1.
 repo: "github.com/Blackfire-AI/brigada"
 state: active
 created: 2026-12-05T22:07:34.208605099Z
-updated: 2026-12-05T22:26:20.989052265Z
+updated: 2026-12-05T22:26:56.722357638Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -46,19 +46,19 @@ tasks:
     effort: medium
     review_tier: standard
     review_effort: medium
-    state: running
+    state: cancelled
     branch: ""
     rounds: 0
   - id: 501
     name: "base-setting"
     title: "#310 part 1: instructions_base setting, composition and task record (Refs #310)"
     class: "implement"
-    deps: ["roles-tool"]
-    base: "roles-tool"
+    deps: ["roles"]
+    base: "roles"
     tier: heavy
     effort: medium
     skills: ["config-setting", "schema-migration"]
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 502
@@ -112,6 +112,6 @@ tasks:
     deps: ["skills"]
     base: "skills"
     effort: medium
-    state: pending
+    state: cancelled
     branch: ""
     rounds: 0
