@@ -515,7 +515,7 @@ func settingsViewTx(tx *sql.Tx, project int64, repo string, wakeBudgetDefault in
 		return strings.Join(l, settingListSep)
 	}
 	out := ProjectSettings{ProjectID: project, RepoURL: repo, ImportHash: prov.Hash}
-	for _, k := range append(append([]string{}, SettingKeys...), configKeySkillsDir) {
+	for _, k := range append(append([]string{}, SettingKeys...), configKeyInstructionsBase, configKeySkillsDir) {
 		sv := SettingValue{Key: k, Source: SourceDefault}
 		cur, has := present[k]
 		sv.Default = !has
@@ -561,6 +561,8 @@ func settingsViewTx(tx *sql.Tx, project int64, repo string, wakeBudgetDefault in
 					sv.Value = strconv.FormatBool(b)
 				}
 			}
+		case configKeyInstructionsBase:
+			sv.Value = instructionsBaseText(cur)
 		case configKeySkillsDir:
 			sv.Value = DefaultSkillsDir
 			if s, ok := rawString(cur); ok && s != "" {

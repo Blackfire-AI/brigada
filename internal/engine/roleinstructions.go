@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Blackfire-AI/brigada/internal/defaults"
 )
 
 // Per-role instruction texts (design §5.9): beside the worker text the
@@ -217,6 +219,138 @@ func storedRoleTextTx(tx *sql.Tx, project int64, role string) (string, error) {
 		return "", err
 	}
 	return ri.Text, nil
+}
+
+// The two bases a role can build on (§5.9 'The base and the project's
+// rules'), the values of the instructions_base map.
+const (
+	// InstructionsBaseDefault builds the role's text on the shipped
+	// default of the running binary: the base, then the project's rules.
+	InstructionsBaseDefault = "default"
+	// InstructionsBaseNone keeps the rules file as the role's whole text,
+	// as it was before the base existed. An absent key, or a role the
+	// map does not name, is none.
+	InstructionsBaseNone = "none"
+)
+
+// RoleBase is the base a role's text builds on (§5.9): the shipped
+// default of the role in the running binary's defaults version, with
+// that version, its digest and its size. A task records it beside the
+// rules it copies (tasks.instructions_base, tasks.instructions_base_meta
+// and the reviewer's pair), so a binary upgrade that ships a new default
+// never changes the text a created task runs on.
+type RoleBase struct {
+	Text    string `json:"text,omitempty"`
+	Version string `json:"version"`
+	Digest  string `json:"digest"`
+	Bytes   int    `json:"bytes"`
+}
+
+// liveRoleBase reads a role's base from the running binary's defaults;
+// a variable so a test can stand in a later binary's default.
+var liveRoleBase = func(role string) (RoleBase, error) {
+	text, err := defaults.LiveRoleText(role)
+	if err != nil {
+		return RoleBase{}, err
+	}
+	return RoleBase{Text: text, Version: defaults.Version, Digest: instructionsDigest(text), Bytes: len(text)}, nil
+}
+
+// ValidateInstructionsBase checks one entry of the instructions_base map:
+// a known role and exactly default or none, with no normalization — the
+// refusal names the role, the value and the legal values.
+func ValidateInstructionsBase(role, value string) error {
+	if !validRole(role) {
+		return fmt.Errorf("%w: unknown role %q; valid roles: %s", ErrInvalidSetting, role, strings.Join(RoleKeys, ", "))
+	}
+	if value != InstructionsBaseDefault && value != InstructionsBaseNone {
+		return fmt.Errorf("%w: %s base %q is not %s or %s", ErrInvalidSetting, role, value, InstructionsBaseDefault, InstructionsBaseNone)
+	}
+	return nil
+}
+
+// instructionsBaseText shows a stored instructions_base map the way
+// project show does: each role the map names with its base, in role
+// order, and "none" when it names none, for every role is then none.
+func instructionsBaseText(raw json.RawMessage) string {
+	var m map[string]string
+	if raw == nil || json.Unmarshal(raw, &m) != nil || len(m) == 0 {
+		return InstructionsBaseNone
+	}
+	var parts []string
+	for _, role := range RoleKeys {
+		if v, ok := m[role]; ok {
+			parts = append(parts, role+"="+v)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// roleBaseTx resolves the base of one role of a project (§5.9): the
+// running binary's default when the project's instructions_base names
+// default for it, nil on none — an absent key, a role the map leaves out,
+// or none written.
+func roleBaseTx(tx *sql.Tx, project int64, role string) (*RoleBase, error) {
+	var raw string
+	if err := tx.QueryRow("SELECT settings FROM projects WHERE id = ?", project).Scan(&raw); err != nil {
+		return nil, fmt.Errorf("read the settings of project %d: %w", project, err)
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	var row map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &row); err != nil {
+		return nil, fmt.Errorf("parse the settings of project %d: %w", project, err)
+	}
+	cur, ok := row[configKeyInstructionsBase]
+	if !ok {
+		return nil, nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal(cur, &m); err != nil {
+		return nil, fmt.Errorf("parse the %s of project %d: %w", configKeyInstructionsBase, project, err)
+	}
+	if m[role] != InstructionsBaseDefault {
+		return nil, nil
+	}
+	b, err := liveRoleBase(role)
+	if err != nil {
+		return nil, fmt.Errorf("read the %s base: %w", role, err)
+	}
+	return &b, nil
+}
+
+// EffectiveRoleText composes a role's effective text (§5.9 'Two layers'):
+// the base followed by the project's rules, a blank line between them.
+// With no base — the role is on none — it is the rules exactly, byte for
+// byte the text the role ran before the base existed.
+func EffectiveRoleText(base *RoleBase, rules string) string {
+	if base == nil || base.Text == "" {
+		return rules
+	}
+	if rules == "" {
+		return base.Text
+	}
+	b := base.Text
+	if !strings.HasSuffix(b, "\n") {
+		b += "\n"
+	}
+	return b + "\n" + rules
+}
+
+// effectiveRoleTextTx resolves one role's effective text for a project:
+// its base, if instructions_base names default for it, followed by the
+// stored rules storedRoleTextTx reads.
+func effectiveRoleTextTx(tx *sql.Tx, project int64, role string) (string, *RoleBase, error) {
+	rules, err := storedRoleTextTx(tx, project, role)
+	if err != nil {
+		return "", nil, err
+	}
+	base, err := roleBaseTx(tx, project, role)
+	if err != nil {
+		return "", nil, err
+	}
+	return EffectiveRoleText(base, rules), base, nil
 }
 
 // ValidateRoleText checks a role text the way a set or an import does:

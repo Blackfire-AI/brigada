@@ -43,6 +43,11 @@ const (
 	// absent from it is not configured. instructions_file is the 1.0
 	// alias of its worker entry.
 	configKeyInstructions = "instructions"
+	// configKeyInstructionsBase is the nested map of each role's base
+	// (§5.9): default builds the role's text on the running binary's
+	// shipped default, none keeps the rules file as the whole text. A
+	// role absent from it, or the whole key absent, is none.
+	configKeyInstructionsBase = "instructions_base"
 	// configKeySkillsDir names the repo-relative directory of task skills.
 	configKeySkillsDir = "skills_dir"
 )
@@ -89,6 +94,10 @@ type ProjectConfig struct {
 	// SkillsDir is the repo-relative skills directory skills_dir names,
 	// "" when the key is absent.
 	SkillsDir string
+	// InstructionsBase maps a role to the base the instructions_base map
+	// names for it, InstructionsBaseDefault or InstructionsBaseNone; nil
+	// when the key is absent, and a role absent is none (§5.9).
+	InstructionsBase map[string]string
 	// Values holds the stored JSON of each setting the file sets.
 	Values map[string]json.RawMessage
 	// Permission is the project-level permission value the file resolves
@@ -115,7 +124,8 @@ type yamlValue struct {
 	flow bool
 	// blockOpen: "key:" with nothing after it, so a block list may follow.
 	blockOpen bool
-	// sub holds the entries of a nested map (only instructions may nest),
+	// sub holds the entries of a nested map (only instructions and
+	// instructions_base may nest),
 	// in subOrder; nil for every other value.
 	sub      map[string]yamlValue
 	subOrder []string
@@ -167,7 +177,7 @@ func ParseProjectConfig(content []byte) (ProjectConfig, error) {
 	if ver != ProjectConfigSchema {
 		return ProjectConfig{}, configErr("unknown %s version %d; this brigada reads %s %d", configKeySchema, ver, configKeySchema, ProjectConfigSchema)
 	}
-	valid := append([]string{configKeySchema, configKeyRepo, configKeyInstructionsFile, configKeySkillsDir}, configSettingKeys...)
+	valid := append([]string{configKeySchema, configKeyRepo, configKeyInstructionsFile, configKeyInstructionsBase, configKeySkillsDir}, configSettingKeys...)
 	if iv, ok := entries[configKeyInstructions]; ok && (iv.sub != nil || iv.blockOpen) {
 		valid = append(valid, configKeyInstructions)
 	}
@@ -239,6 +249,22 @@ func ParseProjectConfig(content []byte) (ProjectConfig, error) {
 			return ProjectConfig{}, configErr("%s and %s.%s are both set; %s is the 1.0 alias of %s.%s, keep one", configKeyInstructionsFile, configKeyInstructions, RoleWorker,
 				configKeyInstructionsFile, configKeyInstructions, RoleWorker)
 		}
+	}
+	if bv, ok := entries[configKeyInstructionsBase]; ok {
+		if bv.sub == nil {
+			return ProjectConfig{}, configErr("%s (line %d) must be a map of role: %s or %s, one role a line; omit the key for %s on every role",
+				configKeyInstructionsBase, bv.line, InstructionsBaseDefault, InstructionsBaseNone, InstructionsBaseNone)
+		}
+		cfg.InstructionsBase = map[string]string{}
+		for _, role := range bv.subOrder {
+			rv := bv.sub[role]
+			if err := ValidateInstructionsBase(role, rv.scalar); err != nil {
+				return ProjectConfig{}, configErr("%s.%s (line %d): %s", configKeyInstructionsBase, role, rv.line,
+					strings.TrimPrefix(err.Error(), ErrInvalidSetting.Error()+": "))
+			}
+			cfg.InstructionsBase[role] = rv.scalar
+		}
+		cfg.Values[configKeyInstructionsBase], _ = json.Marshal(cfg.InstructionsBase)
 	}
 	if sv, ok := entries[configKeySkillsDir]; ok {
 		if sv.isList {
@@ -409,13 +435,19 @@ func parseYAMLSubset(text string) (map[string]yamlValue, []string, error) {
 			continue
 		}
 		if line[0] == ' ' {
-			// Only the instructions key nests, one level of role: path.
-			if cur != configKeyInstructions || !entries[cur].blockOpen {
-				return nil, nil, configErr("line %d: nested structures are not supported except under %s; schema %d is flat", n, configKeyInstructions, ProjectConfigSchema)
+			// Only the instructions and instructions_base keys nest, one
+			// level of role: value.
+			if (cur != configKeyInstructions && cur != configKeyInstructionsBase) || !entries[cur].blockOpen {
+				return nil, nil, configErr("line %d: nested structures are not supported except under %s and %s; schema %d is flat",
+					n, configKeyInstructions, configKeyInstructionsBase, ProjectConfigSchema)
 			}
 			k, rest, ok := strings.Cut(trim, ":")
 			if !ok || !yamlKeyRe.MatchString(k) || (rest != "" && rest[0] != ' ') {
-				return nil, nil, configErr("line %d: want `role: path`", n)
+				want := "`role: path`"
+				if cur == configKeyInstructionsBase {
+					want = "`role: default` or `role: none`"
+				}
+				return nil, nil, configErr("line %d: want %s", n, want)
 			}
 			v := entries[cur]
 			if v.sub == nil {
@@ -656,6 +688,9 @@ func renderSettingRaw(key string, raw json.RawMessage) string {
 	if key == SettingInstructions {
 		s, _ := rawString(raw)
 		return instructionsSummary(s)
+	}
+	if key == configKeyInstructionsBase {
+		return instructionsBaseText(raw)
 	}
 	if key == SettingExtraRepos {
 		var l []ExtraRepo
@@ -914,7 +949,7 @@ func (e *Engine) importProjectConfigTx(tx *sql.Tx, repoURL string, imp projectIm
 	// the settings instead of keeping the local text.
 	replacedLocal := false
 	newImported := map[string]json.RawMessage{}
-	for _, k := range append(append([]string{}, SettingKeys...), configKeySkillsDir) {
+	for _, k := range append(append([]string{}, SettingKeys...), configKeyInstructionsBase, configKeySkillsDir) {
 		fv, inFile := values[k]
 		cur, has := row[k]
 		wasImported := has && prov.isImported(k, cur)
