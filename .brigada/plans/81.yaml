@@ -58,9 +58,10 @@ tasks:
     tier: heavy
     effort: medium
     skills: ["config-setting", "schema-migration"]
-    state: running
+    state: needs_foreman
     branch: ""
     rounds: 0
+    question: "Can this task be re-run on a base that contains 12dd4bcd (main or brigada/landed), or can main be merged into brigada/task-499 first? At bfc70fb5 the base lacks docs/design/05-workers.md §5.9 'The base and the project's rules' and the instructions_base key in §13.1."
   - id: 502
     name: "base-prompt"
     title: "#310 part 2: base prompt placement, delimiters and bounds (Refs #310)"
