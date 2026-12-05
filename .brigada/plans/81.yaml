@@ -5,9 +5,9 @@
 plan: 81
 title: "#311: compress the shipped role defaults and default skills (defaults 1.6.0)"
 repo: "github.com/Blackfire-AI/brigada"
-state: needs_foreman
+state: reviewing
 created: 2026-12-05T22:07:34.208605099Z
-updated: 2026-12-05T22:08:21.833847636Z
+updated: 2026-12-05T22:08:47.645460495Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -34,7 +34,6 @@ tasks:
     effort: medium
     review_tier: standard
     review_effort: medium
-    skills: ["docs-change"]
     state: pending
     branch: ""
     rounds: 0
@@ -47,7 +46,6 @@ tasks:
     effort: medium
     review_tier: standard
     review_effort: medium
-    skills: ["docs-change"]
     state: pending
     branch: ""
     rounds: 0
