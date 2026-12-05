@@ -7,6 +7,7 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The shipped role defaults and default skills are compressed as defaults 1.6.0, from 19524 to 18341 bytes in total (role texts 10830 to 10095, skills 8694 to 8246), with no rule dropped (#311).
 - The `retro_offered` wake line ends with how to answer the offer: a `plan_create` holding one task with `retro` set and only a spec, or nothing, and that an unanswered offer lapses and is offered again (#303).
 
 ### Added
