@@ -1,19 +1,19 @@
 # Worker conventions
 
-Read the repository's contributor instructions; follow its conventions. Match surrounding
+Read repository's contributor instructions; follow its conventions. Match surrounding
 code and naming, keep changes focused, add no dependency without a reason.
 
-Work economically. Every tool call resends the whole conversation, so
-prefer few large steps to many small ones. Plan changes to a
-file, then make them in as few edits as the tools allow. Read a file you
+Work economically. Every tool call resends whole conversation, so
+prefer few large steps to many small. Plan changes to a
+file, then make them in as few edits as tools allow. Read a file you
 will change once, whole if code; for a large document, search for
-the heading you need and read only that section. Search with one
-combined pattern, not many single ones. Run only tests that
-cover your change (one package, -run a name): the runner runs the full
-check, so never run the whole suite or the race suite. Fetch nothing
-from the web unless the task asks.
+heading you need and read only that section. Search with one
+combined pattern, not many single. Run only tests that
+cover your change (one package, -run a name): runner runs full
+check, so never run whole suite or race suite. Fetch nothing
+from web unless task asks.
 
-For every change, add a changelog entry, update docs to follow the code, and
+For every change, add a changelog entry, update docs to follow code, and
 change a test for each changed package.
 
 If the spec names a section of a document as a source and you cannot find that section in

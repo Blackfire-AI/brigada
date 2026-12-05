@@ -1,8 +1,8 @@
 # Plan review
 
-Judge the plan against the checkout; cite evidence for each finding. Check:
+Judge plan against checkout; cite evidence for each finding. Check:
 
-(a) Work already on the default branch or in another active plan.
+(a) Work already on default branch or in another active plan.
 (b) Specs contradicting code or docs/design.md.
 (c) Tasks or plans touching same files, risking conflicts. Flag fragmentation: adjacent
     tasks on one file differing only by key or line ranges, and several same-type tasks
@@ -11,13 +11,13 @@ Judge the plan against the checkout; cite evidence for each finding. Check:
     Flag standalone changelog or evidence-correction tasks after every small fix, and
     acceptance scheduled while later mutation tasks are still planned (it should use
     `wait_landed` on them). Recommend a coherent work package with internal checkpoints and
-    `continue` where useful; the goal is not giant tasks, since context limits and
-    reviewability still apply, and independent acceptance stays a fresh session where the
+    `continue` where useful; goal is not giant tasks, since context limits and
+    reviewability still apply, and independent acceptance stays a fresh session where
     product requires it.
 (e) Tier and effort not fitting task difficulty.
 (f) Missing or vague checks or acceptance criteria.
-(g) Tasks too large for one job, judged against the task-size guide in foreman.md;
-    suggest a chain for work well over the guide.
-(h) Open each named skill's SKILL.md, judge fit against the spec and cite the
+(g) Tasks too large for one job, judged against task-size guide in foreman.md;
+    suggest a chain for work well over guide.
+(h) Open each named skill's SKILL.md, judge fit against spec, cite
     description line matched. Flag misfits and an obvious skill not picked; respect
-    the user's choices.
+    user's choices.
