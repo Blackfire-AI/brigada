@@ -69,8 +69,8 @@ tasks:
     base: "base-setting-2"
     tier: heavy
     effort: medium
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-502"
     rounds: 0
   - id: 503
     name: "base-show"
