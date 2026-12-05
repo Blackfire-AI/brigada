@@ -134,6 +134,10 @@ type StatusRoleInstructions struct {
 	Bytes         int    `json:"bytes"`
 	Digest        string `json:"digest,omitempty"`
 	GeneratedFrom string `json:"generated_from,omitempty"`
+	// Convert: the role is on base none and its text was generated from a
+	// shipped default, so `brigada instructions convert <role>` applies (§5.9
+	// 'Upgrade to the base layer').
+	Convert bool `json:"convert,omitempty"`
 	// RetroCommit is the landed commit of the retro that stored the
 	// text, set when Source is retro (§14.4, §14.5), and ReplacedDigest
 	// the digest of the text it replaced.
@@ -251,6 +255,7 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 				// A seeded row names the defaults version it was recorded
 				// with, never the version this binary ships.
 				s.GeneratedFrom = ri.Version
+				s.Convert = s.Base == InstructionsBaseNone && ri.State != RoleStateNotConfigured
 				baseline, err := defaults.ArchiveRoleText(ri.Version, role)
 				if err == nil {
 					edited := instructionsDigest(ri.Text) != instructionsDigest(baseline)

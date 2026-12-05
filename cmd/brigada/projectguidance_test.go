@@ -349,6 +349,9 @@ func TestProjectShowRetroSource(t *testing.T) {
 		if _, err := tx.Exec(`UPDATE role_instructions SET source = 'retro', settings_version = '', retro_commit = 'c0ffee1234567890' WHERE role = 'reviewer'`); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`UPDATE role_instructions SET source = 'generated', settings_version = '0.9.0' WHERE role = 'worker'`); err != nil {
+			return err
+		}
 		_, err := tx.Exec(`UPDATE skills SET source = 'retro', retro_commit = 'c0ffee1234567890' WHERE name = 'bugfix'`)
 		return err
 	})
@@ -361,8 +364,11 @@ func TestProjectShowRetroSource(t *testing.T) {
 	if l := lineWith(show, "instructions.reviewer:"); !strings.Contains(l, " (retro c0ffee123456)") {
 		t.Errorf("reviewer line = %q, want (retro c0ffee123456)\n%s", l, show)
 	}
-	if l := lineWith(show, "instructions.worker:"); strings.Contains(l, "retro") {
-		t.Errorf("worker line = %q, want no retro mark on an imported text", l)
+	if l := lineWith(show, "instructions.worker:"); strings.Contains(l, "retro") || !strings.Contains(l, ", convert: brigada instructions convert worker") {
+		t.Errorf("worker line = %q, want no retro mark and the convert hint (generated, on none)", l)
+	}
+	if l := lineWith(show, "instructions.reviewer:"); strings.Contains(l, "convert") {
+		t.Errorf("reviewer line = %q, want no convert hint on a retro text", l)
 	}
 	if l := lineWith(show, "skill bugfix:"); !strings.Contains(l, " (retro c0ffee123456)") {
 		t.Errorf("skill line = %q, want (retro c0ffee123456)\n%s", l, show)

@@ -321,8 +321,6 @@ Which wins is §13.1's rule: a local override, then the last imported file value
 
 ### The base and the project's rules
 
-**Not built.** `status` naming `brigada instructions convert <role>` for a role on `none` whose file came from a default (Upgrade to the base layer below). Everything else in this section is built, the retro's base reference (§14.2) included.
-
 **Two layers.** A role's effective text is its base followed by the project's rules for that role. The base is the shipped default of that role in the running binary's defaults version, read from the binary. The rules are the file the `instructions` map names, holding only what the project adds: its conventions, its local judgment, what retros learned (§14). The contract (above) wins over both; the rules win over the base on a conflict, since they are the project's judgment about its own repository. A brigada upgrade that changes a default reaches every project on `base: default` with no merge, and the project's rules stay as they are.
 
 **The setting.** `instructions_base` in `.brigada/project.yaml` (§13.1) maps each role to `default` or `none`; a role it does not name is `none`. With `none` the rules file is the whole text, as it was before the base existed: a project that replaces a default says so, and nothing falls back silently. The setting is imported with the rest of `project.yaml` and resolved by the engine from its own binary, never from a path.

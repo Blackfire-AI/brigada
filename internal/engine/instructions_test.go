@@ -253,6 +253,26 @@ func TestStatusRoleProvenance(t *testing.T) {
 	if r := roles[RoleReviewer]; r.State != RoleStateNotConfigured || r.Digest != "" || r.Bytes != 0 || r.GeneratedFrom != "" || r.Edited != nil {
 		t.Errorf("no row: %+v, want only the state", r)
 	}
+	// Convert names the roles `brigada instructions convert` applies to:
+	// generated text on base none, never a not-configured role.
+	for _, role := range []string{RoleForeman, RolePlanReview, RoleWorker} {
+		if !roles[role].Convert {
+			t.Errorf("%s on none, generated: %+v, want Convert", role, roles[role])
+		}
+	}
+	if roles[RoleReviewer].Convert {
+		t.Errorf("not configured reviewer has Convert: %+v", roles[RoleReviewer])
+	}
+	e.setBaseAll(InstructionsBaseDefault)
+	if st, err = e.eng.Status(e.ctx, e.project); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range st.RoleInstructions {
+		if r.Convert {
+			t.Errorf("%s on base default has Convert: %+v", r.Role, r)
+		}
+	}
+	e.setBaseAll(InstructionsBaseNone)
 	e.setRole(RoleReviewer, "")
 	if st, err = e.eng.Status(e.ctx, e.project); err != nil {
 		t.Fatal(err)

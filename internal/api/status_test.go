@@ -280,6 +280,14 @@ func TestTaskSubmitEndpoint(t *testing.T) {
 
 func TestStatusRoleGuidanceEndpoint(t *testing.T) {
 	e := newEnv(t)
+	err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO role_instructions (project_id, role, text, source, settings_version, digest, updated_at)
+			VALUES (?, 'worker', 'old text', 'generated', '0.9.0', 'd', ?)`, e.project1, seedTS)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	code, _, data := e.do(http.MethodGet, fmt.Sprintf("/v1/status?project=%d&instructions=1", e.project1), "alice", "", nil)
 	if code != http.StatusOK {
 		t.Fatalf("status: %d %s", code, data)
@@ -287,6 +295,14 @@ func TestStatusRoleGuidanceEndpoint(t *testing.T) {
 	st := decode[Status](t, data)
 	if len(st.RoleInstructions) != 4 || !strings.Contains(st.RoleInstructions[0].Text, "<foreman-instructions>") {
 		t.Fatalf("roles: %+v", st.RoleInstructions)
+	}
+	for _, r := range st.RoleInstructions {
+		if r.Convert != (r.Role == "worker") {
+			t.Errorf("%s: Convert = %t, want true for the generated worker on none alone", r.Role, r.Convert)
+		}
+	}
+	if n := strings.Count(string(data), `"convert":true`); n != 1 {
+		t.Errorf("status JSON has %d convert fields, want 1: %s", n, data)
 	}
 }
 

@@ -251,6 +251,9 @@ func StatusSections(st Status) string {
 		if in.Edited != nil {
 			line += fmt.Sprintf(", edited %t", *in.Edited)
 		}
+		if in.Convert {
+			line += ", convert: brigada instructions convert " + in.Role
+		}
 		line += importComparison(in.BehindRetro, in.RetroCommit, in.ChangedSinceImport)
 		lines = append(lines, line)
 		if in.RetroGuidanceMissing {

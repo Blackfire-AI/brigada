@@ -217,6 +217,9 @@ func printGuidance(ctx context.Context, client *api.Client, stdout io.Writer, pr
 		if r.Edited != nil {
 			line += fmt.Sprintf(", edited %t", *r.Edited)
 		}
+		if r.Convert {
+			line += ", convert: brigada instructions convert " + r.Role
+		}
 		switch {
 		case r.BehindRetro:
 			line += ", " + api.BehindRetro(r.RetroCommit)
