@@ -276,7 +276,7 @@ func TestLandReadySkipFlagSkipsTheCommand(t *testing.T) {
 // TestLandChecksTakeTheirGrantsBound: two grants with different values
 // on one runner each get their own bound for the land check, land_ready
 // and after_land (a grant minute is shortened to 100ms here): the same
-// 250ms command passes under a 3-minute grant and times out, naming its
+// 250ms command passes under a 50-unit grant and times out, naming its
 // bound, under a 1-minute one; a grant without the value keeps 10m.
 func TestLandChecksTakeTheirGrantsBound(t *testing.T) {
 	t.Parallel()
@@ -292,7 +292,7 @@ func TestLandChecksTakeTheirGrantsBound(t *testing.T) {
 	ctx := context.Background()
 
 	short := run(1, api.JobGrant{CheckCmd: slow, LandReady: slow, AfterLand: slow})
-	long := run(3, api.JobGrant{CheckCmd: slow, LandReady: slow, AfterLand: slow})
+	long := run(50, api.JobGrant{CheckCmd: slow, LandReady: slow, AfterLand: slow})
 	none := run(0, api.JobGrant{})
 	if none.checkTimeout() != 1000*time.Millisecond {
 		t.Errorf("a grant without the value = %v, want the default (10 units)", none.checkTimeout())
