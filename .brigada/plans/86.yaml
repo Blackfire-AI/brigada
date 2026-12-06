@@ -45,8 +45,8 @@ tasks:
     continue: "issue-fields"
     effort: medium
     skills: ["surface-parity"]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-533"
     rounds: 0
   - id: 534
     name: "issue-prompt-docs"
