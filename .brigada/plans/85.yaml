@@ -35,7 +35,7 @@ tasks:
     skills: ["surface-parity"]
     state: reviewing
     branch: "brigada/task-528"
-    rounds: 1
+    rounds: 2
   - id: 529
     name: "retro-land-texts"
     title: "Land job validates a retro member's texts on the squashed commit (Closes #309)"
@@ -44,9 +44,9 @@ tasks:
     base: ""
     effort: medium
     skills: ["bugfix"]
-    state: reviewing
+    state: running
     branch: "brigada/task-529"
-    rounds: 0
+    rounds: 1
   - id: 530
     name: "convert-hint-surfaces"
     title: "status convert hint: text, JSON and MCP tests, docs and CHANGELOG (Closes #316)"
