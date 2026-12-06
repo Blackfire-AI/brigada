@@ -33,7 +33,7 @@ tasks:
     base: ""
     effort: medium
     skills: ["surface-parity"]
-    state: reviewing
+    state: done
     branch: "brigada/task-528"
     rounds: 1
   - id: 529
@@ -68,6 +68,6 @@ tasks:
     continue: "convert-hint"
     effort: medium
     skills: ["schema-migration"]
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
