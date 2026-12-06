@@ -5,9 +5,9 @@
 plan: 86
 title: "#317: issue lines (Closes/Refs) in landed commits"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: reviewing
 created: 2026-12-06T11:59:03.179913116Z
-updated: 2026-12-06T12:00:35.564639426Z
+updated: 2026-12-06T12:01:38.518702085Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
