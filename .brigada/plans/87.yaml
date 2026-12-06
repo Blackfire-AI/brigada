@@ -5,9 +5,9 @@
 plan: 87
 title: "#321: per-project check_timeout_minutes"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: reviewing
 created: 2026-12-06T12:01:04.697377526Z
-updated: 2026-12-06T12:02:28.429678457Z
+updated: 2026-12-06T12:03:13.470632076Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -33,6 +33,31 @@ tasks:
     base: ""
     effort: medium
     skills: ["surface-parity", "docs-change"]
-    state: running
+    state: cancelled
+    branch: ""
+    rounds: 0
+  - id: 536
+    name: "check-timeout-engine"
+    title: "check_timeout_minutes: project setting and the job grant carrying it (Refs #321)"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: heavy
+    effort: medium
+    skills: ["surface-parity", "docs-change"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 537
+    name: "check-timeout-runner"
+    title: "Runner bounds checks, land_ready and after_land by the project's check_timeout_minutes (Closes #321)"
+    class: "implement"
+    deps: ["check-timeout-engine"]
+    base: "check-timeout-engine"
+    continue: "check-timeout-engine"
+    tier: heavy
+    effort: medium
+    skills: ["surface-parity", "docs-change"]
+    state: pending
     branch: ""
     rounds: 0
