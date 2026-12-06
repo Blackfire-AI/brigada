@@ -2,20 +2,14 @@
 name: surface-parity
 description: Keeping equivalent behavior consistent across multiple interfaces.
 ---
-<!-- brigada: version=0.0.0-dev+b995630cda52 digest=35eed21a8a1706f38511d6dbad263f3f7931e8cc2e186b60e2e3b8baf06422a4 -->
+<!-- brigada: version=1.8.0 digest=3023177d29d87e6b5c9b2bce7dda6c897b53978e93567d0f69e7c7dee8027686 -->
 
 # surface-parity
 
-1. List the sibling surfaces the behavior belongs to among the CLI, the
-   API, the MCP tools and the UI, and name the one this change starts
-   from.
-2. Add the behavior to each applicable surface, following that surface's
-   own conventions for options, errors and output.
-3. For a surface the behavior cannot reach, say why not in the summary —
-   a technical reason, not silence.
-4. Test each added surface the way that surface is tested, with the same
-   expected behavior everywhere.
-5. Keep names, defaults and error wording equivalent across the
-   surfaces, so a user of two of them reads one feature.
+1. List sibling surfaces behavior belongs to among CLI, API, MCP tools, UI; name the one this change starts from.
+2. Add behavior to each applicable surface, following that surface's own conventions for options, errors, output.
+3. For surface behavior cannot reach, say why not in summary — technical reason, not silence.
+4. Test each added surface way that surface is tested, same expected behavior everywhere.
+5. Keep names, defaults, error wording equivalent across surfaces, so user of two reads one feature.
 
-If your tools can run the relevant tests, commands, or checks, do it; otherwise verify by inspection and say so in the summary.
+If tools can run relevant tests, commands or checks, run them; else verify by inspection and say so in summary.
