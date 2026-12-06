@@ -5,9 +5,9 @@
 plan: 85
 title: "#316 status convert hint by convert's detection; #309 retro texts validated at landing"
 repo: "github.com/Blackfire-AI/brigada"
-state: reviewing
+state: active
 created: 2026-12-06T07:10:16.652409526Z
-updated: 2026-12-06T08:01:14.083269193Z
+updated: 2026-12-06T08:01:48.851247784Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
