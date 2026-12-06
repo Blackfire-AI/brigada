@@ -103,7 +103,7 @@ Within schema 1, new keys are added as optional keys. A file that worked before 
 - `plan_approve`: `repo_url`, `plan` and `version` (all required), and `and_stop_asking`.
 - `plan_reject`: `repo_url`, `plan` and `version` (all required).
 
-**The engine's on-disk store.** The store is SQLite and is migrated forward only. A newer binary opens an older store and applies the missing migrations on start. An older binary refuses a store that a newer binary has migrated, with an error that says to upgrade.
+**The engine's on-disk store.** The store is SQLite and is migrated forward only. A newer binary opens an older store and applies the missing migrations on start. An older binary refuses a store that a newer binary has migrated, with an error that says to upgrade. Migration 0103 (`0103_task_issue_lines.sql`) adds the task fields `closes` and `refs`.
 
 **Quota scope.** Migration 0085 adds `agents.quota_scope` and backfills it — `opencode/<provider>` for opencode agents (the model's first path segment; `opencode/default` for the CLI default) and the account label for every other harness — and clears inherited cooling on an opencode account whose providers split the old account-wide pool. An older runner's advertisement that carries no `quota_scope` keeps the agent's stored scope, so a mixed-version fleet does not flip an agent's cooling group; an agent with an empty scope cools with its account, as before.
 
