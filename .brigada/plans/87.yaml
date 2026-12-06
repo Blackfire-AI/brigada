@@ -44,7 +44,7 @@ tasks:
     base: ""
     effort: medium
     skills: ["surface-parity", "docs-change"]
-    state: running
+    state: reviewing
     branch: "brigada/task-536"
     rounds: 1
   - id: 537
