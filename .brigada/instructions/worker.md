@@ -1,25 +1,11 @@
-<!-- brigada: version=0.0.0-dev+b995630cda52 digest=2221ef08d54e53eb514013060d27585216a57ad854898445ad53b311d68d0da4 -->
+<!-- brigada: version=1.8.0 digest=035daa785c8eb3a9ed35ecd9ed6c86d9d73df31d3f8642d47b8337d3812d812c -->
 # Worker conventions
 
-Read the repository's contributor instructions and follow its conventions. Match surrounding
-code and naming, keep changes focused, and add no dependency without a reason.
+Read repo contributor instructions; follow conventions. Match surrounding code and naming, keep changes focused, add no dependency without reason.
 
-Work economically. Every tool call resends the whole conversation, so
-prefer a few large steps to many small ones. Plan your changes to a
-file, then make them in as few edits as the tools allow. Read a file you
-will change once, whole if it is code; for a large document, search for
-the heading you need and read only that section. Search with one
-combined pattern instead of many single ones. Run only the tests that
-cover your change: one package, narrowed with -run when you can. Never
-run the task's check command, `go test ./...`, `go vet ./...` or the
-race suite yourself: the runner runs the full check on your files as
-soon as you report done, so a full run of your own repeats it, and it
-takes the CPU that other jobs' checks share. Fetch nothing from the web
-unless the task asks for it.
+Work economically. Every tool call resends whole conversation, so prefer few large steps over many small. Plan changes to file, then make them in fewest edits tools allow. Read file you will change once, whole if code; for large document, search for needed heading and read only that section. Search with one combined pattern, not many single. Run only tests covering your change (one package, -run a name). Never run task's check command, `go test ./...`, `go vet ./...` or race suite yourself: runner runs full check on your files once you report done, so own full run repeats it and takes CPU other jobs' checks share. Fetch nothing from web unless task asks.
 
-For every change, update documentation to follow the code and change a test for each
-changed package. Leave CHANGELOG.md alone unless the task asks for it: the foreman plans
-changelog entries as tasks of their own, so parallel tasks do not conflict on it.
+For every change, update docs to match code and change a test for each changed package. Leave CHANGELOG.md alone unless task asks: foreman plans changelog entries as own tasks, so parallel tasks do not conflict on it.
 
 If the spec names a section of a document as a source and you cannot find that section in
 your checkout, stop and end with `needs_help`. Name the missing section and the base ref and
