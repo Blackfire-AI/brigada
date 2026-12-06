@@ -134,9 +134,12 @@ type StatusRoleInstructions struct {
 	Bytes         int    `json:"bytes"`
 	Digest        string `json:"digest,omitempty"`
 	GeneratedFrom string `json:"generated_from,omitempty"`
-	// Convert: the role is on base none and its text was generated from a
-	// shipped default, so `brigada instructions convert <role>` applies (§5.9
-	// 'Upgrade to the base layer').
+	// Convert: the role is on base none and `brigada instructions convert
+	// <role>` applies (§5.9 'Upgrade to the base layer'). Two triggers: the
+	// row is a generated one, or its text came from a brigada header that
+	// names a shipped default: the header an import recorded on the row
+	// (role_instructions.header_version) with archived text in this binary,
+	// or one the stored text still carries (RoleConvertible).
 	Convert bool `json:"convert,omitempty"`
 	// RetroCommit is the landed commit of the retro that stored the
 	// text, set when Source is retro (§14.4, §14.5), and ReplacedDigest
@@ -251,11 +254,27 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 				// (§14.5), so only a text on none can lack it.
 				s.RetroGuidanceMissing = role == RoleForeman && base == nil && retroMin > 0 && !strings.Contains(ri.Text, "retro_offered")
 			}
+			// A generated row is convertible by its recorded version, not
+			// its text. An imported text is stored without its header
+			// (§5.9): the import records the header's version on the row,
+			// and the text itself may still carry one (RoleConvertible).
+			if s.Base == InstructionsBaseNone && ri.State != RoleStateNotConfigured {
+				s.Convert = ri.Source == SourceGenerated || RoleConvertible(role, ri.Text)
+				if !s.Convert {
+					hv, err := roleHeaderVersionTx(tx, p.id, role)
+					if err != nil {
+						return nil, nil, err
+					}
+					if hv != "" {
+						_, aerr := defaults.ArchiveRoleText(hv, role)
+						s.Convert = aerr == nil
+					}
+				}
+			}
 			if ri.Source == SourceGenerated {
 				// A seeded row names the defaults version it was recorded
 				// with, never the version this binary ships.
 				s.GeneratedFrom = ri.Version
-				s.Convert = s.Base == InstructionsBaseNone && ri.State != RoleStateNotConfigured
 				baseline, err := defaults.ArchiveRoleText(ri.Version, role)
 				if err == nil {
 					edited := instructionsDigest(ri.Text) != instructionsDigest(baseline)

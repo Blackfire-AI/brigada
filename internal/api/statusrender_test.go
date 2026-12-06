@@ -59,12 +59,17 @@ func TestStatusSectionsConvertHint(t *testing.T) {
 	st := Status{RoleInstructions: []engine.StatusRoleInstructions{
 		{ProjectID: 1, Role: "worker", State: "file", Base: "none", Source: "generated", GeneratedFrom: "0.9.0", Convert: true},
 		{ProjectID: 1, Role: "reviewer", State: "file", Base: "default", Source: "generated", GeneratedFrom: "0.9.0"},
+		{ProjectID: 1, Role: "foreman", State: "file", Base: "none", Source: "imported", Convert: true},
+		{ProjectID: 1, Role: "plan_review", State: "file", Base: "none", Source: "imported"},
 	}}
 	out := StatusSections(st)
 	if !strings.Contains(out, ", convert: brigada instructions convert worker") {
 		t.Errorf("worker row lacks the convert hint:\n%s", out)
 	}
-	if strings.Contains(out, "convert reviewer") || strings.Count(out, "convert:") != 1 {
+	if !strings.Contains(out, ", convert: brigada instructions convert foreman") || strings.Contains(out, "convert plan_review") {
+		t.Errorf("imported rows: want the hint for the header-carrying foreman alone:\n%s", out)
+	}
+	if strings.Contains(out, "convert reviewer") || strings.Count(out, "convert:") != 2 {
 		t.Errorf("reviewer row carries a convert hint:\n%s", out)
 	}
 }

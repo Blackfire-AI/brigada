@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/Blackfire-AI/brigada/internal/api"
+	"github.com/Blackfire-AI/brigada/internal/defaults"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/store"
 	"github.com/Blackfire-AI/brigada/internal/testsupport"
@@ -565,6 +566,16 @@ func TestStatusRoleGuidanceParity(t *testing.T) {
 	err := e.st.Update(context.Background(), func(tx *sql.Tx) error {
 		_, err := tx.Exec(`INSERT INTO role_instructions (project_id, role, text, source, settings_version, digest, updated_at)
 			SELECT id, 'worker', 'old text', 'generated', '0.9.0', 'd', ? FROM projects LIMIT 1`, seedTS)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT INTO role_instructions (project_id, role, text, source, settings_version, digest, updated_at, header_version, header_digest)
+			SELECT id, 'reviewer', 'edited', 'imported', 'h', 'd', ?, ?, 'x' FROM projects LIMIT 1`, seedTS, defaults.Version)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT INTO role_instructions (project_id, role, text, source, settings_version, digest, updated_at)
+			SELECT id, 'plan_review', 'own text', 'imported', 'h', 'd', ? FROM projects LIMIT 1`, seedTS)
 		return err
 	})
 	if err != nil {
@@ -575,8 +586,8 @@ func TestStatusRoleGuidanceParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	rendered := statusText(st)
-	if !strings.Contains(rendered, ", convert: brigada instructions convert worker") || strings.Count(rendered, "convert:") != 1 {
-		t.Errorf("the MCP status text lacks the convert hint for the worker alone: %s", rendered)
+	if !strings.Contains(rendered, ", convert: brigada instructions convert worker") || !strings.Contains(rendered, ", convert: brigada instructions convert reviewer") || strings.Contains(rendered, "convert plan_review") || strings.Count(rendered, "convert:") != 2 {
+		t.Errorf("the MCP status text lacks the convert hint for the worker and the header-carrying reviewer alone: %s", rendered)
 	}
 	for _, role := range st.RoleInstructions {
 		if !strings.Contains(rendered, role.Role+" instructions (project #") || !strings.Contains(rendered, role.Text) {

@@ -164,3 +164,20 @@ func (r *jobRun) landPathCheck(ctx context.Context, dir, onto, commit string, li
 	}
 	return "the landing's path check refused it: " + scopeRefusal(outside) + "; nothing of it landed", nil
 }
+
+// landTextCheck is the landing's text check of a retro member (§14.3), run
+// once its paths pass: each listed text the squashed commit changes against
+// the commit it was squashed onto is read at the commit and validated as
+// the work job validates it. A removed file is skipped. The refusal is ""
+// when every text passes.
+func (r *jobRun) landTextCheck(ctx context.Context, dir, onto, commit string, listed []string) (string, error) {
+	texts, err := r.retroTextsOver(ctx, dir, onto+".."+commit, commit, listed)
+	if err != nil {
+		return "", err
+	}
+	bad := invalidTexts(texts)
+	if len(bad) == 0 {
+		return "", nil
+	}
+	return "the landing's text check refused it: " + textRefusal(bad) + "; nothing of it landed", nil
+}

@@ -509,3 +509,22 @@ func TestInitBaseRefusedInParentFolder(t *testing.T) {
 		t.Errorf("parent-folder init --base = %d %q", code, errs)
 	}
 }
+
+// TestSplitGeneratedRolePath pins splitGenerated's role outputs, which
+// delegate to engine.SplitRoleHeader: the header's version and digest and
+// the text without it, and the file itself when there is no usable header.
+func TestSplitGeneratedRolePath(t *testing.T) {
+	for _, c := range []struct {
+		name, file, version, digest, text string
+		ok                                bool
+	}{
+		{"headered", "<!-- brigada: version=1.2.3 digest=abc123 -->\nbody\n", "1.2.3", "abc123", "body\n", true},
+		{"no header", "body\n", "", "", "body\n", false},
+		{"malformed field", "<!-- brigada: version=1.2.3 -->\nbody\n", "", "", "body\n", false},
+	} {
+		version, digest, text, ok := splitGenerated(c.file, false)
+		if version != c.version || digest != c.digest || text != c.text || ok != c.ok {
+			t.Errorf("%s: got (%q, %q, %q, %t), want (%q, %q, %q, %t)", c.name, version, digest, text, ok, c.version, c.digest, c.text, c.ok)
+		}
+	}
+}

@@ -73,11 +73,18 @@ func convertRole(root, role string, yes bool, in *bufio.Reader, terminal bool, s
 	if err != nil {
 		return fail(stderr, fmt.Errorf("read %s: %w; nothing to convert", t.rel, err))
 	}
+	// The decision is engine.RoleConvertible's, the one status's hint uses;
+	// the lookups below only say why it refused and fetch the base text.
 	version, digest, yours, generated := splitGenerated(string(data), false)
-	if !generated {
-		return fail(stderr, fmt.Errorf("%s has no brigada header, so the default it came from is unknown; nothing is converted (brigada instructions diff %s compares it with the current default)", t.rel, role))
+	var base, baseVersion string
+	if !engine.RoleConvertible(role, string(data)) {
+		if !generated {
+			return fail(stderr, fmt.Errorf("%s has no brigada header, so the default it came from is unknown; nothing is converted (brigada instructions diff %s compares it with the current default)", t.rel, role))
+		}
+		_, _, err := archivedDefault(t, role, version, digest)
+		return fail(stderr, fmt.Errorf("%s: no base found: %v; nothing is converted", t.rel, err))
 	}
-	base, baseVersion, err := archivedDefault(t, role, version, digest)
+	base, baseVersion, err = archivedDefault(t, role, version, digest)
 	if err != nil {
 		return fail(stderr, fmt.Errorf("%s: no base found: %v; nothing is converted", t.rel, err))
 	}

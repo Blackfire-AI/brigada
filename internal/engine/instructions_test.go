@@ -390,3 +390,108 @@ func TestStatusRetroGuidanceMissing(t *testing.T) {
 		t.Error("foreman text without retro_offered on base none does not warn")
 	}
 }
+
+// TestStatusConvertDetection: Convert follows convert's own detection — a
+// brigada header naming a shipped default — for a role on none, whatever
+// the row's source.
+func TestStatusConvertDetection(t *testing.T) {
+	e := newEnv(t)
+	shipped, err := defaults.ArchiveRoleText(defaults.Version, RolePlanReview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := "<!-- brigada: version=" + defaults.Version + " digest=" + defaults.Digest(shipped) + " -->\n"
+	unknown := "<!-- brigada: version=0.0.1-nope digest=0123456789abcdef -->\n"
+	// The rows are seeded directly, headers included: the client strips a
+	// role file's header at import today, and carrying it through is a
+	// later task's work, so this pins the detection on a stored row.
+	seed := func(role, text, source string) {
+		e.exec(`INSERT OR REPLACE INTO role_instructions (project_id, role, text, source, settings_version, digest, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z')`, e.project, role, text, source, defaults.Version, instructionsDigest(text))
+	}
+	seed(RolePlanReview, header+shipped, SourceGenerated)
+	workerText, err := defaults.ArchiveRoleText(defaults.Version, RoleWorker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed(RoleWorker, "<!-- brigada: version="+defaults.Version+" digest="+defaults.Digest(workerText)+" -->\n"+workerText+"mine\n", SourceImported)
+	seed(RoleForeman, shipped+"no header\n", SourceImported)
+	convert := func() map[string]bool {
+		st, err := e.eng.Status(e.ctx, e.project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, r := range st.RoleInstructions {
+			got[r.Role] = r.Convert
+		}
+		return got
+	}
+	got := convert()
+	if !got[RolePlanReview] || !got[RoleWorker] {
+		t.Errorf("generated and imported-with-header on none: %v, want Convert", got)
+	}
+	if got[RoleForeman] || got[RoleReviewer] {
+		t.Errorf("no header, or not configured: %v, want no Convert", got)
+	}
+	seed(RoleWorker, unknown+shipped, SourceImported)
+	if convert()[RoleWorker] {
+		t.Error("header naming an unknown version has Convert")
+	}
+	e.setBaseAll(InstructionsBaseDefault)
+	for role, c := range convert() {
+		if c {
+			t.Errorf("%s on base default has Convert", role)
+		}
+	}
+}
+
+// TestStatusConvertRecordedHeader: an import that sends a role file's
+// header (stripped from the text) records its version on the row, and the
+// role on base none then reads Convert: for an edited imported text, not
+// for an unknown version, for no header, nor on base default; a re-import
+// without the header clears it.
+func TestStatusConvertRecordedHeader(t *testing.T) {
+	e := newEnv(t)
+	shipped, err := defaults.ArchiveRoleText(defaults.Version, RoleForeman)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := shipped + "my rule\n"
+	imp := func(headers map[string]RoleHeader) {
+		t.Helper()
+		roles := map[string]string{RoleForeman: edited, RolePlanReview: edited, RoleReviewer: edited}
+		if _, err := e.eng.ImportProjectHeaders(e.ctx, envRepo, cfgFile(""), nil, roles, headers, nil, true, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	convert := func() map[string]bool {
+		t.Helper()
+		st, err := e.eng.Status(e.ctx, e.project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]bool{}
+		for _, r := range st.RoleInstructions {
+			m[r.Role] = r.Convert
+		}
+		return m
+	}
+	imp(map[string]RoleHeader{
+		RoleForeman:    {Version: defaults.Version, Digest: defaults.Digest(shipped)},
+		RolePlanReview: {Version: "0.0.1-nope", Digest: "0123456789abcdef"},
+	})
+	got := convert()
+	if !got[RoleForeman] || got[RolePlanReview] || got[RoleReviewer] || got[RoleWorker] {
+		t.Errorf("recorded header: %v, want Convert for the foreman alone (unknown version, no header, not configured: none)", got)
+	}
+	e.setBaseAll(InstructionsBaseDefault)
+	if convert()[RoleForeman] {
+		t.Error("foreman on base default has Convert")
+	}
+	e.setBaseAll(InstructionsBaseNone)
+	imp(nil)
+	if convert()[RoleForeman] {
+		t.Error("a re-import without the header kept Convert")
+	}
+}
