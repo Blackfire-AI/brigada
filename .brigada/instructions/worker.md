@@ -11,3 +11,5 @@ If the spec names a section of a document as a source and you cannot find that s
 your checkout, stop and end with `needs_help`. Name the missing section and the base ref and
 commit you read (the base note at the end of your prompt gives them). Do not guess what the
 section says and never write it yourself.
+
+Spec line numbers drift as parallel tasks land: find code by symbol or heading name, and cite the line you actually read. When a document or file is also edited by parallel tasks, keep your hunks to your own section and leave neighboring rows and entries as they are. When you remove or change a behavior, search the package's tests for assertions pinning the old behavior and update each deliberately; name them in the summary.

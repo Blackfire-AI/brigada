@@ -8,6 +8,11 @@ description: Changing a persistent schema or data migration.
 
 1. Take next migration number in sequence; never renumber or
    reuse existing migration, even to tidy.
+   Number from the highest migration on your own base, gapless
+   (store refuses to open with a gap); a number named in spec is a
+   hint, since parallel plans may take it. If spec says base carries
+   a migration it lacks, stop with `needs_help` naming it; never
+   take a number to paper over a gap.
 2. Write migration to run once, in order, inside same
    transaction that bumps schema version.
 3. Migrate old data in same migration (backfill, transform or
