@@ -5,6 +5,10 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Defaults 1.7.0: `foreman.md` asks for a reason with every cancel and splits heavy tasks down to the size guide; `worker.md` leaves whole-suite and race runs to the runner, which runs the task's check once the worker reports done; the changelog rule in `worker.md` and `reviewer.md` yields to a project or task that plans changelog entries as their own tasks. A role on `instructions_base: default` takes the new text with the binary; a full copy sees it in `brigada instructions diff`.
+
 ## [1.8.0] - 2026-12-06
 
 Adds the instructions base: with `instructions_base: default` a role's text builds on brigada's shipped default and the project keeps only its own rules, and `brigada instructions convert` turns a full copy into rules. Defaults 1.6.0 compresses the shipped role texts and skills. Also new: the per-project `check_timeout_minutes`, `Closes`/`Refs` lines written into landed commits from the task record, and a land check skipped when the squashed tree already passed. Four store migrations (0100 to 0103): once a 1.8.0 engine has opened the store, an older binary refuses it. Update the runners with the engine and restart both after you upgrade.
