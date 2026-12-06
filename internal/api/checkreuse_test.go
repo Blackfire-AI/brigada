@@ -55,3 +55,21 @@ func TestCheckReuseWire(t *testing.T) {
 		t.Errorf("grant approved_check = %+v, want job 41's record", g.ApprovedCheck)
 	}
 }
+
+func TestGrantCarriesTheCheckTimeout(t *testing.T) {
+	b, err := json.Marshal(jobGrantOf(&engine.LeaseGrant{JobID: 1, Kind: engine.KindLand, CheckTimeoutMinutes: 25}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g JobGrant
+	if err := json.Unmarshal(b, &g); err != nil {
+		t.Fatal(err)
+	}
+	if g.CheckTimeoutMinutes != 25 {
+		t.Errorf("grant check_timeout_minutes = %d, want 25: %s", g.CheckTimeoutMinutes, b)
+	}
+	b, _ = json.Marshal(jobGrantOf(&engine.LeaseGrant{JobID: 2, Kind: engine.KindLand}))
+	if strings.Contains(string(b), "check_timeout_minutes") {
+		t.Errorf("a zero timeout is on the wire: %s", b)
+	}
+}

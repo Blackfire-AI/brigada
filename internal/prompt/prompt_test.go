@@ -78,7 +78,7 @@ func TestWorkerPromptAsksForCommitMessage(t *testing.T) {
 	if !strings.Contains(got, `"commit_message"`) {
 		t.Errorf("the worker prompt does not mention commit_message:\n%s", got)
 	}
-	for _, want := range []string{"the repository's own commit style", "give\n  none yourself"} {
+	for _, want := range []string{"the repository's own commit style", "and the issue lines\n  (Closes #n, Refs #n) are added from the task record", "the instructions win"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the worker prompt lacks %q:\n%s", want, got)
 		}

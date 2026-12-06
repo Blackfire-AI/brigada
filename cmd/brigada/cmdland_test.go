@@ -363,3 +363,14 @@ func TestLandMessageBounds(t *testing.T) {
 		t.Errorf("unknown family: Brigada-Author: unknown, no Co-Authored-By:\n%s", msg)
 	}
 }
+
+// TestLandMessageIssueLines: brigada land writes the task record's
+// closes and refs (§6.1) as the message's issue lines (§7.1).
+func TestLandMessageIssueLines(t *testing.T) {
+	tk := &landTask{id: 9, head: "abc", info: engine.TaskInfo{Branch: "b", Closes: []int64{4, 8}, Refs: []int64{15}},
+		land: engine.TaskLandInfo{Title: "t", Spec: "s", Summary: "done"}}
+	msg, _ := landMessage(tk)
+	if want := "\nCloses #4\nCloses #8\nRefs #15\n\nBrigada-Task: 9\n"; !strings.Contains(msg, want) {
+		t.Errorf("message lacks the issue lines:\n%s", msg)
+	}
+}

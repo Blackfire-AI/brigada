@@ -68,10 +68,14 @@ type Task struct {
 	// ToolGrants names the Claude Code permission patterns the task
 	// grants its worker (§6.1), in the order recorded; empty when none.
 	ToolGrants []string
-	State      string
-	Branch     string // the result branch (§6.4); '' until the task pushed one
-	Rounds     int    // fix and review rounds spent (§7); conflict rounds left out (§7.1)
-	Question   string // the open question (§3), '' when there is none
+	// Closes and Refs are the issue numbers the task's work finishes and
+	// does part of (§6.1), in the order recorded; empty when none.
+	Closes   []int64
+	Refs     []int64
+	State    string
+	Branch   string // the result branch (§6.4); '' until the task pushed one
+	Rounds   int    // fix and review rounds spent (§7); conflict rounds left out (§7.1)
+	Question string // the open question (§3), '' when there is none
 	// WaitLanded marks a dependent whose release waits for landing, not
 	// mere completion (§6.1); false releases the task as soon as its
 	// dependencies are done, true holds it pending until every implement
@@ -100,7 +104,7 @@ const header = `# Brigada plan file (§6.4): a mirror of the engine's store, whi
 # and the open questions — never transcripts.
 `
 
-const taskOptionsComment = "# Optional tier (light, standard, heavy) and effort (low, medium, high, max)\n# describe the model needed and how hard it should think (§6.1);\n# review_tier and review_effort do the same for its reviews (§7, §8); caps\n# override the task's fix_rounds, review_rounds and restart budgets (§6.1);\n# skills name the project's skills the task carries, in order (§5.10);\n# tool_grants name the permission patterns its worker is granted (§6.1);\n# wait_landed holds a dependent pending until its implement deps have\n# actually landed on the target, not merely been done (§6.1); retro marks\n# a retro task (§14).\n"
+const taskOptionsComment = "# Optional tier (light, standard, heavy) and effort (low, medium, high, max)\n# describe the model needed and how hard it should think (§6.1);\n# review_tier and review_effort do the same for its reviews (§7, §8); caps\n# override the task's fix_rounds, review_rounds and restart budgets (§6.1);\n# skills name the project's skills the task carries, in order (§5.10);\n# tool_grants name the permission patterns its worker is granted (§6.1);\n# closes and refs name the issues its work finishes and does part of (§6.1);\n# wait_landed holds a dependent pending until its implement deps have\n# actually landed on the target, not merely been done (§6.1); retro marks\n# a retro task (§14).\n"
 
 // Keep the default file byte-for-byte stable; describe optional keys when used.
 const tasksComment = tasksGraphComment + taskOptionsComment
@@ -133,7 +137,7 @@ func Render(p Plan) ([]byte, error) {
 	fmt.Fprintf(&b, "updated: %s\n", p.Updated.UTC().Format(time.RFC3339Nano))
 	comment := tasksGraphComment
 	for _, t := range p.Tasks {
-		if (t.Tier != "" && t.Tier != adapter.TierStandard) || t.Effort != "" || t.ReviewTier != "" || t.ReviewEffort != "" || len(t.Caps) > 0 || len(t.Skills) > 0 || len(t.ToolGrants) > 0 || t.WaitLanded || t.Retro {
+		if (t.Tier != "" && t.Tier != adapter.TierStandard) || t.Effort != "" || t.ReviewTier != "" || t.ReviewEffort != "" || len(t.Caps) > 0 || len(t.Skills) > 0 || len(t.ToolGrants) > 0 || len(t.Closes) > 0 || len(t.Refs) > 0 || t.WaitLanded || t.Retro {
 			comment = tasksComment
 			break
 		}
@@ -205,6 +209,18 @@ func Render(p Plan) ([]byte, error) {
 				items[i] = strconv.Quote(n)
 			}
 			fmt.Fprintf(&b, "    tool_grants: [%s]\n", strings.Join(items, ", "))
+		}
+		for _, f := range []struct {
+			name string
+			nums []int64
+		}{{"closes", t.Closes}, {"refs", t.Refs}} {
+			if len(f.nums) > 0 {
+				items := make([]string, len(f.nums))
+				for i, n := range f.nums {
+					items[i] = strconv.FormatInt(n, 10)
+				}
+				fmt.Fprintf(&b, "    %s: [%s]\n", f.name, strings.Join(items, ", "))
+			}
 		}
 		if t.WaitLanded {
 			fmt.Fprintf(&b, "    wait_landed: true\n")
@@ -500,6 +516,26 @@ func (r *reader) task() (Task, error) {
 			return Task{}, r.errf("tool_grants: written only when the task grants some")
 		}
 	}
+	// closes and refs are written only when the task names some (§6.1), in
+	// the order recorded, so files written before them stay valid.
+	for _, f := range []struct {
+		name string
+		to   *[]int64
+	}{{"closes", &t.Closes}, {"refs", &t.Refs}} {
+		if !r.peekIs(in + f.name + ":") {
+			continue
+		}
+		raw, err := r.field(in, f.name)
+		if err != nil {
+			return Task{}, err
+		}
+		if *f.to, err = parseIntList(raw); err != nil {
+			return Task{}, r.errf("%s: %v", f.name, err)
+		}
+		if len(*f.to) == 0 {
+			return Task{}, r.errf("%s: written only when the task names some", f.name)
+		}
+	}
 	// wait_landed is written only when true, so files written before it
 	// stay valid; the writer never writes false.
 	if r.peekIs(in + "wait_landed:") {
@@ -664,6 +700,26 @@ func unquote(s string) (string, error) {
 		return "", fmt.Errorf("%q is not one double-quoted string", s)
 	}
 	return strconv.Unquote(s)
+}
+
+// parseIntList reads `[]` or `[1, 2]`.
+func parseIntList(s string) ([]int64, error) {
+	if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
+		return nil, fmt.Errorf("%q is not a [list]", s)
+	}
+	s = s[1 : len(s)-1]
+	if s == "" {
+		return nil, nil
+	}
+	var out []int64
+	for _, item := range strings.Split(s, ", ") {
+		n, err := strconv.ParseInt(item, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("want an integer item, got %q", item)
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }
 
 // parseList reads `[]` or `["a", "b"]`.

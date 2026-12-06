@@ -80,6 +80,10 @@ type LeaseGrant struct {
 	// Setup is the environment step the runner runs before the worker and
 	// again before the check (§5.7); nil = the project had none.
 	Setup *SetupSpec
+	// CheckTimeoutMinutes is the project's check_timeout_minutes: the
+	// bound on one check the runner runs. Zero from an older engine means
+	// the default, 10.
+	CheckTimeoutMinutes int
 	// ExtraRepos are the read-only repositories the runner checks out
 	// beside the worktree (§5.8): the task's recorded list, the project's
 	// default for a task-less review.
@@ -935,6 +939,10 @@ func (e *Engine) leaseTx(tx *sql.Tx, owner int64, harnesses, labels []string, no
 			}
 			extraRepos = def.repos
 		}
+		checkTimeout, err := projectCheckTimeoutTx(tx, j.ProjectID)
+		if err != nil {
+			return nil, err
+		}
 		permission := ""
 		if agent != 0 && j.Kind != KindForeman {
 			if err := tx.QueryRow("SELECT permission FROM agents WHERE id = ?", agent).Scan(&permission); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -1003,29 +1011,30 @@ func (e *Engine) leaseTx(tx *sql.Tx, owner int64, harnesses, labels []string, no
 			ForemanToken:   foremanToken,
 			TimeCap:        e.cfg.ClassCaps[j.Kind],
 
-			Effort:          effort,
-			ForemanEffort:   foremanEffort,
-			Harness:         j.Harness,
-			Agent:           agentHarness,
-			AgentAdapter:    agentAdapter,
-			AgentModel:      agentModel,
-			RepoURL:         repo,
-			BaseRef:         baseRef,
-			DefaultBranch:   defaultBranch,
-			CheckCmd:        checkCmd,
-			Permission:      permission,
-			ToolGrants:      toolGrants,
-			RetroFiles:      retroFiles,
-			Setup:           setup,
-			ExtraRepos:      extraRepos,
-			ReviewBranch:    reviewBranch,
-			ReviewSince:     reviewSince,
-			SeedBranch:      j.SeedBranch,
-			ConflictRef:     j.ConflictRef,
-			Branch:          jobBranch,
-			Attempt:         j.Attempts + 1,
-			ResumeSessionID: resume,
-			SessionGen:      sessionGen,
+			Effort:              effort,
+			ForemanEffort:       foremanEffort,
+			Harness:             j.Harness,
+			Agent:               agentHarness,
+			AgentAdapter:        agentAdapter,
+			AgentModel:          agentModel,
+			RepoURL:             repo,
+			BaseRef:             baseRef,
+			DefaultBranch:       defaultBranch,
+			CheckCmd:            checkCmd,
+			Permission:          permission,
+			ToolGrants:          toolGrants,
+			RetroFiles:          retroFiles,
+			Setup:               setup,
+			CheckTimeoutMinutes: checkTimeout,
+			ExtraRepos:          extraRepos,
+			ReviewBranch:        reviewBranch,
+			ReviewSince:         reviewSince,
+			SeedBranch:          j.SeedBranch,
+			ConflictRef:         j.ConflictRef,
+			Branch:              jobBranch,
+			Attempt:             j.Attempts + 1,
+			ResumeSessionID:     resume,
+			SessionGen:          sessionGen,
 		}, nil
 	}
 	return nil, nil // nothing this runner may take

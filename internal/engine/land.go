@@ -1893,6 +1893,10 @@ type LandMessage struct {
 	CommitMessage string `json:"commit_message,omitempty"`
 	Family        string `json:"family"`
 	Model         string `json:"model"`
+	// Closes and Refs are the task's issue numbers (§6.1), which the
+	// message writes as its issue lines (§7.1).
+	Closes []int64 `json:"closes,omitempty"`
+	Refs   []int64 `json:"refs,omitempty"`
 }
 
 // landMessageTx reads a task's squash-message data (§7.1): the title
@@ -1902,10 +1906,12 @@ type LandMessage struct {
 // a land job.
 func landMessageTx(tx *sql.Tx, taskID int64) (*LandMessage, error) {
 	m := &LandMessage{}
-	if err := tx.QueryRow("SELECT title, spec FROM tasks WHERE id = ?", taskID).
-		Scan(&m.Title, &m.Spec); err != nil {
+	var closes, refs string
+	if err := tx.QueryRow("SELECT title, spec, closes, refs FROM tasks WHERE id = ?", taskID).
+		Scan(&m.Title, &m.Spec, &closes, &refs); err != nil {
 		return nil, fmt.Errorf("read task %d: %w", taskID, err)
 	}
+	m.Closes, m.Refs = parseIssueLines(closes), parseIssueLines(refs)
 	var agent int64
 	var authorResult string
 	err := tx.QueryRow(`SELECT COALESCE(agent_id, 0), COALESCE(result, '') FROM jobs
@@ -2009,6 +2015,10 @@ func (e *Engine) landLeaseGrantTx(tx *sql.Tx, j *jobRow, owner int64, leaseID st
 	if err != nil {
 		return nil, err
 	}
+	checkTimeout, err := projectCheckTimeoutTx(tx, j.ProjectID)
+	if err != nil {
+		return nil, err
+	}
 	extraRepos, err := taskExtraReposTx(tx, j.TaskID)
 	if err != nil {
 		return nil, err
@@ -2086,37 +2096,38 @@ func (e *Engine) landLeaseGrantTx(tx *sql.Tx, j *jobRow, owner int64, leaseID st
 		return nil, fmt.Errorf("record the stale-ref mark on land job %d: %w", j.ID, err)
 	}
 	return &LeaseGrant{
-		JobID:          j.ID,
-		LeaseOwner:     owner,
-		ProjectID:      j.ProjectID,
-		TaskID:         j.TaskID,
-		Kind:           j.Kind,
-		Mode:           j.Mode,
-		Key:            j.Key,
-		LeaseID:        leaseID,
-		LeaseExpiresAt: expires,
-		RepoURL:        repo,
-		BaseRef:        baseRef,
-		CheckCmd:       s.DefaultCheck,
-		Setup:          setup,
-		ExtraRepos:     extraRepos,
-		Branch:         branch,
-		ApprovedHead:   approvedHead,
-		ApprovedCheck:  approvedCheck,
-		RetroFiles:     retroFiles,
-		LandTarget:     target,
-		DefaultBranch:  defaultBranch,
-		LandMessage:    msg,
-		GatePush:       gatePush,
-		DropWaitingRef: staleRef,
-		AfterLand:      s.AfterLand,
-		LandReady:      s.LandReady,
-		SkipLandReady:  skipReady,
-		LandRecheck:    recheck,
-		LandBatch:      isLandBatchKey(j.Key),
-		LandMembers:    members,
-		Attempt:        j.Attempts + 1,
-		TimeCap:        e.cfg.ClassCaps[j.Kind],
+		JobID:               j.ID,
+		LeaseOwner:          owner,
+		ProjectID:           j.ProjectID,
+		TaskID:              j.TaskID,
+		Kind:                j.Kind,
+		Mode:                j.Mode,
+		Key:                 j.Key,
+		LeaseID:             leaseID,
+		LeaseExpiresAt:      expires,
+		RepoURL:             repo,
+		BaseRef:             baseRef,
+		CheckCmd:            s.DefaultCheck,
+		Setup:               setup,
+		CheckTimeoutMinutes: checkTimeout,
+		ExtraRepos:          extraRepos,
+		Branch:              branch,
+		ApprovedHead:        approvedHead,
+		ApprovedCheck:       approvedCheck,
+		RetroFiles:          retroFiles,
+		LandTarget:          target,
+		DefaultBranch:       defaultBranch,
+		LandMessage:         msg,
+		GatePush:            gatePush,
+		DropWaitingRef:      staleRef,
+		AfterLand:           s.AfterLand,
+		LandReady:           s.LandReady,
+		SkipLandReady:       skipReady,
+		LandRecheck:         recheck,
+		LandBatch:           isLandBatchKey(j.Key),
+		LandMembers:         members,
+		Attempt:             j.Attempts + 1,
+		TimeCap:             e.cfg.ClassCaps[j.Kind],
 	}, nil
 }
 

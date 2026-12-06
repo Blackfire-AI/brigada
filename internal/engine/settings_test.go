@@ -111,6 +111,7 @@ func TestProjectSettingsView(t *testing.T) {
 		{Key: SettingSetup, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingSetupCacheKeyFiles, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingSetupTimeout, Value: "15", Default: true, Source: SourceDefault},
+		{Key: SettingCheckTimeout, Value: "10", Default: true, Source: SourceDefault},
 		{Key: SettingExtraRepos, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingForemanRotateTokens, Value: "400000", Default: true, Source: SourceDefault},
 		{Key: SettingForemanWakesPerDay, Value: "20", Default: true, Source: SourceDefault},
@@ -361,5 +362,22 @@ func TestLandReadyValidation(t *testing.T) {
 	raw, err := parseSettingValue(SettingLandReady, " .brigada/land-ready.sh ")
 	if err != nil || string(raw) != `".brigada/land-ready.sh"` {
 		t.Errorf("land_ready valid = %s, %v", raw, err)
+	}
+}
+
+func TestCheckTimeoutSetting(t *testing.T) {
+	e := newEnv(t)
+	if s := settingOf(t, *mustSettings(t, e), SettingCheckTimeout); !s.Default || s.Value != "10" || s.Source != SourceDefault {
+		t.Errorf("default = %+v, want 10 from the default", s)
+	}
+	got := e.set(map[string]string{SettingCheckTimeout: "20"})
+	if s := settingOf(t, got, SettingCheckTimeout); s.Value != "20" || s.Source != SourceLocal {
+		t.Errorf("after set = %+v, want 20 local", s)
+	}
+	for _, bad := range []string{"0", "-1", "abc"} {
+		_, err := e.eng.SetProjectSettings(e.ctx, envRepo, map[string]string{SettingCheckTimeout: bad})
+		if !errors.Is(err, ErrInvalidSetting) || !strings.Contains(err.Error(), "takes a positive whole number of minutes") {
+			t.Errorf("set %q: err = %v, want the positive-integer refusal", bad, err)
+		}
 	}
 }

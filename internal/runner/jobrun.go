@@ -928,7 +928,8 @@ func (r *jobRun) finishDone(ctx context.Context, ws *workspace, result *WorkerRe
 		if r.gone(ctx, "running the setup before the check") {
 			return false
 		}
-		check := runCheckIn(ctx, ws.dir, r.grant.CheckCmd, r.cfg.CheckTimeout, r.cfg.commandEnv(r.extraEnvVars()...))
+		timeout := r.checkTimeout()
+		check := noteTimeout(runCheckIn(ctx, ws.dir, r.grant.CheckCmd, timeout, r.cfg.commandEnv(r.extraEnvVars()...)), timeout)
 		if r.gone(ctx, "running the check") {
 			// The check was cut short by the run ending, not by the
 			// check: a killed check's exit code says nothing.

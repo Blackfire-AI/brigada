@@ -2,6 +2,9 @@ package runner
 
 import (
 	"context"
+	"io"
+	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -267,5 +270,59 @@ func TestLandReadySkipFlagSkipsTheCommand(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(markers, "ran")); err == nil {
 		t.Error("the skipped gate command ran")
+	}
+}
+
+// TestLandChecksTakeTheirGrantsBound: two grants with different values
+// on one runner each get their own bound for the land check, land_ready
+// and after_land (a grant minute is shortened to 100ms here): the same
+// 250ms command passes under a 50-unit grant and times out, naming its
+// bound, under a 1-minute one; a grant without the value keeps 10m.
+func TestLandChecksTakeTheirGrantsBound(t *testing.T) {
+	t.Parallel()
+	cfg := &Config{checkUnit: 100 * time.Millisecond, StateDir: t.TempDir(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	client := api.NewClientWithHTTPClient(&http.Client{Transport: landedTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"answer":"ok"}`))}, nil
+	})}, "test-token")
+	run := func(minutes int, g api.JobGrant) *jobRun {
+		g.CheckTimeoutMinutes = minutes
+		return &jobRun{cfg: cfg, grant: &g, client: client}
+	}
+	const slow = "sleep 0.25"
+	ctx := context.Background()
+
+	short := run(1, api.JobGrant{CheckCmd: slow, LandReady: slow, AfterLand: slow})
+	long := run(50, api.JobGrant{CheckCmd: slow, LandReady: slow, AfterLand: slow})
+	none := run(0, api.JobGrant{})
+	if none.checkTimeout() != 1000*time.Millisecond {
+		t.Errorf("a grant without the value = %v, want the default (10 units)", none.checkTimeout())
+	}
+	if (&jobRun{cfg: &Config{}, grant: &api.JobGrant{}}).checkTimeout() != 10*time.Minute {
+		t.Error("a grant without the value on a default config is not 10m")
+	}
+
+	// The land check.
+	failed, out, err := short.landCheck(ctx, t.TempDir(), "short-check.log", "")
+	if err != nil || !failed || !strings.HasPrefix(out, "timed out after 100ms") {
+		t.Errorf("short land check = %v %q %v, want a timeout naming 100ms", failed, out, err)
+	}
+	if failed, out, err = long.landCheck(ctx, t.TempDir(), "long-check.log", ""); err != nil || failed {
+		t.Errorf("long land check = %v %q %v, want a pass under its own bound", failed, out, err)
+	}
+
+	// land_ready: a timeout is not ready, naming the bound used.
+	if _, nr := short.landReadyAnswer(ctx, t.TempDir()); nr == nil || nr.Reason != "timed out after 100ms" {
+		t.Errorf("short land_ready = %+v, want not ready: timed out after 100ms", nr)
+	}
+	if _, nr := long.landReadyAnswer(ctx, t.TempDir()); nr != nil && strings.Contains(nr.Reason, "timed out") {
+		t.Errorf("long land_ready timed out: %+v", nr)
+	}
+
+	// after_land.
+	if why := short.runAfterLand(ctx, t.TempDir()); !strings.HasPrefix(why, "timed out after 100ms") {
+		t.Errorf("short after_land = %q, want a timeout naming 100ms", why)
+	}
+	if why := long.runAfterLand(ctx, t.TempDir()); why != "" {
+		t.Errorf("long after_land = %q, want a pass", why)
 	}
 }

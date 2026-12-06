@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Blackfire-AI/brigada/internal/api"
 )
 
 func TestRunCheck(t *testing.T) {
@@ -84,5 +86,38 @@ func TestRunCheckTimeoutKillsTree(t *testing.T) {
 	}
 	if elapsed > 5*time.Second {
 		t.Errorf("the timed-out check took %s; the tree was not killed", elapsed)
+	}
+}
+
+func TestCheckTimeoutPrecedence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		cfg   time.Duration
+		grant int
+		want  time.Duration
+	}{
+		{"config beats the grant", 3 * time.Second, 20, 3 * time.Second},
+		{"the grant beats the default", 0, 20, 20 * time.Minute},
+		{"neither is the default", 0, 0, 10 * time.Minute},
+	} {
+		r := &jobRun{cfg: &Config{CheckTimeout: tc.cfg}, grant: &api.JobGrant{CheckTimeoutMinutes: tc.grant}}
+		if got := r.checkTimeout(); got != tc.want {
+			t.Errorf("%s: checkTimeout = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestTimedOutCheckNamesItsBound(t *testing.T) {
+	t.Parallel()
+	res := noteTimeout(runCheck(context.Background(), t.TempDir(), "echo partial; sleep 30", 500*time.Millisecond), 20*time.Minute)
+	if !res.TimedOut || !strings.HasPrefix(res.Output, "timed out after 20m\n") || !strings.Contains(res.Output, "partial") {
+		t.Errorf("result = %+v, want a timeout whose output opens with the compact bound and keeps the output", res)
+	}
+	if ok := noteTimeout(CheckResult{Output: "ok"}, time.Minute); ok.Output != "ok" {
+		t.Errorf("a check that did not time out was changed: %q", ok.Output)
+	}
+	if s := compactDuration(1500 * time.Millisecond); s != "1.5s" {
+		t.Errorf("compactDuration(1.5s) = %q", s)
 	}
 }

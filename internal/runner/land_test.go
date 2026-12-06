@@ -377,6 +377,35 @@ func TestRunnerLandJobUsesTheWorkersCommitMessage(t *testing.T) {
 	}
 }
 
+// TestRunnerLandJobWritesIssueLines: the task's closes and refs (§6.1)
+// reach the squash commit's message as issue lines (§7.1).
+func TestRunnerLandJobWritesIssueLines(t *testing.T) {
+	t.Parallel()
+	markerDir(t)
+	remote := newRemote(t)
+	e := newTestEnv(t, engine.Config{})
+	e.seedProject(remote)
+	e.setProjectSettings(`{"gate_push":"auto"}`)
+	task := e.seedTask("", `test "$(cat work.txt)" = hello`)
+	if err := e.update(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE tasks SET closes = '[12,3]', refs = '[9]' WHERE id = ?`, task)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	work := e.submitWork(task, prompt.ComposeWorkerPrompt("Add work.txt with hello in it.", "", ""))
+	e.startLandRunner(t, reviewScript(reviewApproveResult))
+
+	e.waitJob(work, func(j *engine.JobInfo) bool { return j.Status == "done" })
+	e.waitTaskState(task, "done")
+	commit := e.waitLanding(task, "pushed")
+	bare := strings.TrimPrefix(remote, "file://")
+	msg := git(t, "", "--git-dir", bare, "show", "-s", "--format=%B", commit)
+	if want := "\nCloses #12\nCloses #3\nRefs #9\n\nBrigada-Task: " + strconv.FormatInt(task, 10) + "\n"; !strings.Contains(msg, want) {
+		t.Errorf("the squash message lacks the issue lines:\n%s", msg)
+	}
+}
+
 // TestRunnerLandGateAskWaitsThenPushes: gate_push ask records the
 // landing as waiting and pushes nothing; `push approve` queues the push
 // phase, which pushes the recorded commit — no new squash — and moves

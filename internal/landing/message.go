@@ -44,6 +44,11 @@ type Task struct {
 	CommitMessage string
 	Family        string
 	Model         string
+	// Closes and Refs are the task's issue numbers (§6.1), written as
+	// "Closes #n" and "Refs #n" lines after the body, before the
+	// trailers, in order (§7.1).
+	Closes []int
+	Refs   []int
 }
 
 // Message builds the squash commit message (§7.1): subject, indented
@@ -76,22 +81,35 @@ func Message(t Task) (string, string) {
 			noAddr = name
 		}
 	}
+	var issues []string
+	for _, n := range t.Closes {
+		issues = append(issues, fmt.Sprintf("Closes #%d", n))
+	}
+	for _, n := range t.Refs {
+		issues = append(issues, fmt.Sprintf("Refs #%d", n))
+	}
 	tr := strings.Join(trailers, "\n")
+	if len(issues) > 0 {
+		tr = strings.Join(issues, "\n") + "\n\n" + tr
+	}
 	spec := sanitize(firstParagraph(t.Spec))
 	summary := sanitize(t.Summary)
+	// build writes the message with each body part cut to bodyMax; a
+	// bodyMax of zero leaves the summary (or the worker's body) out, and
+	// one below zero the spec too.
 	build := func(bodyMax int) string {
 		var b strings.Builder
 		if workerSubject != "" {
 			b.WriteString(workerSubject + "\n")
-			if workerBody != "" {
+			if workerBody != "" && bodyMax > 0 {
 				b.WriteString("\n" + indent(truncate(workerBody, bodyMax)) + "\n")
 			}
 		} else {
 			b.WriteString(subject + "\n")
-			if spec != "" {
+			if spec != "" && bodyMax >= 0 {
 				b.WriteString("\nSpec:\n" + indent(truncate(spec, SpecBytes)) + "\n")
 			}
-			if summary != "" {
+			if summary != "" && bodyMax > 0 {
 				b.WriteString("\nWorker summary:\n" + indent(truncate(summary, bodyMax)) + "\n")
 			}
 		}
@@ -106,6 +124,14 @@ func Message(t Task) (string, string) {
 			max = 64
 		}
 		msg = build(max)
+	}
+	if len(msg) > MessageBytes {
+		// The subject, the issue lines and the trailers are never cut:
+		// the summary goes first, then the spec, and the message may
+		// pass the bound.
+		if msg = build(0); len(msg) > MessageBytes {
+			msg = build(-1)
+		}
 	}
 	return msg, noAddr
 }
@@ -199,4 +225,14 @@ func truncate(s string, max int) string {
 		cut--
 	}
 	return s[:cut] + TruncatedMark
+}
+
+// IssueNumbers converts a task's issue numbers (§6.1), as the API
+// carries them, to the lists of Task.
+func IssueNumbers(in []int64) []int {
+	var out []int
+	for _, n := range in {
+		out = append(out, int(n))
+	}
+	return out
 }

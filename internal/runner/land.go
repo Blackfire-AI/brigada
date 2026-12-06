@@ -615,6 +615,8 @@ func (r *jobRun) landSquashOnto(ctx context.Context, dir, onto string, s landSqu
 			Spec:          s.msg.Spec,
 			Summary:       s.msg.Summary,
 			CommitMessage: s.msg.CommitMessage,
+			Closes:        landing.IssueNumbers(s.msg.Closes),
+			Refs:          landing.IssueNumbers(s.msg.Refs),
 			Family:        s.msg.Family,
 			Model:         s.msg.Model,
 		})
@@ -687,7 +689,8 @@ func (r *jobRun) landCheck(ctx context.Context, dir, name, header string) (faile
 	if r.gone(ctx, "running the setup before the landing check") {
 		return false, "", errors.New("the run was no longer ours while the landing setup ran")
 	}
-	check := runCheckIn(ctx, dir, grant.CheckCmd, r.cfg.CheckTimeout, r.cfg.commandEnv(r.extraEnvVars()...))
+	timeout := r.checkTimeout()
+	check := noteTimeout(runCheckIn(ctx, dir, grant.CheckCmd, timeout, r.cfg.commandEnv(r.extraEnvVars()...)), timeout)
 	if r.gone(ctx, "running the landing check") {
 		return false, "", errors.New("the run was no longer ours while the landing check ran")
 	}
@@ -868,10 +871,7 @@ func (r *jobRun) runLandReady(ctx context.Context, dir string) bool {
 // fetch that disagrees make the answer not ready whatever the exit, the
 // raw exit kept. The evidence rides every record of the job.
 func (r *jobRun) landReadyAnswer(ctx context.Context, dir string) (held *landHeldJSON, notReady *landNotReadyJSON) {
-	timeout := r.cfg.CheckTimeout
-	if timeout <= 0 {
-		timeout = defaultCheckTimeout
-	}
+	timeout := r.checkTimeout()
 	ev := r.landGateIdentity(dir)
 	ev.Before = r.landRemoteHead(ctx, dir, ev.Ref)
 	res := runCheckIn(ctx, dir, r.grant.LandReady, timeout, r.cfg.commandEnv())
@@ -882,7 +882,7 @@ func (r *jobRun) landReadyAnswer(ctx context.Context, dir string) (held *landHel
 		reason := ""
 		switch {
 		case res.TimedOut:
-			reason = "timed out after " + timeout.String()
+			reason = "timed out after " + compactDuration(timeout)
 		case res.ExitCode < 0:
 			reason = "the command did not run"
 		}
@@ -938,13 +938,14 @@ func (r *jobRun) runAfterLand(ctx context.Context, dir string) string {
 	if r.grant.AfterLand == "" {
 		return ""
 	}
-	res := runCheckIn(ctx, dir, r.grant.AfterLand, r.cfg.CheckTimeout, r.cfg.commandEnv())
+	timeout := r.checkTimeout()
+	res := runCheckIn(ctx, dir, r.grant.AfterLand, timeout, r.cfg.commandEnv())
 	if !res.Failed() {
 		return ""
 	}
 	why := fmt.Sprintf("exit %d: %s", res.ExitCode, res.Output)
 	if res.TimedOut {
-		why = fmt.Sprintf("timed out after %s: %s", r.cfg.CheckTimeout, res.Output)
+		why = fmt.Sprintf("timed out after %s: %s", compactDuration(timeout), res.Output)
 	}
 	return tailOf(strings.TrimSpace(why), 2<<10)
 }

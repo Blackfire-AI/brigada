@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
 	"time"
 
@@ -23,10 +24,46 @@ const checkTailBytes = 4 << 10
 // straggler holds one open anyway.
 const checkKillGrace = 3 * time.Second
 
-// defaultCheckTimeout bounds one check run. A task may carry its own
-// through the runner's config; the default keeps a hung check from
-// holding the lease forever.
+// defaultCheckTimeout bounds one check run when neither the runner's
+// config nor the grant's check_timeout_minutes says otherwise; it keeps
+// a hung check from holding the lease forever.
 const defaultCheckTimeout = 10 * time.Minute
+
+// checkTimeout is the bound of one check the runner runs: the runner's
+// config when it sets one (tests do), else the grant's
+// check_timeout_minutes, else the default for a grant from an older
+// engine.
+func (r *jobRun) checkTimeout() time.Duration {
+	if r.cfg.CheckTimeout > 0 {
+		return r.cfg.CheckTimeout
+	}
+	unit := time.Minute
+	if r.cfg.checkUnit > 0 {
+		unit = r.cfg.checkUnit
+	}
+	if m := r.grant.CheckTimeoutMinutes; m > 0 {
+		return time.Duration(m) * unit
+	}
+	return 10 * unit
+}
+
+// compactDuration renders a bound as short as it reads: 20m, not 20m0s.
+func compactDuration(d time.Duration) string {
+	if d > 0 && d%time.Minute == 0 {
+		return fmt.Sprintf("%dm", int64(d/time.Minute))
+	}
+	return d.String()
+}
+
+// noteTimeout puts the bound a timed-out check hit ahead of its output,
+// so the failure reason names it. A check that did not time out is
+// returned as it was.
+func noteTimeout(res CheckResult, timeout time.Duration) CheckResult {
+	if res.TimedOut {
+		res.Output = "timed out after " + compactDuration(timeout) + "\n" + res.Output
+	}
+	return res
+}
 
 // CheckResult is what the runner reports about a check it ran (§5.5):
 // the exit code, whether the timeout cut it short, and the last of its
