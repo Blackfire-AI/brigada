@@ -57,6 +57,6 @@ tasks:
     continue: "issue-lines"
     effort: low
     skills: ["docs-change"]
-    state: running
+    state: reviewing
     branch: "brigada/task-534"
     rounds: 1
