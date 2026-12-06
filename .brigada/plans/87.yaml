@@ -44,9 +44,9 @@ tasks:
     base: ""
     effort: medium
     skills: ["surface-parity", "docs-change"]
-    state: reviewing
+    state: running
     branch: "brigada/task-536"
-    rounds: 0
+    rounds: 1
   - id: 537
     name: "check-timeout-runner"
     title: "Runner bounds checks, land_ready and after_land by the project's check_timeout_minutes (Closes #321)"
