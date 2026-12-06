@@ -56,8 +56,8 @@ tasks:
     continue: "convert-hint-import-header"
     effort: low
     skills: ["surface-parity"]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-530"
     rounds: 0
   - id: 531
     name: "convert-hint-import-header"
