@@ -68,6 +68,6 @@ tasks:
     continue: "convert-hint"
     effort: medium
     skills: ["schema-migration"]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-531"
     rounds: 0
