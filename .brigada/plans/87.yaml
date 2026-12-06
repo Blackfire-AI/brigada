@@ -5,9 +5,9 @@
 plan: 87
 title: "#321: per-project check_timeout_minutes"
 repo: "github.com/Blackfire-AI/brigada"
-state: reviewing
+state: active
 created: 2026-12-06T12:01:04.697377526Z
-updated: 2026-12-06T12:04:04.048012839Z
+updated: 2026-12-06T12:04:30.123710096Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -44,7 +44,7 @@ tasks:
     base: ""
     effort: medium
     skills: ["surface-parity", "docs-change"]
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 537
