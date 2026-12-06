@@ -7,6 +7,7 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A land job skips the landing check when the squashed tree is the tree the task's check already passed on: a work or fix job whose check passes records its check command and setup, and the land job reuses that check when the squash result's tree, the command and the setup all match and the task has no extra repositories. A moved target, a changed `default_check` or setup, extra repositories or a missing record run the check as before. The landing record, the `task_landed` event and `brigada history` name the job whose check was reused. Store migration 0100: once an engine with it has opened the store, an older binary refuses it (#305).
 - Defaults 1.6.0 compresses the default role texts and task skills, so every prompt carries fewer bytes: the four role texts drop from 10830 to 9572 bytes and the nine skills from 8694 to 7570, with every rule, heading, code span, number and negation kept. A project on an older default sees the change in `brigada instructions diff` and takes it with `brigada init --take-default` (#311).
 - The `retro_offered` wake line ends with how to answer the offer: a `plan_create` holding one task with `retro` set and only a spec, or nothing, and that an unanswered offer lapses and is offered again (#303).
 
