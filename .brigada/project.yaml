@@ -10,3 +10,8 @@ instructions:
   reviewer: .brigada/instructions/reviewer.md
 skills_dir: .brigada/skills
 retro_min_tasks: 5
+instructions_base:
+  foreman: default
+  plan_review: default
+  worker: default
+  reviewer: default
