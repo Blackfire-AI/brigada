@@ -57,6 +57,6 @@ tasks:
     continue: "issue-lines"
     effort: low
     skills: ["docs-change"]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
