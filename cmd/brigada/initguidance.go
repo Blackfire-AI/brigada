@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/Blackfire-AI/brigada/internal/defaults"
@@ -49,25 +48,22 @@ func generatedSkillFile(text string) string {
 	return text[:end] + generatedHeader(text) + text[end:]
 }
 
-var headerFieldsRe = regexp.MustCompile(`version=(\S+)\s+digest=([0-9a-f]+)`)
-
 // splitGenerated separates a file into its header's version and digest and
 // the text without the header. ok is false when the file carries no brigada
 // header, so it is not a generated file.
 func splitGenerated(file string, skill bool) (version, digest, text string, ok bool) {
-	at := 0
-	if skill {
-		end, found := skillFrontmatterEnd(file)
-		if !found {
-			return "", "", file, false
-		}
-		at = end
+	if !skill {
+		return engine.SplitRoleHeader(file)
+	}
+	at, found := skillFrontmatterEnd(file)
+	if !found {
+		return "", "", file, false
 	}
 	h := headerRe.FindString(file[at:])
 	if h == "" {
 		return "", "", file, false
 	}
-	m := headerFieldsRe.FindStringSubmatch(h)
+	m := engine.FileHeaderFieldsRe.FindStringSubmatch(h)
 	text = file[:at] + file[at+len(h):]
 	if m == nil {
 		return "", "", text, false

@@ -156,10 +156,10 @@ func resolveGuidance(root, name string) (guidanceTarget, error) {
 // digest is the header's, from any version (an untagged build's version
 // names no directory). The error says why no base can be had.
 func archivedDefault(t guidanceTarget, name, version, digest string) (text, found string, err error) {
-	file := name + ".md"
-	if t.skill {
-		file = "skills/" + name + "/SKILL.md"
+	if !t.skill {
+		return engine.ArchivedRoleDefault(name, version, digest)
 	}
+	file := "skills/" + name + "/SKILL.md"
 	text, err = defaults.ArchiveText(version, file)
 	if err == nil && defaults.Digest(text) == digest {
 		return text, version, nil
