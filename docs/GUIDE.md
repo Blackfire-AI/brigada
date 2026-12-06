@@ -957,7 +957,7 @@ The store is the authority, and the file is a copy that may lag: a push that fai
 
 ### Checks
 
-A task's spec names a check command. After the worker reports done, the runner runs the check in the task's worktree. The exit code and the tail of the output are the result; the worker's own claim that tests pass is not used. A check that runs longer than 10 minutes is killed and counts as failed. A task may carry no check at all, and then nothing is run.
+A task's spec names a check command. After the worker reports done, the runner runs the check in the task's worktree. The exit code and the tail of the output are the result; the worker's own claim that tests pass is not used. A check that runs longer than the project's `check_timeout_minutes` (default 10) is killed and counts as failed; its output opens with `timed out after <n>m`, naming the bound. The same bound applies to the land check, `land_ready` and `after_land`. A task may carry no check at all, and then nothing is run.
 
 If the check of an `implement` task fails and fix rounds are left, the worker gets the check's output and fixes on its own session. A failed check on a task of any other class gets no fix round: the task parks at `needs_foreman`.
 

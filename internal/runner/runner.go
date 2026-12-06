@@ -69,6 +69,10 @@ type Config struct {
 	HeartbeatEvery time.Duration
 	LeaseWait      time.Duration
 	CheckTimeout   time.Duration
+	// checkUnit stands for a minute of a grant's check_timeout_minutes;
+	// a test shortens it so a bound of minutes can be crossed in
+	// milliseconds. Zero is a minute.
+	checkUnit time.Duration
 	// BackoffMin and BackoffMax bound the wait between lease attempts
 	// after a failure; zero keeps leaseBackoffMin and leaseBackoffMax.
 	// A test shortens them so a burst of transient failures on a loaded
@@ -157,9 +161,6 @@ func (cfg *Config) defaults() error {
 	}
 	if cfg.BackoffMax <= 0 {
 		cfg.BackoffMax = leaseBackoffMax
-	}
-	if cfg.CheckTimeout <= 0 {
-		cfg.CheckTimeout = defaultCheckTimeout
 	}
 	// Every runner offers git (§7.1): a land job needs no agent, only
 	// the git label, and the runner's own git always drives it. The
