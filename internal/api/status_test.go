@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Blackfire-AI/brigada/internal/defaults"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/prompt"
 )
@@ -283,6 +284,14 @@ func TestStatusRoleGuidanceEndpoint(t *testing.T) {
 	err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`INSERT INTO role_instructions (project_id, role, text, source, settings_version, digest, updated_at)
 			VALUES (?, 'worker', 'old text', 'generated', '0.9.0', 'd', ?)`, e.project1, seedTS)
+		if err != nil {
+			return err
+		}
+		// An imported text is stored without its header; the import
+		// recorded the header's version on the reviewer's row alone.
+		_, err = tx.Exec(`INSERT INTO role_instructions (project_id, role, text, source, settings_version, digest, updated_at, header_version, header_digest)
+			VALUES (?, 'reviewer', 'edited', 'imported', 'h', 'd', ?, ?, 'x'), (?, 'plan_review', 'own text', 'imported', 'h', 'd', ?, NULL, NULL)`,
+			e.project1, seedTS, defaults.Version, e.project1, seedTS)
 		return err
 	})
 	if err != nil {
@@ -297,12 +306,12 @@ func TestStatusRoleGuidanceEndpoint(t *testing.T) {
 		t.Fatalf("roles: %+v", st.RoleInstructions)
 	}
 	for _, r := range st.RoleInstructions {
-		if r.Convert != (r.Role == "worker") {
-			t.Errorf("%s: Convert = %t, want true for the generated worker on none alone", r.Role, r.Convert)
+		if r.Convert != (r.Role == "worker" || r.Role == "reviewer") {
+			t.Errorf("%s: Convert = %t, want true for the generated worker and the header-carrying imported reviewer alone", r.Role, r.Convert)
 		}
 	}
-	if n := strings.Count(string(data), `"convert":true`); n != 1 {
-		t.Errorf("status JSON has %d convert fields, want 1: %s", n, data)
+	if n := strings.Count(string(data), `"convert":true`); n != 2 {
+		t.Errorf("status JSON has %d convert fields, want 2: %s", n, data)
 	}
 }
 
