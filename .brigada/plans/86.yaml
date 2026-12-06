@@ -33,9 +33,9 @@ tasks:
     base: ""
     effort: medium
     skills: ["schema-migration", "surface-parity"]
-    state: reviewing
+    state: ready
     branch: "brigada/task-532"
-    rounds: 2
+    rounds: 0
   - id: 533
     name: "issue-lines"
     title: "landing.Message writes the task's issue lines; brigada land alike (Refs #317)"
