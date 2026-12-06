@@ -615,6 +615,8 @@ func (r *jobRun) landSquashOnto(ctx context.Context, dir, onto string, s landSqu
 			Spec:          s.msg.Spec,
 			Summary:       s.msg.Summary,
 			CommitMessage: s.msg.CommitMessage,
+			Closes:        landing.IssueNumbers(s.msg.Closes),
+			Refs:          landing.IssueNumbers(s.msg.Refs),
 			Family:        s.msg.Family,
 			Model:         s.msg.Model,
 		})

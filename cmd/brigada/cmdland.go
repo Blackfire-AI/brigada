@@ -519,6 +519,8 @@ func landMessage(t *landTask) (string, string) {
 		Spec:          t.land.Spec,
 		Summary:       t.land.Summary,
 		CommitMessage: t.land.CommitMessage,
+		Closes:        landing.IssueNumbers(t.info.Closes),
+		Refs:          landing.IssueNumbers(t.info.Refs),
 		Family:        t.land.Family,
 		Model:         t.land.Model,
 	})

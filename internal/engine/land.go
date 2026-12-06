@@ -1893,6 +1893,10 @@ type LandMessage struct {
 	CommitMessage string `json:"commit_message,omitempty"`
 	Family        string `json:"family"`
 	Model         string `json:"model"`
+	// Closes and Refs are the task's issue numbers (§6.1), which the
+	// message writes as its issue lines (§7.1).
+	Closes []int64 `json:"closes,omitempty"`
+	Refs   []int64 `json:"refs,omitempty"`
 }
 
 // landMessageTx reads a task's squash-message data (§7.1): the title
@@ -1902,10 +1906,12 @@ type LandMessage struct {
 // a land job.
 func landMessageTx(tx *sql.Tx, taskID int64) (*LandMessage, error) {
 	m := &LandMessage{}
-	if err := tx.QueryRow("SELECT title, spec FROM tasks WHERE id = ?", taskID).
-		Scan(&m.Title, &m.Spec); err != nil {
+	var closes, refs string
+	if err := tx.QueryRow("SELECT title, spec, closes, refs FROM tasks WHERE id = ?", taskID).
+		Scan(&m.Title, &m.Spec, &closes, &refs); err != nil {
 		return nil, fmt.Errorf("read task %d: %w", taskID, err)
 	}
+	m.Closes, m.Refs = parseIssueLines(closes), parseIssueLines(refs)
 	var agent int64
 	var authorResult string
 	err := tx.QueryRow(`SELECT COALESCE(agent_id, 0), COALESCE(result, '') FROM jobs
