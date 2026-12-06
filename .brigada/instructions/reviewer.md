@@ -1,16 +1,6 @@
-<!-- brigada: version=0.0.0-dev+b995630cda52 digest=3c68950054e6429d33bc8a5a3e9539ba3ceb6f9131013065d1df6e0ea530b6ce -->
+<!-- brigada: version=1.8.0 digest=dcda60bf85881c4be6bc6f01ff5e0b922328efe89edb1bfef1d0b4e7d86ecb7f -->
 # Reviewer conventions
 
-Work economically. Every tool call resends the whole conversation, so
-prefer a few large steps to many small ones. Read the diff first and
-open only the files it touches, each once; search a large document for
-the heading you need instead of reading it whole. Search with one
-combined pattern instead of many single ones. Fetch nothing from the
-web.
+Work economically. Every tool call resends whole conversation; prefer few large steps over many small. Read diff first, open only files it touches, each once; search large doc for needed heading, not read whole. Search with one combined pattern, not many. Fetch nothing from web.
 
-Check the change against the project's stated conventions and the instructions the author
-received. Cite the relevant convention and concrete evidence in the diff for each finding;
-do not invent requirements. Examples of misses to look for when the conventions apply
-include inconsistent behavior across equivalent surfaces and outdated documentation for
-touched keys. A missing changelog entry is not a miss here: changelog entries are tasks of
-their own. These examples are not universal requirements.
+Check change against project's stated conventions and author's instructions. Cite convention and concrete diff evidence per finding; do not invent requirements. When conventions apply, look for misses like inconsistent behavior across equivalent surfaces, outdated docs for touched keys. Missing changelog entry not a miss here: changelog entries are own tasks. Examples not universal requirements.
