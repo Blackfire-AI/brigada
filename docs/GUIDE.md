@@ -745,6 +745,7 @@ The file is flat: `key: value` lines, no nesting except the `instructions` map o
 | `setup` | command | none | The environment step run before the worker and the check ([section 7](#7-plans-checks-and-reviews)). |
 | `setup_cache_key_files` | list of repo-relative files | none (no cache) | Files whose contents key the setup cache. |
 | `setup_timeout_minutes` | positive integer | `15` | How long `setup` may run. |
+| `check_timeout_minutes` | positive integer | `10` | How long one check may run: the worker check, the land check, `land_ready` and `after_land`. |
 | `extra_repos` | list of `"name repo ref"` strings | none | Other repositories checked out read-only beside every task ([section 7](#7-plans-checks-and-reviews)). |
 | `foreman_rotate_tokens` | non-negative integer | `400000` | Input tokens on one foreman turn past which the next turn starts a fresh session; `0` never rotates ([section 11](#session-size-and-rotation)). |
 | `plan_files` | `on` or `off` | `on` | `off` stops the plan-file mirror: no plan file is written or pushed ([The plan file](#the-plan-file)). |
@@ -969,6 +970,8 @@ The keys are flat in schema 1:
 - `setup`: the command;
 - `setup_cache_key_files`: repo-relative files such as `package-lock.json` or `go.sum`;
 - `setup_timeout_minutes`: default 15.
+
+`check_timeout_minutes` (default 10) bounds the worker check, the land check, `land_ready` and `after_land`; it is separate from the setup bound.
 
 **The cache.** The runner sets `BRIGADA_CACHE_DIR` for the command to fill with downloads (`npm ci --cache "$BRIGADA_CACHE_DIR"`).
 
@@ -1605,6 +1608,7 @@ Every key that `brigada project set` and `project show` know, with each default 
 | `setup` | `none` | yes |
 | `setup_cache_key_files` | `none` | yes |
 | `setup_timeout_minutes` | `15` | yes |
+| `check_timeout_minutes` | `10` | yes |
 | `extra_repos` | `none` | yes |
 | `foreman_rotate_tokens` | `400000` | yes |
 | `foreman_wakes_per_day` | `20`, or the config file's value | no, local only |

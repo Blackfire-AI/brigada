@@ -247,3 +247,33 @@ func TestSetupRetryIgnoresASpentRestartCap(t *testing.T) {
 		t.Errorf("task state = %s, want ready: the setup retry spends no restart", state)
 	}
 }
+
+func TestGrantsCarryTheCheckTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  bool
+		want int
+	}{{"project value", true, 25}, {"default", false, 10}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			author := e.agented("author", "anthropic", "implement")
+			reviewer := e.agented("reviewer", "google", "implement", "review")
+			if tc.set {
+				e.set(map[string]string{SettingCheckTimeout: "25"})
+			}
+			e.submit(e.work())
+			g := e.leaseAny(author)
+			if g == nil || g.CheckTimeoutMinutes != tc.want {
+				t.Fatalf("work grant = %+v, want check timeout %d", g, tc.want)
+			}
+			if ans := e.complete(g, doneOn("task/1-1", passCheck)); ans != AnsOK {
+				t.Fatal(ans)
+			}
+			e.runReview(reviewer, `{"verdict":"approve","findings":"`+substantiveFindings+`"}`)
+			l := e.leaseGit(author)
+			if l == nil || l.Kind != KindLand || l.CheckTimeoutMinutes != tc.want {
+				t.Fatalf("land grant = %+v, want check timeout %d", l, tc.want)
+			}
+		})
+	}
+}

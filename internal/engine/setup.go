@@ -16,6 +16,33 @@ import (
 // bound of its own (§5.7, open in §16 item 8).
 const defaultSetupTimeoutMinutes = 15
 
+// defaultCheckTimeoutMinutes bounds one check the runner runs when the
+// project sets no check_timeout_minutes.
+const defaultCheckTimeoutMinutes = 10
+
+// projectCheckTimeoutTx is the project's check_timeout_minutes, the
+// default when unset or not a positive integer.
+func projectCheckTimeoutTx(tx *sql.Tx, project int64) (int, error) {
+	var raw string
+	if err := tx.QueryRow("SELECT settings FROM projects WHERE id = ?", project).Scan(&raw); err != nil {
+		return 0, fmt.Errorf("read the settings of project %d: %w", project, err)
+	}
+	if raw == "" {
+		return defaultCheckTimeoutMinutes, nil
+	}
+	var present map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &present); err != nil {
+		return 0, fmt.Errorf("parse the settings of project %d: %w", project, err)
+	}
+	if v, ok := present[SettingCheckTimeout]; ok {
+		var n int
+		if json.Unmarshal(v, &n) == nil && n > 0 {
+			return n, nil
+		}
+	}
+	return defaultCheckTimeoutMinutes, nil
+}
+
 // ErrorKindSetup sorts a completion's Error as a setup failure (§5.7): an
 // infrastructure failure of the job, neither a failed check nor a worker
 // failure.

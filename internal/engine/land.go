@@ -2009,6 +2009,10 @@ func (e *Engine) landLeaseGrantTx(tx *sql.Tx, j *jobRow, owner int64, leaseID st
 	if err != nil {
 		return nil, err
 	}
+	checkTimeout, err := projectCheckTimeoutTx(tx, j.ProjectID)
+	if err != nil {
+		return nil, err
+	}
 	extraRepos, err := taskExtraReposTx(tx, j.TaskID)
 	if err != nil {
 		return nil, err
@@ -2086,37 +2090,38 @@ func (e *Engine) landLeaseGrantTx(tx *sql.Tx, j *jobRow, owner int64, leaseID st
 		return nil, fmt.Errorf("record the stale-ref mark on land job %d: %w", j.ID, err)
 	}
 	return &LeaseGrant{
-		JobID:          j.ID,
-		LeaseOwner:     owner,
-		ProjectID:      j.ProjectID,
-		TaskID:         j.TaskID,
-		Kind:           j.Kind,
-		Mode:           j.Mode,
-		Key:            j.Key,
-		LeaseID:        leaseID,
-		LeaseExpiresAt: expires,
-		RepoURL:        repo,
-		BaseRef:        baseRef,
-		CheckCmd:       s.DefaultCheck,
-		Setup:          setup,
-		ExtraRepos:     extraRepos,
-		Branch:         branch,
-		ApprovedHead:   approvedHead,
-		ApprovedCheck:  approvedCheck,
-		RetroFiles:     retroFiles,
-		LandTarget:     target,
-		DefaultBranch:  defaultBranch,
-		LandMessage:    msg,
-		GatePush:       gatePush,
-		DropWaitingRef: staleRef,
-		AfterLand:      s.AfterLand,
-		LandReady:      s.LandReady,
-		SkipLandReady:  skipReady,
-		LandRecheck:    recheck,
-		LandBatch:      isLandBatchKey(j.Key),
-		LandMembers:    members,
-		Attempt:        j.Attempts + 1,
-		TimeCap:        e.cfg.ClassCaps[j.Kind],
+		JobID:               j.ID,
+		LeaseOwner:          owner,
+		ProjectID:           j.ProjectID,
+		TaskID:              j.TaskID,
+		Kind:                j.Kind,
+		Mode:                j.Mode,
+		Key:                 j.Key,
+		LeaseID:             leaseID,
+		LeaseExpiresAt:      expires,
+		RepoURL:             repo,
+		BaseRef:             baseRef,
+		CheckCmd:            s.DefaultCheck,
+		Setup:               setup,
+		CheckTimeoutMinutes: checkTimeout,
+		ExtraRepos:          extraRepos,
+		Branch:              branch,
+		ApprovedHead:        approvedHead,
+		ApprovedCheck:       approvedCheck,
+		RetroFiles:          retroFiles,
+		LandTarget:          target,
+		DefaultBranch:       defaultBranch,
+		LandMessage:         msg,
+		GatePush:            gatePush,
+		DropWaitingRef:      staleRef,
+		AfterLand:           s.AfterLand,
+		LandReady:           s.LandReady,
+		SkipLandReady:       skipReady,
+		LandRecheck:         recheck,
+		LandBatch:           isLandBatchKey(j.Key),
+		LandMembers:         members,
+		Attempt:             j.Attempts + 1,
+		TimeCap:             e.cfg.ClassCaps[j.Kind],
 	}, nil
 }
 

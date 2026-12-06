@@ -58,6 +58,9 @@ const (
 	SettingSetup              = "setup"
 	SettingSetupCacheKeyFiles = "setup_cache_key_files"
 	SettingSetupTimeout       = "setup_timeout_minutes"
+	// The time bound, in minutes, on one check the runner runs: the
+	// worker check, the land check, land_ready and after_land.
+	SettingCheckTimeout = "check_timeout_minutes"
 	// The project's daily foreman wake budget (§4.3): headless foreman
 	// turns per UTC day. Local only — the shared project.yaml refuses
 	// it — and set through `brigada budget --wakes N`, which also
@@ -124,7 +127,7 @@ const (
 var SettingKeys = []string{SettingApprovalMaxTasks, SettingApprovalBudget, SettingApprovalClasses, SettingApprovalProtectedPaths,
 	SettingApprovalToolGrants, SettingGatePlan, SettingGateLand, SettingGatePush, SettingPlanReview, SettingPlanReviewTier, SettingPlanReviewEffort,
 	SettingApprovalTiers, SettingApprovalRestarted, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
-	SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools, SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout,
+	SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools, SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingCheckTimeout,
 	SettingExtraRepos, SettingForemanRotateTokens, SettingForemanWakesPerDay, SettingPlanFiles, SettingPlanFileBranch,
 	SettingBranchRetentionDays, SettingTracker, SettingTrackerURL, SettingInstructions}
 
@@ -238,7 +241,7 @@ func parseSettingValue(key, value string) (json.RawMessage, error) {
 		SettingGatePlan, SettingGateLand, SettingGatePush, SettingPlanReview, SettingPlanReviewTier, SettingPlanReviewEffort,
 		SettingApprovalTiers, SettingApprovalRestarted, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
 		SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools,
-		SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingExtraRepos, SettingForemanRotateTokens, SettingForemanWakesPerDay, SettingPlanFiles, SettingPlanFileBranch,
+		SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingCheckTimeout, SettingExtraRepos, SettingForemanRotateTokens, SettingForemanWakesPerDay, SettingPlanFiles, SettingPlanFileBranch,
 		SettingBranchRetentionDays, SettingTracker, SettingTrackerURL, SettingInstructions:
 	default:
 		return nil, fmt.Errorf("%w: unknown key %q; valid keys: %s", ErrInvalidSetting, key, strings.Join(SettingKeys, ", "))
@@ -369,7 +372,7 @@ func parseKnownValue(key, value string) (json.RawMessage, error) {
 		}
 		return json.Marshal(norm)
 	}
-	if key == SettingSetupTimeout {
+	if key == SettingSetupTimeout || key == SettingCheckTimeout {
 		n, err := strconv.Atoi(value)
 		if err != nil || n <= 0 {
 			return nil, fmt.Errorf("%w: %s takes a positive whole number of minutes, got %q",
@@ -624,6 +627,12 @@ func settingsViewTx(tx *sql.Tx, project int64, repo string, wakeBudgetDefault in
 				if json.Unmarshal(cur, &l) == nil && len(l) > 0 {
 					sv.Value = list(l)
 				}
+			}
+		case SettingCheckTimeout:
+			sv.Value = strconv.Itoa(defaultCheckTimeoutMinutes)
+			var n int
+			if has && json.Unmarshal(cur, &n) == nil && n > 0 {
+				sv.Value = strconv.Itoa(n)
 			}
 		case SettingSetupTimeout:
 			sv.Value = strconv.Itoa(defaultSetupTimeoutMinutes)

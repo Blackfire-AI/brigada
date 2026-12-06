@@ -445,3 +445,11 @@ func TestParseProjectConfigPlanFileBranch(t *testing.T) {
 		t.Errorf("plan_file_branch: -bad: err = %v, want ErrInvalidSetting", err)
 	}
 }
+
+func TestCheckTimeoutImportRoundTrip(t *testing.T) {
+	e := newEnv(t)
+	e.importCfg(cfgFile("check_timeout_minutes: 7\n"), false)
+	if s := settingOf(t, *mustSettings(t, e), SettingCheckTimeout); s.Value != "7" || s.Source != SourceImported {
+		t.Errorf("after import = %+v, want 7 imported", s)
+	}
+}
