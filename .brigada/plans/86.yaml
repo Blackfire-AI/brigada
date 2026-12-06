@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 86
-title: "Re-land #131's contract/docs change (task 273) on the current land target"
+title: "#317: issue lines (Closes/Refs) in landed commits"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-10-29T18:45:24.822349Z
-updated: 2026-10-29T19:01:09.451034Z
+state: reviewing
+created: 2026-12-06T11:59:03.179913116Z
+updated: 2026-12-06T11:59:03.179913116Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,15 +19,44 @@ updated: 2026-10-29T19:01:09.451034Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 275
-    name: "reland_273"
-    title: "#131: the foreman's contract learns the issue tool and the no-disk-search rule; CHANGELOG (re-apply task 273 on current brigada/landed)"
+  - id: 532
+    name: "issue-fields"
+    title: "Task fields closes and refs: migration 0103, plan_create and plan_amend (Refs #317)"
     class: "implement"
     deps: []
     base: ""
     effort: medium
-    state: done
-    branch: "brigada/task-275"
+    skills: ["schema-migration", "surface-parity"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 533
+    name: "issue-lines"
+    title: "landing.Message writes the task's issue lines; brigada land alike (Refs #317)"
+    class: "implement"
+    deps: ["issue-fields"]
+    base: "issue-fields"
+    continue: "issue-fields"
+    effort: medium
+    skills: ["surface-parity"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 534
+    name: "issue-prompt-docs"
+    title: "Worker prompt on issue lines and commit style; docs, CHANGELOG, GUIDE (Closes #317)"
+    class: "implement"
+    deps: ["issue-lines"]
+    base: "issue-lines"
+    continue: "issue-lines"
+    effort: low
+    skills: ["docs-change"]
+    state: pending
+    branch: ""
     rounds: 0
