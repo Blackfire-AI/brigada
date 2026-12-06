@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 88
-title: "#126: another family becomes a review preference (review.family prefer|require)"
+title: "#321 follow-up: widen TestLandChecksTakeTheirGrantsBound's margin (PR #322 test-macos)"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-10-29T21:38:56.147268Z
-updated: 2026-10-30T20:07:44.502411Z
+state: reviewing
+created: 2026-12-06T12:32:59.355227058Z
+updated: 2026-12-06T12:32:59.355227058Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,86 +19,20 @@ updated: 2026-10-30T20:07:44.502411Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 286
-    name: "family_engine"
-    title: "#126 (1/2): review.family prefer|require in the engine, prompts and design docs"
+  - id: 538
+    name: "widen-bound-margin"
+    title: "Widen the long bound in TestLandChecksTakeTheirGrantsBound (Refs #321)"
     class: "implement"
     deps: []
     base: ""
-    tier: heavy
-    effort: high
-    review_tier: heavy
-    state: cancelled
+    tier: light
+    effort: low
+    state: pending
     branch: ""
-    rounds: 0
-  - id: 287
-    name: "family_init_docs"
-    title: "#126 (2/2): init, user docs and CHANGELOG for review.family"
-    class: "implement"
-    deps: ["family_engine"]
-    base: "family_engine"
-    effort: medium
-    state: cancelled
-    branch: ""
-    rounds: 0
-  - id: 288
-    name: "family_placement"
-    title: "#126 (1/4): review.family prefer|require: the engine config key and the reviewer placement"
-    class: "implement"
-    deps: []
-    base: ""
-    tier: heavy
-    effort: medium
-    review_tier: heavy
-    state: cancelled
-    branch: ""
-    rounds: 0
-  - id: 289
-    name: "family_rereview_prompt"
-    title: "#126 (2/4): re-reviews and reviewer prompts under review.family"
-    class: "implement"
-    deps: ["family_placement_v2"]
-    base: "family_placement_v2"
-    continue: "family_placement_v2"
-    tier: heavy
-    effort: medium
-    review_tier: heavy
-    state: done
-    branch: "brigada/task-289-r2"
-    rounds: 0
-  - id: 290
-    name: "family_visibility_docs"
-    title: "#126 (3/4): the review placement shown in history and status; design docs"
-    class: "implement"
-    deps: ["family_rereview_prompt"]
-    base: "family_rereview_prompt"
-    continue: "family_rereview_prompt"
-    effort: medium
-    review_tier: standard
-    state: done
-    branch: "brigada/task-290-r1"
-    rounds: 1
-  - id: 291
-    name: "family_init_userdocs"
-    title: "#126 (4/4): init, user docs and CHANGELOG for review.family"
-    class: "implement"
-    deps: ["family_visibility_docs"]
-    base: "family_visibility_docs"
-    effort: medium
-    state: done
-    branch: "brigada/task-291-r1"
-    rounds: 1
-  - id: 292
-    name: "family_placement_v2"
-    title: "#126 (1/4): review.family prefer|require: the engine config key and the reviewer placement"
-    class: "implement"
-    deps: []
-    base: ""
-    tier: heavy
-    effort: medium
-    review_tier: heavy
-    state: done
-    branch: "brigada/task-292-r2"
     rounds: 0
