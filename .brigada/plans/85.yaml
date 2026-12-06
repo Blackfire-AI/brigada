@@ -33,9 +33,10 @@ tasks:
     base: ""
     effort: medium
     skills: ["surface-parity"]
-    state: running
+    state: needs_foreman
     branch: "brigada/task-528"
     rounds: 0
+    question: "Should I carry the brigada header (version and digest) through the role import and store it in a new role_instructions column, which needs a migration plus changes in internal/api and the engine import functions, so an edited-and-imported role gets the Convert hint in production? Or should this part stay as built and the follow-on task add the payload and column?"
   - id: 529
     name: "retro-land-texts"
     title: "Land job validates a retro member's texts on the squashed commit (Closes #309)"
