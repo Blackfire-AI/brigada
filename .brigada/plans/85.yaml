@@ -5,9 +5,9 @@
 plan: 85
 title: "#316 status convert hint by convert's detection; #309 retro texts validated at landing"
 repo: "github.com/Blackfire-AI/brigada"
-state: needs_foreman
+state: reviewing
 created: 2026-12-06T07:10:16.652409526Z
-updated: 2026-12-06T07:12:51.538900352Z
+updated: 2026-12-06T07:14:11.928452132Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -44,6 +44,18 @@ tasks:
     base: ""
     effort: medium
     skills: ["bugfix"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 530
+    name: "convert-hint-surfaces"
+    title: "status convert hint: text, JSON and MCP tests, docs and CHANGELOG (Closes #316)"
+    class: "implement"
+    deps: ["convert-hint"]
+    base: "convert-hint"
+    continue: "convert-hint"
+    effort: low
+    skills: ["surface-parity"]
     state: pending
     branch: ""
     rounds: 0
