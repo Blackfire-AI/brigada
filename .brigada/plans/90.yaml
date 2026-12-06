@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 90
-title: "#134 (design): the land job lands a batch, one push and one CI run per batch"
+title: "Retro: offered tasks 57, 17, 48, 18, 50, 58, 52, 53, 59, 56, 54, 39"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-10-30T08:19:05.705688Z
-updated: 2026-10-30T09:23:20.797566Z
+state: reviewing
+created: 2026-12-06T13:56:23.525184501Z
+updated: 2026-12-06T13:56:23.525184501Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,55 +19,21 @@ updated: 2026-10-30T09:23:20.797566Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 295
-    name: "batch_design"
-    title: "#134 (1/3) design: the land job lands a batch (docs/design.md §6.3, §7.1)"
+  - id: 542
+    name: ""
+    title: "Retro on migration landings, surface parity and the packaging tasks"
     class: "implement"
     deps: []
     base: ""
-    tier: heavy
     effort: medium
-    review_tier: heavy
-    state: cancelled
+    retro: true
+    state: pending
     branch: ""
-    rounds: 0
-  - id: 296
-    name: "batch_design_membership"
-    title: "#134 (1/3) design: a land batch's membership, order and ownership (docs/design.md)"
-    class: "implement"
-    deps: []
-    base: ""
-    tier: heavy
-    effort: medium
-    review_tier: heavy
-    state: done
-    branch: "brigada/task-296-r1"
-    rounds: 0
-  - id: 297
-    name: "batch_design_execution"
-    title: "#134 (2/3) design: running a land batch, partial outcomes and the push (docs/design.md)"
-    class: "implement"
-    deps: ["batch_design_membership"]
-    base: "batch_design_membership"
-    continue: "batch_design_membership"
-    tier: heavy
-    effort: medium
-    review_tier: heavy
-    state: done
-    branch: "brigada/task-297-r1"
-    rounds: 0
-  - id: 298
-    name: "batch_design_attribution"
-    title: "#134 (3/3) design: red-batch suspects, land_batch_max, protocol and records (docs/design.md)"
-    class: "implement"
-    deps: ["batch_design_execution"]
-    base: "batch_design_execution"
-    continue: "batch_design_execution"
-    tier: heavy
-    effort: medium
-    review_tier: heavy
-    state: done
-    branch: "brigada/task-298"
     rounds: 0
