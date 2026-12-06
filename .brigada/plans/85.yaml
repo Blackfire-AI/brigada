@@ -56,7 +56,7 @@ tasks:
     continue: "convert-hint-import-header"
     effort: low
     skills: ["surface-parity"]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 531
