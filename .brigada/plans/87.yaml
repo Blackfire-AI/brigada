@@ -33,6 +33,6 @@ tasks:
     base: ""
     effort: medium
     skills: ["surface-parity", "docs-change"]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
