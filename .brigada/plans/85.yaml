@@ -5,9 +5,9 @@
 plan: 85
 title: "#316 status convert hint by convert's detection; #309 retro texts validated at landing"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: reviewing
 created: 2026-12-06T07:10:16.652409526Z
-updated: 2026-12-06T07:14:55.80615848Z
+updated: 2026-12-06T08:00:13.559560353Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -52,11 +52,23 @@ tasks:
     name: "convert-hint-surfaces"
     title: "status convert hint: text, JSON and MCP tests, docs and CHANGELOG (Closes #316)"
     class: "implement"
+    deps: ["convert-hint-import-header"]
+    base: "convert-hint-import-header"
+    continue: "convert-hint-import-header"
+    effort: low
+    skills: ["surface-parity"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 531
+    name: "convert-hint-import-header"
+    title: "Carry a role file's brigada header through import so status names convert for an edited, imported default (Refs #316)"
+    class: "implement"
     deps: ["convert-hint"]
     base: "convert-hint"
     continue: "convert-hint"
-    effort: low
-    skills: ["surface-parity"]
+    effort: medium
+    skills: ["schema-migration"]
     state: pending
     branch: ""
     rounds: 0
