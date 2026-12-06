@@ -56,6 +56,6 @@ tasks:
     continue: "check-timeout-engine"
     effort: medium
     skills: ["surface-parity", "docs-change"]
-    state: reviewing
+    state: running
     branch: "brigada/task-537"
-    rounds: 0
+    rounds: 1
