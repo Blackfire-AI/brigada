@@ -63,3 +63,43 @@ func TestRetroOfferRule(t *testing.T) {
 		t.Error("the 1.4.0 foreman text mentions a retro; older versions never change")
 	}
 }
+
+// TestSharedHostRules pins the defaults 1.7.0 rules: the foreman gives a
+// reason with every cancel and splits heavy tasks; the worker leaves the full
+// check to the runner; the changelog rule yields to a project that plans
+// changelog entries as their own tasks, for the worker and the reviewer alike.
+func TestSharedHostRules(t *testing.T) {
+	cases := map[string][]string{
+		"foreman": {
+			"Give reason with every cancel",
+			"Split heavy task too, until each piece fits size guide",
+		},
+		"worker": {
+			"Never run task's check command, whole test suite or race suite yourself",
+			"Add changelog entry unless project or task says changelog entries are own tasks",
+		},
+		"reviewer": {
+			"not a miss where project plans changelog entries as own tasks",
+		},
+	}
+	for role, phrases := range cases {
+		text, err := LiveRoleText(role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flat := strings.Join(strings.Fields(text), " ")
+		old, err := ArchiveRoleText("1.6.0", role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldFlat := strings.Join(strings.Fields(old), " ")
+		for _, p := range phrases {
+			if !strings.Contains(flat, p) {
+				t.Errorf("%s.md does not carry %q", role, p)
+			}
+			if strings.Contains(oldFlat, p) {
+				t.Errorf("archived 1.6.0 %s.md carries %q", role, p)
+			}
+		}
+	}
+}
