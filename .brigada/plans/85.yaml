@@ -34,8 +34,8 @@ tasks:
     effort: medium
     skills: ["surface-parity"]
     state: running
-    branch: ""
-    rounds: 0
+    branch: "brigada/task-528"
+    rounds: 1
   - id: 529
     name: "retro-land-texts"
     title: "Land job validates a retro member's texts on the squashed commit (Closes #309)"
