@@ -5,6 +5,10 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-06
+
+Adds the instructions base: with `instructions_base: default` a role's text builds on brigada's shipped default and the project keeps only its own rules, and `brigada instructions convert` turns a full copy into rules. Defaults 1.6.0 compresses the shipped role texts and skills. Also new: the per-project `check_timeout_minutes`, `Closes`/`Refs` lines written into landed commits from the task record, and a land check skipped when the squashed tree already passed. Four store migrations (0100 to 0103): once a 1.8.0 engine has opened the store, an older binary refuses it. Update the runners with the engine and restart both after you upgrade.
+
 ### Changed
 
 - A land job skips the landing check when the squashed tree is the tree the task's check already passed on: a work or fix job whose check passes records its check command and setup, and the land job reuses that check when the squash result's tree, the command and the setup all match and the task has no extra repositories. A moved target, a changed `default_check` or setup, extra repositories or a missing record run the check as before. The landing record, the `task_landed` event and `brigada history` name the job whose check was reused. Store migration 0100: once an engine with it has opened the store, an older binary refuses it (#305).
