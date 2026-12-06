@@ -7,7 +7,7 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Defaults 1.7.0: `foreman.md` asks for a reason with every cancel and splits heavy tasks down to the size guide; `worker.md` leaves the check command and the whole and race suites to the runner, which runs the full check once the worker reports done; the changelog rule in `worker.md` and `reviewer.md` yields to a project or task that plans changelog entries as their own tasks. A role on `instructions_base: default` takes the new text with the binary; a full copy sees it in `brigada instructions diff`.
+- Defaults 1.7.0: `foreman.md` asks for a reason with every cancel and splits heavy tasks down to the size guide; `worker.md` leaves whole-suite and race runs to the runner, which runs the task's check once the worker reports done; the changelog rule in `worker.md` and `reviewer.md` yields to a project or task that plans changelog entries as their own tasks. A role on `instructions_base: default` takes the new text with the binary; a full copy sees it in `brigada instructions diff`.
 
 ## [1.8.0] - 2026-12-06
 

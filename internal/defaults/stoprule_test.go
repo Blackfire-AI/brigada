@@ -66,7 +66,7 @@ func TestRetroOfferRule(t *testing.T) {
 
 // TestSharedHostRules pins the defaults 1.7.0 rules: the foreman gives a
 // reason with every cancel and splits heavy tasks; the worker leaves the full
-// check to the runner; the changelog rule yields to a project that plans
+// whole-suite and race runs to the runner; the changelog rule yields to a project that plans
 // changelog entries as their own tasks, for the worker and the reviewer alike.
 func TestSharedHostRules(t *testing.T) {
 	cases := map[string][]string{
@@ -75,7 +75,7 @@ func TestSharedHostRules(t *testing.T) {
 			"Split heavy task too, until each piece fits size guide",
 		},
 		"worker": {
-			"Never run task's check command, whole test suite or race suite yourself",
+			"not whole test suite or race suite: runner runs task's check on your files",
 			"Add changelog entry unless project or task says changelog entries are own tasks",
 		},
 		"reviewer": {
