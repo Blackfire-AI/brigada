@@ -68,6 +68,6 @@ tasks:
     continue: "convert-hint"
     effort: medium
     skills: ["schema-migration"]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
