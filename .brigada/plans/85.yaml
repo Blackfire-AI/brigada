@@ -44,8 +44,8 @@ tasks:
     base: ""
     effort: medium
     skills: ["bugfix"]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-529"
     rounds: 0
   - id: 530
     name: "convert-hint-surfaces"
