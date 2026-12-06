@@ -5,9 +5,9 @@
 plan: 89
 title: "Retro: offered tasks 7, 4, 8, 14, 15, 44, 19, 30-33, 35"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: done
 created: 2026-12-06T13:42:00.559831253Z
-updated: 2026-12-06T13:44:10.547307538Z
+updated: 2026-12-06T13:56:10.174375108Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
