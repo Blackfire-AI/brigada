@@ -33,7 +33,7 @@ tasks:
     base: ""
     effort: medium
     skills: ["surface-parity"]
-    state: ready
+    state: running
     branch: "brigada/task-528"
     rounds: 0
   - id: 529
