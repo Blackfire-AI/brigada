@@ -142,7 +142,7 @@ func upsertRoleInstructionTx(tx *sql.Tx, project int64, role, text, source, vers
 		ON CONFLICT (project_id, role) DO UPDATE SET
 			text = excluded.text, source = excluded.source, settings_version = excluded.settings_version,
 			digest = excluded.digest, updated_at = excluded.updated_at,
-			retro_commit = '', replaced_digest = ''`,
+			retro_commit = '', replaced_digest = '', header_version = NULL, header_digest = NULL`,
 		project, role, text, source, version, digest, fmtTime(now)); err != nil {
 		return fmt.Errorf("store the %s instructions of project %d: %w", role, project, err)
 	}
@@ -167,11 +167,62 @@ func setRoleRetroTx(tx *sql.Tx, project int64, role, text, commit, replacedDiges
 		ON CONFLICT (project_id, role) DO UPDATE SET
 			text = excluded.text, source = excluded.source, settings_version = excluded.settings_version,
 			digest = excluded.digest, updated_at = excluded.updated_at,
-			retro_commit = excluded.retro_commit, replaced_digest = excluded.replaced_digest`,
+			retro_commit = excluded.retro_commit, replaced_digest = excluded.replaced_digest,
+			header_version = NULL, header_digest = NULL`,
 		project, role, text, SourceRetro, instructionsDigest(text), fmtTime(now), commit, replacedDigest); err != nil {
 		return fmt.Errorf("store the retro %s instructions of project %d: %w", role, project, err)
 	}
 	return nil
+}
+
+// RoleHeader is the brigada header an imported role file carried: the
+// defaults version and the digest of the default text it names. The client
+// strips the header from the text and sends it beside it, so the row can
+// record where the file came from (role_instructions.header_version,
+// .header_digest; 0102).
+type RoleHeader struct {
+	Version string `json:"version"`
+	Digest  string `json:"digest"`
+}
+
+// recordRoleHeadersTx sets the header columns of each imported row an
+// import just wrote or kept: the header sent for the role, or none when
+// the file carried none, which clears a header an earlier import recorded.
+// A row of another source (a local override that kept its text, a retro's
+// text) is left alone. sent names the roles whose file this import read.
+func recordRoleHeadersTx(tx *sql.Tx, repoURL string, sent map[string]bool, headers map[string]RoleHeader) error {
+	var project int64
+	if err := lookupProjectTx(tx, repoURL, "id", &project); err != nil {
+		return fmt.Errorf("read the project of %s: %w", RedactRepoURL(repoURL), err)
+	}
+	for _, role := range RoleKeys {
+		if !sent[role] {
+			continue
+		}
+		var version, digest any
+		if h, ok := headers[role]; ok && h.Version != "" && h.Digest != "" {
+			version, digest = h.Version, h.Digest
+		}
+		if _, err := tx.Exec("UPDATE role_instructions SET header_version = ?, header_digest = ? WHERE project_id = ? AND role = ? AND source = ?",
+			version, digest, project, role, SourceImported); err != nil {
+			return fmt.Errorf("record the %s header of project %d: %w", role, project, err)
+		}
+	}
+	return nil
+}
+
+// roleHeaderVersionTx is the defaults version the role's last import
+// recorded from its file's header, "" when it recorded none.
+func roleHeaderVersionTx(tx *sql.Tx, project int64, role string) (string, error) {
+	var v sql.NullString
+	err := tx.QueryRow("SELECT header_version FROM role_instructions WHERE project_id = ? AND role = ?", project, role).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read the %s header of project %d: %w", role, project, err)
+	}
+	return v.String, nil
 }
 
 // roleInstructionTx reads one role's effective text and provenance. A

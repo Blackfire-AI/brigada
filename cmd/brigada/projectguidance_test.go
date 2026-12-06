@@ -621,3 +621,64 @@ func TestInstructionsShowAndStatusBase(t *testing.T) {
 		}
 	}
 }
+
+// TestProjectImportSendsRoleHeader: the import strips a role file's brigada
+// header from the text but sends its version and digest beside it, so an
+// edited file from a shipped default is named for `instructions convert`;
+// a headerless file sends nothing, and a re-import without the header
+// clears what was recorded.
+func TestProjectImportSendsRoleHeader(t *testing.T) {
+	ctx, state := startSettingsEngine(t)
+	write := importRepo(t)
+	run1 := func(args ...string) (int, string, string) { return runWithStdin(t, ctx, state, "", args) }
+
+	shipped, err := defaults.ArchiveRoleText(defaults.Version, engine.RoleForeman)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := defaults.Digest(shipped)
+	write(projectFile("instructions:\n  foreman: f.md\n  reviewer: r.md\n"))
+	writeRepoFile(t, "f.md", "<!-- brigada: version="+defaults.Version+" digest="+digest+" -->\n"+shipped+"my addition\n")
+	writeRepoFile(t, "r.md", "reviewer rules\n")
+	if code, out, stderr := run1("project", "import", "--yes"); code != 0 {
+		t.Fatalf("import = %d %q %q", code, out, stderr)
+	}
+	recorded := func(role string) string {
+		t.Helper()
+		st, err := store.Open(context.Background(), lifecycle.PathsOf(state).Store)
+		if err != nil {
+			t.Fatalf("open the store: %v", err)
+		}
+		defer st.Close()
+		var got string
+		err = st.Update(context.Background(), func(tx *sql.Tx) error {
+			return tx.QueryRow(`SELECT coalesce(text LIKE '<!--%', 0) || '|' || coalesce(header_version, '') || '|' || coalesce(header_digest, '')
+				FROM role_instructions WHERE role = ?`, role).Scan(&got)
+		})
+		if err != nil {
+			t.Fatalf("read the %s row: %v", role, err)
+		}
+		return got
+	}
+	if got, want := recorded("foreman"), "0|"+defaults.Version+"|"+digest; got != want {
+		t.Errorf("foreman row = %q, want %q: the text headerless, the header recorded", got, want)
+	}
+	if got := recorded("reviewer"); got != "0||" {
+		t.Errorf("reviewer row = %q, want no header recorded", got)
+	}
+	_, show, _ := run1("project", "show")
+	if l := lineWith(show, "instructions.foreman:"); !strings.Contains(l, "convert: brigada instructions convert foreman") {
+		t.Errorf("foreman line = %q, want the convert hint for the edited imported file\n%s", l, show)
+	}
+	if l := lineWith(show, "instructions.reviewer:"); strings.Contains(l, "convert") {
+		t.Errorf("reviewer line = %q, want no convert hint without a header", l)
+	}
+
+	writeRepoFile(t, "f.md", shipped+"my addition\n")
+	if code, out, stderr := run1("project", "import", "--yes"); code != 0 {
+		t.Fatalf("re-import = %d %q %q", code, out, stderr)
+	}
+	if got := recorded("foreman"); got != "0||" {
+		t.Errorf("foreman row after a headerless re-import = %q, want the header cleared", got)
+	}
+}

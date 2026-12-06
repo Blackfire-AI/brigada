@@ -445,3 +445,53 @@ func TestStatusConvertDetection(t *testing.T) {
 		}
 	}
 }
+
+// TestStatusConvertRecordedHeader: an import that sends a role file's
+// header (stripped from the text) records its version on the row, and the
+// role on base none then reads Convert: for an edited imported text, not
+// for an unknown version, for no header, nor on base default; a re-import
+// without the header clears it.
+func TestStatusConvertRecordedHeader(t *testing.T) {
+	e := newEnv(t)
+	shipped, err := defaults.ArchiveRoleText(defaults.Version, RoleForeman)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := shipped + "my rule\n"
+	imp := func(headers map[string]RoleHeader) {
+		t.Helper()
+		roles := map[string]string{RoleForeman: edited, RolePlanReview: edited, RoleReviewer: edited}
+		if _, err := e.eng.ImportProjectHeaders(e.ctx, envRepo, cfgFile(""), nil, roles, headers, nil, true, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	convert := func() map[string]bool {
+		t.Helper()
+		st, err := e.eng.Status(e.ctx, e.project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]bool{}
+		for _, r := range st.RoleInstructions {
+			m[r.Role] = r.Convert
+		}
+		return m
+	}
+	imp(map[string]RoleHeader{
+		RoleForeman:    {Version: defaults.Version, Digest: defaults.Digest(shipped)},
+		RolePlanReview: {Version: "0.0.1-nope", Digest: "0123456789abcdef"},
+	})
+	got := convert()
+	if !got[RoleForeman] || got[RolePlanReview] || got[RoleReviewer] || got[RoleWorker] {
+		t.Errorf("recorded header: %v, want Convert for the foreman alone (unknown version, no header, not configured: none)", got)
+	}
+	e.setBaseAll(InstructionsBaseDefault)
+	if convert()[RoleForeman] {
+		t.Error("foreman on base default has Convert")
+	}
+	e.setBaseAll(InstructionsBaseNone)
+	imp(nil)
+	if convert()[RoleForeman] {
+		t.Error("a re-import without the header kept Convert")
+	}
+}

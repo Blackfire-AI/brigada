@@ -100,7 +100,7 @@ func (s *Server) handleProjectImport(w http.ResponseWriter, r *http.Request, _ i
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	got, err := s.eng.ImportProjectRetro(r.Context(), req.RepoURL, req.Content, req.Instructions, req.Roles, req.Skills, req.Accept, req.RetroAncestors)
+	got, err := s.eng.ImportProjectHeaders(r.Context(), req.RepoURL, req.Content, req.Instructions, req.Roles, req.RoleHeaders, req.Skills, req.Accept, req.RetroAncestors)
 	if err != nil {
 		if errors.Is(err, engine.ErrInvalidSetting) || errors.Is(err, engine.ErrInvalidRepoURL) {
 			writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
@@ -172,6 +172,10 @@ type importRequest struct {
 	// names, read by the client (§5.9). A role absent is not configured;
 	// an empty text is empty by choice.
 	Roles map[string]string `json:"roles,omitempty"`
+	// RoleHeaders holds, per role, the brigada header (version and digest)
+	// its file carried before the client stripped it; optional, so an
+	// older client that sends none imports as before.
+	RoleHeaders map[string]engine.RoleHeader `json:"role_headers,omitempty"`
 	// Skills is every skill the client parsed under skills_dir (§5.10);
 	// nil when no skills directory is in play — the file names none and
 	// the default .brigada/skills does not exist — and [] for a directory
@@ -217,8 +221,15 @@ func (c *Client) ImportProjectConfigFull(ctx context.Context, repoURL string, co
 // retro replaced in a working copy without the retro's commit is behind
 // it and changes nothing.
 func (c *Client) ImportProjectConfigRetro(ctx context.Context, repoURL string, content []byte, instructions *string, roles map[string]string, skills *[]engine.Skill, accept bool, ancestors engine.RetroAncestors) (engine.ImportResult, error) {
+	return c.ImportProjectConfigHeaders(ctx, repoURL, content, instructions, roles, nil, skills, accept, ancestors)
+}
+
+// ImportProjectConfigHeaders is ImportProjectConfigRetro with the brigada
+// header each role file carried, stripped from its text (headers, by role,
+// the worker's included): the import records each on its role's row.
+func (c *Client) ImportProjectConfigHeaders(ctx context.Context, repoURL string, content []byte, instructions *string, roles map[string]string, headers map[string]engine.RoleHeader, skills *[]engine.Skill, accept bool, ancestors engine.RetroAncestors) (engine.ImportResult, error) {
 	var out engine.ImportResult
-	req := importRequest{RepoURL: repoURL, Content: content, Accept: accept, Instructions: instructions, Roles: roles, Skills: skills, RetroAncestors: ancestors}
+	req := importRequest{RepoURL: repoURL, Content: content, Accept: accept, Instructions: instructions, Roles: roles, RoleHeaders: headers, Skills: skills, RetroAncestors: ancestors}
 	if err := c.call(ctx, http.MethodPut, "/v1/projects/import", req, &out); err != nil {
 		return engine.ImportResult{}, err
 	}

@@ -289,60 +289,86 @@ func readInstructionsFile(root, rel string) (string, error) {
 // refusal names the key and the path. An empty file returns "": empty by
 // choice.
 func readRoleFile(root, role, rel string) (string, error) {
+	text, _, err := readRoleFileHeader(root, role, rel)
+	return text, err
+}
+
+// readRoleFileHeader is readRoleFile that also returns the brigada header
+// the file carried before it was stripped, nil when it carried none naming
+// a version and digest; an import sends it beside the text.
+func readRoleFileHeader(root, role, rel string) (string, *engine.RoleHeader, error) {
 	label := "instructions." + role + " " + rel
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return "", fmt.Errorf("%s: resolve the repository root: %w", label, err)
+		return "", nil, fmt.Errorf("%s: resolve the repository root: %w", label, err)
 	}
 	full, err := filepath.EvalSymlinks(filepath.Join(realRoot, filepath.FromSlash(rel)))
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", label, err)
+		return "", nil, fmt.Errorf("%s: %w", label, err)
 	}
 	if inside, err := filepath.Rel(realRoot, full); err != nil || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("%s resolves outside the repository", label)
+		return "", nil, fmt.Errorf("%s resolves outside the repository", label)
 	}
 	st, err := os.Stat(full)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", label, err)
+		return "", nil, fmt.Errorf("%s: %w", label, err)
 	}
 	if !st.Mode().IsRegular() {
-		return "", fmt.Errorf("%s is not a regular file", label)
+		return "", nil, fmt.Errorf("%s is not a regular file", label)
 	}
 	if st.Size() > engine.MaxRoleInstructionBytes+maxHeaderBytes {
-		return "", fmt.Errorf("%s is %d bytes, over the %d byte limit; shorten it (nothing is truncated)", label, st.Size(), engine.MaxRoleInstructionBytes)
+		return "", nil, fmt.Errorf("%s is %d bytes, over the %d byte limit; shorten it (nothing is truncated)", label, st.Size(), engine.MaxRoleInstructionBytes)
 	}
 	b, err := os.ReadFile(full)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", label, err)
+		return "", nil, fmt.Errorf("%s: %w", label, err)
 	}
 	// The version header is no part of the text: the stored text and its
 	// digest are those of the file without it (§5.9).
+	var header *engine.RoleHeader
+	if version, digest, _, ok := engine.SplitRoleHeader(string(b)); ok {
+		header = &engine.RoleHeader{Version: version, Digest: digest}
+	}
 	text := stripRoleHeader(string(b))
 	if err := engine.ValidateRoleText(role, text); err != nil {
-		return "", fmt.Errorf("%s: %s", label, strings.TrimPrefix(err.Error(), engine.ErrInvalidSetting.Error()+": "))
+		return "", nil, fmt.Errorf("%s: %s", label, strings.TrimPrefix(err.Error(), engine.ErrInvalidSetting.Error()+": "))
 	}
-	return text, nil
+	return text, header, nil
 }
 
 // readRoleFiles reads every role file cfg names; a role it leaves out is
 // absent from the result: not configured.
 func readRoleFiles(root string, cfg engine.ProjectConfig) (map[string]string, error) {
+	roles, _, err := readRoleFilesHeaders(root, cfg)
+	return roles, err
+}
+
+// readRoleFilesHeaders is readRoleFiles that also returns the brigada
+// header of each file that carried one, by role.
+func readRoleFilesHeaders(root string, cfg engine.ProjectConfig) (map[string]string, map[string]engine.RoleHeader, error) {
 	var roles map[string]string
+	var headers map[string]engine.RoleHeader
 	for _, role := range engine.RoleKeys {
 		rel, ok := cfg.RoleFiles[role]
 		if !ok {
 			continue
 		}
-		text, err := readRoleFile(root, role, rel)
+		text, header, err := readRoleFileHeader(root, role, rel)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if roles == nil {
 			roles = map[string]string{}
 		}
 		roles[role] = text
+		if header != nil {
+			if headers == nil {
+				headers = map[string]engine.RoleHeader{}
+			}
+			headers[role] = *header
+		}
 	}
-	return roles, nil
+	return roles, headers, nil
 }
 
 // shortHash is the first 12 characters of a content hash.
@@ -450,12 +476,13 @@ func runProjectImportWarn(ctx context.Context, args []string, stdout, stderr io.
 	// engine takes the text, never the path (§5.9).
 	var instructions *string
 	var roles map[string]string
+	var headers map[string]engine.RoleHeader
 	if len(cfg.RoleFiles) > 0 {
 		root, err := gitRoot(filepath.Dir(file))
 		if err != nil {
 			return fail(stderr, err)
 		}
-		if roles, err = readRoleFiles(root, cfg); err != nil {
+		if roles, headers, err = readRoleFilesHeaders(root, cfg); err != nil {
 			return fail(stderr, err)
 		}
 		for _, role := range engine.RoleKeys {
@@ -522,7 +549,7 @@ func runProjectImportWarn(ctx context.Context, args []string, stdout, stderr io.
 	if root, err := gitRoot(filepath.Dir(file)); err == nil {
 		ancestors = retroAncestors(ctx, client, repo, root)
 	}
-	res, err := client.ImportProjectConfigRetro(ctx, repo, content, instructions, roles, skills, yes, ancestors)
+	res, err := client.ImportProjectConfigHeaders(ctx, repo, content, instructions, roles, headers, skills, yes, ancestors)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -539,7 +566,7 @@ func runProjectImportWarn(ctx context.Context, args []string, stdout, stderr io.
 			fmt.Fprintln(stdout, "not imported; nothing changed (--yes accepts the replacement)")
 			return 1
 		}
-		if res, err = client.ImportProjectConfigRetro(ctx, repo, content, instructions, roles, skills, true, ancestors); err != nil {
+		if res, err = client.ImportProjectConfigHeaders(ctx, repo, content, instructions, roles, headers, skills, true, ancestors); err != nil {
 			return fail(stderr, err)
 		}
 	}

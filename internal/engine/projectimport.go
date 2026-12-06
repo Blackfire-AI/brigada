@@ -37,6 +37,15 @@ func (e *Engine) ImportProject(ctx context.Context, repoURL string, content []by
 // other file is an edit and applies, the result naming the retro text it
 // replaces. A nil ancestors counts every commit absent.
 func (e *Engine) ImportProjectRetro(ctx context.Context, repoURL string, content []byte, instructions *string, roles map[string]string, skills *[]Skill, accept bool, ancestors RetroAncestors) (ImportResult, error) {
+	return e.ImportProjectHeaders(ctx, repoURL, content, instructions, roles, nil, skills, accept, ancestors)
+}
+
+// ImportProjectHeaders is ImportProjectRetro with the brigada header each
+// role file carried (headers, by role, the worker's included), stripped
+// from its text by the client: the import records each on its role's row,
+// and a role in roles or the worker's instructions with no entry records
+// none. A nil headers is an older client's import.
+func (e *Engine) ImportProjectHeaders(ctx context.Context, repoURL string, content []byte, instructions *string, roles map[string]string, headers map[string]RoleHeader, skills *[]Skill, accept bool, ancestors RetroAncestors) (ImportResult, error) {
 	if repoURL == "" {
 		return ImportResult{}, fmt.Errorf("%w: repo URL is required (product §5 rule 4: repos are addressed by URL)", ErrInvalidSetting)
 	}
@@ -168,6 +177,16 @@ func (e *Engine) ImportProjectRetro(ctx context.Context, repoURL string, content
 			case verdict == RetroEdit:
 				res.Applied = append(res.Applied, ConfigChange{Key: configKeyInstructions + "." + role, Old: retroReplacedLine(retro.RetroCommit, retro.Text), New: instructionsSummary(text)})
 			}
+		}
+		sent := map[string]bool{}
+		for role := range roles {
+			sent[role] = true
+		}
+		if instructions != nil {
+			sent[RoleWorker] = true
+		}
+		if err := recordRoleHeadersTx(tx, repoURL, sent, headers); err != nil {
+			return err
 		}
 		// Where each role's text came from (§14.3): the files a retro
 		// may edit are named from it.
