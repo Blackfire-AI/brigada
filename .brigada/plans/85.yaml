@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 85
-title: "Re-land #129 (task 258) on the current land target"
+title: "#316 status convert hint by convert's detection; #309 retro texts validated at landing"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-10-29T18:04:43.482505Z
-updated: 2026-10-29T18:31:31.867168Z
+state: reviewing
+created: 2026-12-06T07:10:16.652409526Z
+updated: 2026-12-06T07:10:16.652409526Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,15 +19,31 @@ updated: 2026-10-29T18:31:31.867168Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 274
-    name: "reland_258"
-    title: "#129: re-apply task 258's change on current brigada/landed"
+  - id: 528
+    name: "convert-hint"
+    title: "status names `brigada instructions convert <role>` by convert's own detection (Closes #316)"
     class: "implement"
     deps: []
     base: ""
     effort: medium
-    state: done
-    branch: "brigada/task-274"
+    skills: ["surface-parity"]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 529
+    name: "retro-land-texts"
+    title: "Land job validates a retro member's texts on the squashed commit (Closes #309)"
+    class: "implement"
+    deps: []
+    base: ""
+    effort: medium
+    skills: ["bugfix"]
+    state: pending
+    branch: ""
     rounds: 0
