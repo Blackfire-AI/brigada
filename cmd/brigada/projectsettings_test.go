@@ -53,7 +53,7 @@ func startSettingsEngine(t *testing.T) (context.Context, string) {
 // their defaults, the last lines of every settings print.
 const tailDefaults = "setup=none (default)\n" + "setup_cache_key_files=none (default)\n" + "setup_timeout_minutes=15 (default)\n" +
 	"extra_repos=none (default)\n" + "foreman_rotate_tokens=400000 (default)\n" + "foreman_wakes_per_day=20 (default)\n" + "plan_files=on (default)\n" + "plan_file_branch=brigada/plans (default)\n" +
-	"branch_retention_days=7 (default)\n" + "tracker=auto (default)\n" + "tracker_url=none (default)\n" + "instructions=none (default)\n" + "skills_dir=.brigada/skills (default)\n"
+	"branch_retention_days=7 (default)\n" + "tracker=auto (default)\n" + "tracker_url=none (default)\n" + "instructions=none (default)\n" + "instructions_base=none (default)\n" + "skills_dir=.brigada/skills (default)\n"
 
 // gateDefaults are the pre-approved tool grants, the gates and land
 // rules (§6.3), the plan review (§6.2) and the retro offer's threshold

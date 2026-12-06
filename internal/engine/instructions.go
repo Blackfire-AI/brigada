@@ -134,6 +134,10 @@ type StatusRoleInstructions struct {
 	Bytes         int    `json:"bytes"`
 	Digest        string `json:"digest,omitempty"`
 	GeneratedFrom string `json:"generated_from,omitempty"`
+	// Convert: the role is on base none and its text was generated from a
+	// shipped default, so `brigada instructions convert <role>` applies (§5.9
+	// 'Upgrade to the base layer').
+	Convert bool `json:"convert,omitempty"`
 	// RetroCommit is the landed commit of the retro that stored the
 	// text, set when Source is retro (§14.4, §14.5), and ReplacedDigest
 	// the digest of the text it replaced.
@@ -147,9 +151,21 @@ type StatusRoleInstructions struct {
 	ChangedSinceImport *bool  `json:"changed_since_import"`
 	BehindRetro        bool   `json:"behind_retro,omitempty"`
 	Text               string `json:"text,omitempty"`
-	// RetroGuidanceMissing marks a configured foreman text with no
-	// retro-offer guidance: a text kept from before retro offers existed.
-	// It is set only while the project's retro_min_tasks is above 0.
+	// Base is the role's base setting, default or none (§5.9 'Visible');
+	// on default BaseVersion, BaseDigest and BaseBytes name the shipped
+	// text in this binary's defaults it composes. Bytes is the rules'
+	// size. BaseText and RulesText are the two layers, set only when the
+	// text was asked for: `brigada instructions show` prints them.
+	Base        string `json:"base"`
+	BaseVersion string `json:"base_version,omitempty"`
+	BaseDigest  string `json:"base_digest,omitempty"`
+	BaseBytes   int    `json:"base_bytes,omitempty"`
+	BaseText    string `json:"base_text,omitempty"`
+	RulesText   string `json:"rules_text,omitempty"`
+	// RetroGuidanceMissing marks a configured foreman text on base: none
+	// with no retro-offer guidance: a text kept from before retro offers
+	// existed. It is set only while the project's retro_min_tasks is above
+	// 0; on base: default the base carries the guidance (§14.5).
 	RetroGuidanceMissing bool `json:"retro_guidance_missing,omitempty"`
 }
 
@@ -214,7 +230,14 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 			if err != nil {
 				return nil, nil, err
 			}
-			s := StatusRoleInstructions{ProjectID: p.id, RepoURL: RedactRepoURL(p.repo), Role: role, State: ri.State}
+			s := StatusRoleInstructions{ProjectID: p.id, RepoURL: RedactRepoURL(p.repo), Role: role, State: ri.State, Base: InstructionsBaseNone}
+			base, err := roleBaseTx(tx, p.id, role)
+			if err != nil {
+				return nil, nil, err
+			}
+			if base != nil {
+				s.Base, s.BaseVersion, s.BaseDigest, s.BaseBytes = InstructionsBaseDefault, base.Version, base.Digest, base.Bytes
+			}
 			// A role that is not configured runs nothing (§5.9 'Three
 			// states, no hidden fallback'): its state is all it shows,
 			// with no size or digest of empty text, no provenance and no
@@ -223,12 +246,16 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 			if ri.State != RoleStateNotConfigured {
 				s.Source, s.Bytes, s.Digest = ri.Source, ri.Bytes, ri.Digest
 				s.RetroCommit, s.ReplacedDigest = ri.RetroCommit, ri.ReplacedDigest
-				s.RetroGuidanceMissing = role == RoleForeman && retroMin > 0 && !strings.Contains(ri.Text, "retro_offered")
+				// On base: default the base carries the retro-offer
+				// guidance, and the rules hold only what the project adds
+				// (§14.5), so only a text on none can lack it.
+				s.RetroGuidanceMissing = role == RoleForeman && base == nil && retroMin > 0 && !strings.Contains(ri.Text, "retro_offered")
 			}
 			if ri.Source == SourceGenerated {
 				// A seeded row names the defaults version it was recorded
 				// with, never the version this binary ships.
 				s.GeneratedFrom = ri.Version
+				s.Convert = s.Base == InstructionsBaseNone && ri.State != RoleStateNotConfigured
 				baseline, err := defaults.ArchiveRoleText(ri.Version, role)
 				if err == nil {
 					edited := instructionsDigest(ri.Text) != instructionsDigest(baseline)
@@ -236,7 +263,8 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 				}
 			}
 			if withText {
-				s.Text = prompt.RoleInstructionsSection(role, ri.Text)
+				s.BaseText, s.RulesText = baseText(base), ri.Text
+				s.Text = prompt.RoleInstructionsSection(role, baseText(base), ri.Text)
 			}
 			roles = append(roles, s)
 		}

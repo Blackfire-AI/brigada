@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Blackfire-AI/brigada/internal/defaults"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/lifecycle"
 	"github.com/Blackfire-AI/brigada/internal/store"
@@ -348,6 +349,9 @@ func TestProjectShowRetroSource(t *testing.T) {
 		if _, err := tx.Exec(`UPDATE role_instructions SET source = 'retro', settings_version = '', retro_commit = 'c0ffee1234567890' WHERE role = 'reviewer'`); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`UPDATE role_instructions SET source = 'generated', settings_version = '0.9.0' WHERE role = 'worker'`); err != nil {
+			return err
+		}
 		_, err := tx.Exec(`UPDATE skills SET source = 'retro', retro_commit = 'c0ffee1234567890' WHERE name = 'bugfix'`)
 		return err
 	})
@@ -360,8 +364,11 @@ func TestProjectShowRetroSource(t *testing.T) {
 	if l := lineWith(show, "instructions.reviewer:"); !strings.Contains(l, " (retro c0ffee123456)") {
 		t.Errorf("reviewer line = %q, want (retro c0ffee123456)\n%s", l, show)
 	}
-	if l := lineWith(show, "instructions.worker:"); strings.Contains(l, "retro") {
-		t.Errorf("worker line = %q, want no retro mark on an imported text", l)
+	if l := lineWith(show, "instructions.worker:"); strings.Contains(l, "retro") || !strings.Contains(l, ", convert: brigada instructions convert worker") {
+		t.Errorf("worker line = %q, want no retro mark and the convert hint (generated, on none)", l)
+	}
+	if l := lineWith(show, "instructions.reviewer:"); strings.Contains(l, "convert") {
+		t.Errorf("reviewer line = %q, want no convert hint on a retro text", l)
 	}
 	if l := lineWith(show, "skill bugfix:"); !strings.Contains(l, " (retro c0ffee123456)") {
 		t.Errorf("skill line = %q, want (retro c0ffee123456)\n%s", l, show)
@@ -548,5 +555,69 @@ func TestProjectImportBehindRetro(t *testing.T) {
 	}
 	if l := lineWith(show, "instructions="); !strings.HasPrefix(l, settingLine("work rules\n")) {
 		t.Errorf("instructions setting after the revert = %q, want %q…", l, settingLine("work rules\n"))
+	}
+}
+
+// TestInstructionsShowAndStatusBase: `instructions show` prints a role's
+// effective text through the engine, the base with its version and digest
+// then the rules, and status and its JSON carry the same base fields, for a
+// role on default and one on none (§5.9 'Visible').
+func TestInstructionsShowAndStatusBase(t *testing.T) {
+	ctx, state := startSettingsEngine(t)
+	write := importRepo(t)
+	run1 := func(args ...string) (int, string, string) { return runWithStdin(t, ctx, state, "", args) }
+
+	write(projectFile("instructions:\n  worker: w.md\n  reviewer: r.md\ninstructions_base:\n  worker: default\n  reviewer: none\n"))
+	writeRepoFile(t, "w.md", "worker rules here\n")
+	writeRepoFile(t, "r.md", "reviewer whole text\n")
+	if code, out, errs := run1("project", "import", "--yes"); code != 0 {
+		t.Fatalf("import = %d %q %q", code, out, errs)
+	}
+	base, err := defaults.LiveRoleText("worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := run1("instructions", "show", "worker")
+	if code != 0 {
+		t.Fatalf("show worker = %d %q %q", code, out, errs)
+	}
+	for _, want := range []string{"base default " + defaults.Version + ", sha256 " + defaults.Digest(base), strings.TrimSuffix(base, "\n"), "-- rules (18 bytes", "worker rules here"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("show worker lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Index(out, "-- base") > strings.Index(out, "-- rules") {
+		t.Errorf("the base must come before the rules:\n%s", out)
+	}
+	code, out, errs = run1("instructions", "show", "reviewer")
+	if code != 0 || !strings.Contains(out, "base none") || strings.Contains(out, "-- base") || !strings.Contains(out, "reviewer whole text") {
+		t.Errorf("show reviewer = %d %q %q", code, out, errs)
+	}
+	if code, out, _ = run1("instructions", "show"); code != 0 || strings.Count(out, "== ") < 4 || !strings.Contains(out, "foreman: base none; rules not configured") {
+		t.Errorf("show all = %d:\n%s", code, out)
+	}
+
+	_, st, _ := run1("status")
+	for _, want := range []string{"worker instructions (project #1): base default " + defaults.Version + ", sha256 " + defaults.Digest(base) + ", file, 18 bytes", "reviewer instructions (project #1): base none, file, 20 bytes"} {
+		if !strings.Contains(st, want) {
+			t.Errorf("status lacks %q:\n%s", want, st)
+		}
+	}
+	_, js, _ := run1("status", "--json")
+	if !strings.Contains(js, `"base": "default"`) || !strings.Contains(js, `"base_version": "`+defaults.Version+`"`) || !strings.Contains(js, `"base": "none"`) {
+		t.Errorf("status --json lacks the base fields:\n%s", js)
+	}
+
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"unknown role": {[]string{"instructions", "show", "boss"}, `unknown role "boss"`},
+		"two roles":    {[]string{"instructions", "show", "worker", "reviewer"}, "usage: brigada instructions show [role]"},
+		"bad flag":     {[]string{"instructions", "show", "--bogus"}, "bogus"},
+	} {
+		if code, _, errs := run1(tc.args...); code != 2 || !strings.Contains(errs, tc.want) {
+			t.Errorf("%s: code %d, stderr %q", name, code, errs)
+		}
 	}
 }

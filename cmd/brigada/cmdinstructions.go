@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/defaults"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 	buildversion "github.com/Blackfire-AI/brigada/internal/version"
@@ -15,12 +19,14 @@ import (
 )
 
 var instructionsCommands = map[string]command{
-	"diff": {name: "diff", description: "Compare a role or skill file with the defaults it came from and the new ones.", run: runInstructionsDiff},
+	"convert": {name: "convert", description: "Turn a full copy of a default role file into a rules file on base: default.", run: runInstructionsConvert},
+	"diff":    {name: "diff", description: "Compare a role or skill file with the defaults it came from and the new ones.", run: runInstructionsDiff},
+	"show":    {name: "show", description: "Print a role's effective text: its base with version and digest, then the project's rules.", run: runInstructionsShow},
 }
 
 // runInstructions is the instructions command's dispatch (§5.9).
 func runInstructions(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	return dispatch(ctx, args, stdout, stderr, "instructions", "usage: brigada instructions diff <role|skill>", "diff", instructionsCommands)
+	return dispatch(ctx, args, stdout, stderr, "instructions", "usage: brigada instructions convert [--yes] <role> | diff <role|skill> | show [role]", "convert, diff or show", instructionsCommands)
 }
 
 // guidanceNames lists the names `instructions diff` and `init --take-default`
@@ -122,6 +128,9 @@ func resolveGuidance(root, name string) (guidanceTarget, error) {
 		default:
 			rel = engine.DefaultRoleFile(role)
 		}
+		if cfg.InstructionsBase[role] == engine.InstructionsBaseDefault {
+			return guidanceTarget{rel: rel, text: rulesFileText(role), what: "rules for " + role + " (on base: default)", name: role, rules: true}, nil
+		}
 		return guidanceTarget{rel: rel, text: text, what: "role " + role, name: role}, nil
 	}
 	for _, skill := range defaults.Skills {
@@ -204,6 +213,10 @@ func runInstructionsDiff(ctx context.Context, args []string, stdout, stderr io.W
 	}
 	if err := wiringSafePath(root, t.rel); err != nil {
 		return fail(stderr, err)
+	}
+	if t.rules {
+		fmt.Fprintf(stdout, "%s (%s)\nrole %s is on base: default: the file holds only your rules, and a new default reaches the role through the base, so there is nothing to diff; brigada instructions show %s prints the effective text\n", t.rel, t.what, name, name)
+		return 0
 	}
 	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(t.rel)))
 	if err != nil {
@@ -525,6 +538,9 @@ func runTakeDefault(stdout, stderr io.Writer, name string) int {
 		return fail(stderr, err)
 	}
 	next := generatedRoleFile(t.text)
+	if t.rules {
+		fmt.Fprintf(stdout, "%s: role %s is on base: default, so the file is reset to an empty rules file\n", t.rel, t.name)
+	}
 	if t.skill {
 		next = generatedSkillFile(t.text)
 	}
@@ -541,4 +557,91 @@ func runTakeDefault(stdout, stderr io.Writer, name string) int {
 	}
 	fmt.Fprintf(stdout, "%s: reset to the default of version %s under a fresh header\nbrigada project import applies it\n", t.rel, brigadaVersion())
 	return 0
+}
+
+// runInstructionsShow is `brigada instructions show [role]` (§5.9): the
+// effective text of one role, or of all four, as the engine holds it for
+// this repository's project: the base with its defaults version and digest
+// when the role is on base: default, then the project's rules. It asks the
+// engine, so it shows what a task created now would run on, not the files
+// on disk.
+func runInstructionsShow(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("instructions show",
+		"brigada instructions show [role]",
+		"Print a role's effective text: its base, with the defaults version and digest, then the project's rules. Roles: "+strings.Join(engine.RoleKeys, ", ")+"; no role prints all four.")
+	stderr = commandStderr(stderr, fs.Name())
+	common := addCommon(fs)
+	if code, stop := common.parse(stdout, stderr, args); stop {
+		return code
+	}
+	if len(fs.Args()) > 1 {
+		return usagef(stderr, "usage: brigada instructions show [role]; roles %s", strings.Join(engine.RoleKeys, ", "))
+	}
+	roles := engine.RoleKeys
+	if len(fs.Args()) == 1 {
+		name := fs.Args()[0]
+		if !slices.Contains(engine.RoleKeys, name) {
+			return usagef(stderr, "unknown role %q; want one of: %s", name, strings.Join(engine.RoleKeys, ", "))
+		}
+		roles = []string{name}
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return fail(stderr, err)
+	}
+	repo, err := gitOriginURL(cwd)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	rt, code := resolveRuntime(common, stderr)
+	if code != 0 {
+		return code
+	}
+	client, code := connect(ctx, rt, "client", false, stderr)
+	if code != 0 {
+		return code
+	}
+	got, err := client.ProjectSettings(ctx, repo)
+	var se *api.StatusError
+	if errors.As(err, &se) && se.Status == http.StatusNotFound {
+		return fail(stderr, fmt.Errorf("no project for repo %s; run brigada project import first", repo))
+	}
+	if err != nil {
+		return fail(stderr, err)
+	}
+	st, err := client.ProjectReader(got.ProjectID).StatusWithInstructions(ctx)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	for i, role := range roles {
+		for _, r := range st.RoleInstructions {
+			if r.ProjectID != got.ProjectID || r.Role != role {
+				continue
+			}
+			if i > 0 {
+				fmt.Fprintln(stdout)
+			}
+			printRoleShow(stdout, r)
+		}
+	}
+	return 0
+}
+
+// printRoleShow prints one role's effective text in its two layers.
+func printRoleShow(stdout io.Writer, r engine.StatusRoleInstructions) {
+	fmt.Fprintf(stdout, "== %s: %s%s ==\n", r.Role, strings.TrimSuffix(api.BaseSummary(r), ", "), rulesState(r))
+	if r.Base == engine.InstructionsBaseDefault {
+		fmt.Fprintf(stdout, "-- base (default %s, sha256 %s, %d bytes) --\n%s\n", r.BaseVersion, r.BaseDigest, r.BaseBytes, strings.TrimSuffix(r.BaseText, "\n"))
+	}
+	if r.State == engine.RoleStateFile {
+		fmt.Fprintf(stdout, "-- rules (%d bytes, sha256 %s) --\n%s\n", r.Bytes, r.Digest, strings.TrimSuffix(r.RulesText, "\n"))
+	}
+}
+
+// rulesState words the state of a role's rules after its base.
+func rulesState(r engine.StatusRoleInstructions) string {
+	if r.State == engine.RoleStateFile {
+		return ""
+	}
+	return "; rules " + r.State
 }

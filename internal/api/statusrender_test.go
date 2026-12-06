@@ -53,6 +53,22 @@ func TestStatusLine(t *testing.T) {
 	}
 }
 
+// TestStatusSectionsConvertHint: a role row names `brigada instructions
+// convert <role>` when the engine marks it Convert, and not otherwise.
+func TestStatusSectionsConvertHint(t *testing.T) {
+	st := Status{RoleInstructions: []engine.StatusRoleInstructions{
+		{ProjectID: 1, Role: "worker", State: "file", Base: "none", Source: "generated", GeneratedFrom: "0.9.0", Convert: true},
+		{ProjectID: 1, Role: "reviewer", State: "file", Base: "default", Source: "generated", GeneratedFrom: "0.9.0"},
+	}}
+	out := StatusSections(st)
+	if !strings.Contains(out, ", convert: brigada instructions convert worker") {
+		t.Errorf("worker row lacks the convert hint:\n%s", out)
+	}
+	if strings.Contains(out, "convert reviewer") || strings.Count(out, "convert:") != 1 {
+		t.Errorf("reviewer row carries a convert hint:\n%s", out)
+	}
+}
+
 // TestStatusSectionsRunning: the full status lists every running job
 // under `running:`, before the plans, and says none when no runner
 // holds one.
@@ -536,5 +552,21 @@ func TestStatusSectionsRetroGuidanceWarning(t *testing.T) {
 	st.RoleInstructions[0].RetroGuidanceMissing = false
 	if out = StatusSections(st); strings.Contains(out, "retro-offer guidance") {
 		t.Errorf("warning without the flag:\n%s", out)
+	}
+}
+
+func TestBaseSummary(t *testing.T) {
+	for in, want := range map[string]engine.StatusRoleInstructions{
+		"":                                {},
+		"base none, ":                     {Base: "none"},
+		"base default 1.6.0, sha256 ab, ": {Base: "default", BaseVersion: "1.6.0", BaseDigest: "ab"},
+	} {
+		if got := BaseSummary(want); got != in {
+			t.Errorf("BaseSummary(%+v) = %q, want %q", want, got, in)
+		}
+	}
+	st := Status{RoleInstructions: []engine.StatusRoleInstructions{{Role: "worker", ProjectID: 1, State: "file", Bytes: 4, Digest: "d", Base: "default", BaseVersion: "1.6.0", BaseDigest: "ab"}}}
+	if got := StatusSections(st); !strings.Contains(got, "worker instructions (project #1): base default 1.6.0, sha256 ab, file, 4 bytes, sha256 d") {
+		t.Errorf("row = %q", got)
 	}
 }

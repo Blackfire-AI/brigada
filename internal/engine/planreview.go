@@ -683,7 +683,16 @@ func (e *Engine) queuePlanReviewRoundTx(tx *sql.Tx, project, plan, round int64, 
 	if err != nil {
 		return err
 	}
-	meta := promptMeta{Template: prompt.PlanReviewTemplateVersion}
+	// On base: default each role's shipped base comes first (§5.9).
+	planReviewBase, err := roleBaseTx(tx, project, RolePlanReview)
+	if err != nil {
+		return err
+	}
+	foremanBase, err := roleBaseTx(tx, project, RoleForeman)
+	if err != nil {
+		return err
+	}
+	meta := promptMeta{Template: prompt.PlanReviewTemplateVersion}.withBases(foremanBase, planReviewBase)
 	if planReviewText != "" {
 		meta.Reviewer = instructionsDigest(planReviewText)
 	}
@@ -691,7 +700,8 @@ func (e *Engine) queuePlanReviewRoundTx(tx *sql.Tx, project, plan, round int64, 
 		meta.Instructions = instructionsDigest(foremanText)
 	}
 	text := prompt.ComposePlanReviewPrompt(composePlanReviewInput(int(round), view, others, prevVerdict, prevFindings),
-		prompt.WithPlanReviewInstructions(planReviewText), prompt.WithForemanInstructions(foremanText))
+		prompt.WithPlanReviewDefault(baseText(planReviewBase)), prompt.WithPlanReviewInstructions(planReviewText),
+		prompt.WithForemanDefault(baseText(foremanBase)), prompt.WithForemanInstructions(foremanText))
 	sr, err := e.submitTx(tx, SubmitParams{
 		Key:           planReviewKey(plan),
 		ProjectID:     project,

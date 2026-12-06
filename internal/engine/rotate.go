@@ -157,7 +157,8 @@ func foremanDigestDueTx(tx *sql.Tx, project int64) (bool, error) {
 // foremanPromptTx composes a foreman prompt, a headless turn's or an
 // attach's opening one (§4.2): the contract, the foreman's own role
 // text — resolved from the store per turn (§5.9), never a text in the
-// binary, so a not-configured role runs on the contract alone — then
+// binary, so a not-configured role runs on the contract alone, after the
+// running binary's base when instructions_base names default for it — then
 // the wake template with the inbox, and, on a rotated session's first
 // turn, the digest.
 func foremanPromptTx(tx *sql.Tx, reviewFamily string, project int64, inbox ForemanInbox, now time.Time) (string, error) {
@@ -175,11 +176,15 @@ func foremanPromptTx(tx *sql.Tx, reviewFamily string, project int64, inbox Forem
 	if err != nil {
 		return "", err
 	}
+	base, err := roleBaseTx(tx, project, RoleForeman)
+	if err != nil {
+		return "", err
+	}
 	heads, err := landHeadsTx(tx, project)
 	if err != nil {
 		return "", err
 	}
-	return foreman.ComposePromptDigest(text, digest, inbox.Events, inbox.UserMessages) + foreman.LandHeadsNote(heads), nil
+	return foreman.ComposePromptBase(baseText(base), text, digest, inbox.Events, inbox.UserMessages) + foreman.LandHeadsNote(heads), nil
 }
 
 // foremanDigestTx writes the digest a fresh session starts from (§4.2):

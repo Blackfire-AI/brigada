@@ -199,15 +199,24 @@ func (e *Engine) ReviewBranch(ctx context.Context, repoURL, branch string) (Revi
 		if err != nil {
 			return err
 		}
+		workerBase, err := roleBaseTx(tx, in.project, RoleWorker)
+		if err != nil {
+			return err
+		}
+		reviewerBase, err := roleBaseTx(tx, in.project, RoleReviewer)
+		if err != nil {
+			return err
+		}
 		sr, err := e.submitTx(tx, SubmitParams{
 			Key:       fmt.Sprintf("review:%d:%s", in.project, branch),
 			ProjectID: in.project,
 			Kind:      KindReview,
 			Mode:      ModeFresh,
 			Prompt: prompt.ComposeStandaloneReviewPrompt(in.base, branch,
-				prompt.WithInstructions(worker.Text), prompt.WithReviewerInstructions(reviewer.Text)),
+				prompt.WithWorkerDefault(baseText(workerBase)), prompt.WithInstructions(worker.Text),
+				prompt.WithReviewerDefault(baseText(reviewerBase)), prompt.WithReviewerInstructions(reviewer.Text)),
 			PromptMeta: marshalPromptMeta(promptMeta{Template: prompt.ReviewTemplateVersion,
-				Instructions: instructionsDigest(worker.Text), Reviewer: instructionsDigest(reviewer.Text)}),
+				Instructions: instructionsDigest(worker.Text), Reviewer: instructionsDigest(reviewer.Text)}.withBases(workerBase, reviewerBase)),
 			Harness:       harness,
 			ExcludeFamily: family,
 			Branch:        branch,

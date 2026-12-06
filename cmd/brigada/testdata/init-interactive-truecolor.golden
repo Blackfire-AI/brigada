@@ -158,14 +158,15 @@ dsh (experimental): init can't check sign-in.
     qwen-code edit files and run any command without asking
   [1mFiles[0m in this repository (brigada never commits them):
     [38;2;95;215;95mnew[0m        .brigada/project.yaml                        [38;2;138;143;152mthe settings above[0m
-    [38;2;95;215;95mnew[0m        .brigada/instructions/foreman.md             [38;2;138;143;152mdefault foreman
-                                                            instructions[0m
-    [38;2;95;215;95mnew[0m        .brigada/instructions/plan_review.md         [38;2;138;143;152mdefault plan_review
-                                                            instructions[0m
-    [38;2;95;215;95mnew[0m        .brigada/instructions/worker.md              [38;2;138;143;152mdefault worker
-                                                            instructions[0m
-    [38;2;95;215;95mnew[0m        .brigada/instructions/reviewer.md            [38;2;138;143;152mdefault reviewer
-                                                            instructions[0m
+    [38;2;95;215;95mnew[0m        .brigada/instructions/foreman.md             [38;2;138;143;152mrules for foreman
+                                                            (on base: default)[0m
+    [38;2;95;215;95mnew[0m        .brigada/instructions/plan_review.md         [38;2;138;143;152mrules for
+                                                            plan_review (on
+                                                            base: default)[0m
+    [38;2;95;215;95mnew[0m        .brigada/instructions/worker.md              [38;2;138;143;152mrules for worker
+                                                            (on base: default)[0m
+    [38;2;95;215;95mnew[0m        .brigada/instructions/reviewer.md            [38;2;138;143;152mrules for reviewer
+                                                            (on base: default)[0m
     [38;2;95;215;95mnew[0m        .brigada/skills/bugfix/SKILL.md              [38;2;138;143;152mdefault skill
                                                             bugfix[0m
     [38;2;95;215;95mnew[0m        .brigada/skills/cli-flag/SKILL.md            [38;2;138;143;152mdefault skill

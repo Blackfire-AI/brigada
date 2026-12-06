@@ -356,14 +356,58 @@ func sortSkills(s []Skill) {
 	slices.SortFunc(s, func(a, b Skill) int { return strings.Compare(a.Name, b.Name) })
 }
 
-// RoleSnapshot is a role text as a task recorded it: the text and its
-// provenance — source, settings version, digest and size.
+// RoleSnapshot is a role text as a task recorded it: the project's
+// rules and their provenance — source, settings version, digest and
+// size — and, for a role on instructions_base: default, the base the
+// rules follow with its defaults version and digest (§5.9 'Versioning').
 type RoleSnapshot struct {
 	Text    string `json:"text,omitempty"`
 	Source  string `json:"source,omitempty"`
 	Version string `json:"version,omitempty"`
 	Digest  string `json:"digest,omitempty"`
 	Bytes   int    `json:"bytes"`
+	// Base is the base the task resolved at creation; nil for a role on
+	// none and for every task that predates the base.
+	Base *RoleBase `json:"base,omitempty"`
+}
+
+// Effective is the role's effective text as the task recorded it: the
+// recorded base followed by the rules, or the rules alone with no base.
+func (rs RoleSnapshot) Effective() string {
+	return EffectiveRoleText(rs.Base, rs.Text)
+}
+
+// baseMeta is the provenance a task records beside a base it copied
+// (tasks.instructions_base_meta, tasks.reviewer_instructions_base_meta).
+type baseMeta struct {
+	Version string `json:"version"`
+	Digest  string `json:"digest"`
+	Bytes   int    `json:"bytes"`
+}
+
+// encodeBase is a recorded base's text and meta columns: both empty for
+// none.
+func encodeBase(b *RoleBase) (string, string, error) {
+	if b == nil {
+		return "", "", nil
+	}
+	m, err := json.Marshal(baseMeta{Version: b.Version, Digest: b.Digest, Bytes: b.Bytes})
+	if err != nil {
+		return "", "", err
+	}
+	return b.Text, string(m), nil
+}
+
+// parseBase reads a recorded base back; nil when the meta is empty.
+func parseBase(text, raw string) (*RoleBase, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var m baseMeta
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil, err
+	}
+	return &RoleBase{Text: text, Version: m.Version, Digest: m.Digest, Bytes: m.Bytes}, nil
 }
 
 // roleTextMeta is the provenance a task records beside a role text it
@@ -406,6 +450,8 @@ type TaskInstructions struct {
 // WorkerBytes is what the worker prompt carries of instructions plus
 // skills: the worker text and every skill not meant for the reviewer
 // alone.
+// A recorded base is not counted: the per-prompt bounds count the
+// project's texts only, and the base rides on top of them (§5.9 'Bounds').
 func (ti TaskInstructions) WorkerBytes() int {
 	n := len(ti.Worker.Text)
 	for _, s := range ti.Skills {
@@ -419,6 +465,7 @@ func (ti TaskInstructions) WorkerBytes() int {
 // ReviewerBytes is what the reviewer prompt carries of instructions plus
 // skills: the reviewer text, the worker text as the convention the
 // author followed, and every skill not meant for the worker alone.
+// The bases are not counted, as for WorkerBytes.
 func (ti TaskInstructions) ReviewerBytes() int {
 	n := len(ti.Reviewer.Text) + len(ti.Worker.Text)
 	for _, s := range ti.Skills {
@@ -482,6 +529,15 @@ func resolveTaskInstructionsTx(tx *sql.Tx, project int64, task string, skillName
 		return TaskInstructions{}, err
 	}
 	out.Worker, out.Reviewer = snapshotOf(worker), snapshotOf(reviewer)
+	// The base is resolved once, here, from the running binary (§5.9
+	// 'Versioning'); the per-prompt bounds below count the project's
+	// texts only, and the bases ride on top of them.
+	if out.Worker.Base, err = roleBaseTx(tx, project, RoleWorker); err != nil {
+		return TaskInstructions{}, err
+	}
+	if out.Reviewer.Base, err = roleBaseTx(tx, project, RoleReviewer); err != nil {
+		return TaskInstructions{}, err
+	}
 	if n := out.WorkerBytes(); n > MaxWorkerPromptBytes {
 		return TaskInstructions{}, fmt.Errorf("%w: task %q: the worker prompt's instructions and skills are %d bytes, over the %d byte limit; pick fewer or shorter skills (nothing is truncated)",
 			ErrTaskInstructions, task, n, MaxWorkerPromptBytes)
@@ -522,6 +578,14 @@ func recordTaskInstructionsTx(tx *sql.Tx, taskID int64, ti TaskInstructions, now
 	if err != nil {
 		return fmt.Errorf("encode the reviewer instructions of task %d: %w", taskID, err)
 	}
+	wBase, wBaseMeta, err := encodeBase(ti.Worker.Base)
+	if err != nil {
+		return fmt.Errorf("encode the worker base of task %d: %w", taskID, err)
+	}
+	rBase, rBaseMeta, err := encodeBase(ti.Reviewer.Base)
+	if err != nil {
+		return fmt.Errorf("encode the reviewer base of task %d: %w", taskID, err)
+	}
 	skills := ""
 	if len(ti.Skills) > 0 {
 		b, err := json.Marshal(ti.Skills)
@@ -531,8 +595,10 @@ func recordTaskInstructionsTx(tx *sql.Tx, taskID int64, ti TaskInstructions, now
 		skills = string(b)
 	}
 	if _, err := tx.Exec(`UPDATE tasks SET instructions = ?, instructions_meta = ?, reviewer_instructions = ?,
-		reviewer_instructions_meta = ?, skills = ?, skills_dir = ?, updated_at = ? WHERE id = ?`,
-		ti.Worker.Text, string(wm), ti.Reviewer.Text, string(rm), skills, ti.SkillsDir, fmtTime(now), taskID); err != nil {
+		reviewer_instructions_meta = ?, instructions_base = ?, instructions_base_meta = ?,
+		reviewer_instructions_base = ?, reviewer_instructions_base_meta = ?, skills = ?, skills_dir = ?, updated_at = ? WHERE id = ?`,
+		ti.Worker.Text, string(wm), ti.Reviewer.Text, string(rm), wBase, wBaseMeta, rBase, rBaseMeta,
+		skills, ti.SkillsDir, fmtTime(now), taskID); err != nil {
 		return fmt.Errorf("record the instructions of task %d: %w", taskID, err)
 	}
 	return nil
@@ -558,6 +624,34 @@ type promptMeta struct {
 	// Skills holds the digests of the skills the prompt carried, in
 	// the order it carried them.
 	Skills []string `json:"skills,omitempty"`
+	// InstructionsBase and ReviewerBase are the digests of the bases
+	// (§5.9 'Two layers') the prompt carried before the texts above, and
+	// BaseVersion the defaults version they came from; empty for a role
+	// on base: none. A retro's prompts carry no role text, and their
+	// BaseVersion names the version of the base references (§14.2).
+	InstructionsBase string `json:"instructions_base,omitempty"`
+	ReviewerBase     string `json:"reviewer_base,omitempty"`
+	BaseVersion      string `json:"base_version,omitempty"`
+}
+
+// withBases records the bases a prompt carried (§5.9 'Versioning'): the
+// base of the role whose digest is Instructions, and the reviewer's.
+func (m promptMeta) withBases(instructions, reviewer *RoleBase) promptMeta {
+	if instructions != nil && instructions.Text != "" {
+		m.InstructionsBase, m.BaseVersion = instructions.Digest, instructions.Version
+	}
+	if reviewer != nil && reviewer.Text != "" {
+		m.ReviewerBase, m.BaseVersion = reviewer.Digest, reviewer.Version
+	}
+	return m
+}
+
+// baseText is a resolved base's text, "" for a role on none.
+func baseText(b *RoleBase) string {
+	if b == nil {
+		return ""
+	}
+	return b.Text
 }
 
 // marshalPromptMeta encodes a prompt's meta for the job's column; "" is
@@ -574,7 +668,7 @@ func marshalPromptMeta(m promptMeta) string {
 // workerGuidance: the worker template's version, the worker text's
 // digest and the worker-audience skills' digests in order.
 func workerPromptMeta(ti TaskInstructions) promptMeta {
-	m := promptMeta{Template: prompt.WorkerTemplateVersion, Instructions: ti.Worker.Digest}
+	m := promptMeta{Template: prompt.WorkerTemplateVersion, Instructions: ti.Worker.Digest}.withBases(ti.Worker.Base, nil)
 	for _, s := range ti.Skills {
 		if s.For != SkillForReviewer {
 			m.Skills = append(m.Skills, s.Digest)
@@ -587,7 +681,7 @@ func workerPromptMeta(ti TaskInstructions) promptMeta {
 // by reviewerGuidance: the review template's version, the digests of
 // both role texts and the reviewer-audience skills' digests in order.
 func reviewerPromptMeta(ti TaskInstructions) promptMeta {
-	m := promptMeta{Template: prompt.ReviewTemplateVersion, Instructions: ti.Worker.Digest, Reviewer: ti.Reviewer.Digest}
+	m := promptMeta{Template: prompt.ReviewTemplateVersion, Instructions: ti.Worker.Digest, Reviewer: ti.Reviewer.Digest}.withBases(ti.Worker.Base, ti.Reviewer.Base)
 	for _, s := range ti.Skills {
 		if s.For != SkillForWorker {
 			m.Skills = append(m.Skills, s.Digest)
@@ -597,10 +691,11 @@ func reviewerPromptMeta(ti TaskInstructions) promptMeta {
 }
 
 // workerGuidance turns a recorded snapshot into the options a worker
-// prompt takes (§5.10): the worker text and the skills not for the
-// reviewer alone, in the order recorded.
+// prompt takes (§5.10): the worker's recorded base and text (§5.9) and
+// the skills not for the reviewer alone, in the order recorded.
 func workerGuidance(ti TaskInstructions) []prompt.Option {
-	return []prompt.Option{prompt.WithInstructions(ti.Worker.Text), prompt.WithSkills(workerPromptSkills(ti))}
+	return []prompt.Option{prompt.WithWorkerDefault(baseText(ti.Worker.Base)), prompt.WithInstructions(ti.Worker.Text),
+		prompt.WithSkills(workerPromptSkills(ti))}
 }
 
 // reviewerGuidance turns a recorded snapshot into the options a review
@@ -608,8 +703,9 @@ func workerGuidance(ti TaskInstructions) []prompt.Option {
 // convention the author followed, and the skills not for the worker
 // alone.
 func reviewerGuidance(ti TaskInstructions) []prompt.Option {
-	return []prompt.Option{prompt.WithInstructions(ti.Worker.Text),
-		prompt.WithReviewerInstructions(ti.Reviewer.Text), prompt.WithSkills(reviewerPromptSkills(ti))}
+	return []prompt.Option{prompt.WithWorkerDefault(baseText(ti.Worker.Base)), prompt.WithInstructions(ti.Worker.Text),
+		prompt.WithReviewerDefault(baseText(ti.Reviewer.Base)), prompt.WithReviewerInstructions(ti.Reviewer.Text),
+		prompt.WithSkills(reviewerPromptSkills(ti))}
 }
 
 // workerPromptSkills preserves the audience for prompt filtering.
@@ -682,10 +778,10 @@ func taskWorkerGuidanceTx(tx *sql.Tx, taskID int64) ([]prompt.Option, string, er
 	}
 	// A retro's prompts carry its evidence and no role text or skill
 	// (§14.2); the note rides them as any worker prompt's.
-	if retro, ok, err := retroGuidanceTx(tx, taskID); err != nil {
+	if retro, baseVersion, ok, err := retroGuidanceTx(tx, taskID); err != nil {
 		return nil, "", err
 	} else if ok {
-		return append(retro, prompt.WithTaskNote(note)), marshalPromptMeta(promptMeta{Template: prompt.RetroWorkerTemplateVersion}), nil
+		return append(retro, prompt.WithTaskNote(note)), marshalPromptMeta(promptMeta{Template: prompt.RetroWorkerTemplateVersion, BaseVersion: baseVersion}), nil
 	}
 	return append(workerGuidance(ti), prompt.WithSkillsDir(dir), prompt.WithTaskNote(note)), marshalPromptMeta(workerPromptMeta(ti)), nil
 }
@@ -703,10 +799,10 @@ func taskReviewerGuidanceTx(tx *sql.Tx, taskID int64) ([]prompt.Option, string, 
 	if err != nil {
 		return nil, "", err
 	}
-	if retro, ok, err := retroGuidanceTx(tx, taskID); err != nil {
+	if retro, baseVersion, ok, err := retroGuidanceTx(tx, taskID); err != nil {
 		return nil, "", err
 	} else if ok {
-		return retro, marshalPromptMeta(promptMeta{Template: prompt.RetroReviewTemplateVersion}), nil
+		return retro, marshalPromptMeta(promptMeta{Template: prompt.RetroReviewTemplateVersion, BaseVersion: baseVersion}), nil
 	}
 	return append(reviewerGuidance(ti), prompt.WithSkillsDir(dir)), marshalPromptMeta(reviewerPromptMeta(ti)), nil
 }
@@ -750,9 +846,10 @@ func taskStartedTx(tx *sql.Tx, taskID int64) (bool, error) {
 // provenance, whose settings version is the import hash, an explicitly
 // empty reviewer text and no skills.
 func taskSnapshotTx(tx *sql.Tx, taskID int64) (TaskInstructions, error) {
-	var wText, wMeta, rText, rMeta, skills string
-	if err := tx.QueryRow(`SELECT instructions, instructions_meta, reviewer_instructions, reviewer_instructions_meta, skills
-		FROM tasks WHERE id = ?`, taskID).Scan(&wText, &wMeta, &rText, &rMeta, &skills); err != nil {
+	var wText, wMeta, rText, rMeta, wBase, wBaseMeta, rBase, rBaseMeta, skills string
+	if err := tx.QueryRow(`SELECT instructions, instructions_meta, reviewer_instructions, reviewer_instructions_meta,
+		instructions_base, instructions_base_meta, reviewer_instructions_base, reviewer_instructions_base_meta, skills
+		FROM tasks WHERE id = ?`, taskID).Scan(&wText, &wMeta, &rText, &rMeta, &wBase, &wBaseMeta, &rBase, &rBaseMeta, &skills); err != nil {
 		return TaskInstructions{}, fmt.Errorf("read the instructions of task %d: %w", taskID, err)
 	}
 	var out TaskInstructions
@@ -762,6 +859,12 @@ func taskSnapshotTx(tx *sql.Tx, taskID int64) (TaskInstructions, error) {
 	}
 	if out.Reviewer, err = parseRoleSnapshot(rText, rMeta); err != nil {
 		return TaskInstructions{}, fmt.Errorf("parse the reviewer instructions of task %d: %w", taskID, err)
+	}
+	if out.Worker.Base, err = parseBase(wBase, wBaseMeta); err != nil {
+		return TaskInstructions{}, fmt.Errorf("parse the worker base of task %d: %w", taskID, err)
+	}
+	if out.Reviewer.Base, err = parseBase(rBase, rBaseMeta); err != nil {
+		return TaskInstructions{}, fmt.Errorf("parse the reviewer base of task %d: %w", taskID, err)
 	}
 	if skills != "" {
 		if err := json.Unmarshal([]byte(skills), &out.Skills); err != nil {

@@ -90,6 +90,16 @@ type guidanceTarget struct {
 	what  string
 	// name is the role or skill name the commands take.
 	name string
+	// rules marks a role on base: default: its file holds the project's
+	// rules only, and text is the generated rules-only text (§5.9).
+	rules bool
+}
+
+// rulesFileText is the text init generates for a role on base: default
+// (§5.9, §13.1 step 7): a short comment saying the file holds the project's
+// rules, added after brigada's default for the role.
+func rulesFileText(role string) string {
+	return "<!-- This file holds the project's rules for the " + role + ", added after brigada's default for it. `brigada instructions show " + role + "` prints the effective text. -->\n"
 }
 
 // guidanceTargets lists the files init generates for cfg: the role files
@@ -102,6 +112,10 @@ func guidanceTargets(cfg engine.ProjectConfig) ([]guidanceTarget, error) {
 	for _, role := range engine.RoleKeys {
 		rel, ok := cfg.RoleFiles[role]
 		if !ok {
+			continue
+		}
+		if cfg.InstructionsBase[role] == engine.InstructionsBaseDefault {
+			out = append(out, guidanceTarget{rel: rel, text: rulesFileText(role), what: "rules for " + role + " (on base: default)", name: role, rules: true})
 			continue
 		}
 		text, err := defaults.LiveRoleText(role)
@@ -161,6 +175,11 @@ func planGuidance(root string, cfg engine.ProjectConfig) []wireFile {
 		f := planSteps(root, []wireStep{{t.rel, func(old []byte, exists bool) ([]byte, string, error) {
 			if !exists {
 				return []byte(want), "created", nil
+			}
+			if t.rules {
+				// A rerun leaves a rules file alone: a new default reaches
+				// the role through the base (§5.9).
+				return old, "unchanged", nil
 			}
 			version, digest, body, generated := splitGenerated(string(old), t.skill)
 			switch {
@@ -237,4 +256,15 @@ func readOrNil(path string) []byte {
 		return nil
 	}
 	return b
+}
+
+// roleFilesOnDisk reports whether any role file at its default path exists:
+// a project that has one is not new, whatever its project.yaml says.
+func roleFilesOnDisk(root string) bool {
+	for _, role := range engine.RoleKeys {
+		if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(engine.DefaultRoleFile(role)))); err == nil {
+			return true
+		}
+	}
+	return false
 }

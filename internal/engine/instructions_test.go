@@ -253,6 +253,26 @@ func TestStatusRoleProvenance(t *testing.T) {
 	if r := roles[RoleReviewer]; r.State != RoleStateNotConfigured || r.Digest != "" || r.Bytes != 0 || r.GeneratedFrom != "" || r.Edited != nil {
 		t.Errorf("no row: %+v, want only the state", r)
 	}
+	// Convert names the roles `brigada instructions convert` applies to:
+	// generated text on base none, never a not-configured role.
+	for _, role := range []string{RoleForeman, RolePlanReview, RoleWorker} {
+		if !roles[role].Convert {
+			t.Errorf("%s on none, generated: %+v, want Convert", role, roles[role])
+		}
+	}
+	if roles[RoleReviewer].Convert {
+		t.Errorf("not configured reviewer has Convert: %+v", roles[RoleReviewer])
+	}
+	e.setBaseAll(InstructionsBaseDefault)
+	if st, err = e.eng.Status(e.ctx, e.project); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range st.RoleInstructions {
+		if r.Convert {
+			t.Errorf("%s on base default has Convert: %+v", r.Role, r)
+		}
+	}
+	e.setBaseAll(InstructionsBaseNone)
 	e.setRole(RoleReviewer, "")
 	if st, err = e.eng.Status(e.ctx, e.project); err != nil {
 		t.Fatal(err)
@@ -318,6 +338,8 @@ func TestStatusRoleGuidance(t *testing.T) {
 	}
 }
 
+// TestStatusRetroGuidanceMissing: with retros on, a foreman text on base:
+// none with no retro-offer guidance warns; on base: default it never does.
 func TestStatusRetroGuidanceMissing(t *testing.T) {
 	e := newEnv(t)
 	get := func(role string) StatusRoleInstructions {
@@ -355,5 +377,16 @@ func TestStatusRetroGuidanceMissing(t *testing.T) {
 	e.setRole(RoleForeman, def)
 	if get(RoleForeman).RetroGuidanceMissing {
 		t.Error("default foreman text warns")
+	}
+	// The warning is for base: none alone (§14.5): on default the base
+	// carries the guidance, and the rules hold only what the project adds.
+	e.setRole(RoleForeman, "an old foreman text")
+	e.setBaseAll(InstructionsBaseDefault)
+	if r := get(RoleForeman); r.RetroGuidanceMissing || r.Base != InstructionsBaseDefault {
+		t.Errorf("foreman rules on base default = %+v, want no warning", r)
+	}
+	e.setBaseAll(InstructionsBaseNone)
+	if !get(RoleForeman).RetroGuidanceMissing {
+		t.Error("foreman text without retro_offered on base none does not warn")
 	}
 }
