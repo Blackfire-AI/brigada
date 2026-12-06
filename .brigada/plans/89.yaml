@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 89
-title: "Flaky TestJobWaitingForTheMirrorKeepsItsLease on slow macOS runners"
+title: "Retro: offered tasks 7, 4, 8, 14, 15, 44, 19, 30-33, 35"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-10-30T06:16:49.768225Z
-updated: 2026-10-30T06:25:03.114694Z
+state: reviewing
+created: 2026-12-06T13:42:00.559831253Z
+updated: 2026-12-06T13:42:00.559831253Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,15 +19,21 @@ updated: 2026-10-30T06:25:03.114694Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 294
-    name: "lease_test_margin"
-    title: "Make TestJobWaitingForTheMirrorKeepsItsLease independent of runner speed"
+  - id: 541
+    name: ""
+    title: "Retro on the offered tasks (landing failures, discoveries, placement chain)"
     class: "implement"
     deps: []
     base: ""
-    effort: low
-    state: done
-    branch: "brigada/task-294"
+    effort: medium
+    retro: true
+    state: pending
+    branch: ""
     rounds: 0
