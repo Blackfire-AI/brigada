@@ -34,6 +34,6 @@ tasks:
     base: ""
     effort: medium
     retro: true
-    state: running
+    state: reviewing
     branch: "brigada/task-541"
     rounds: 1
