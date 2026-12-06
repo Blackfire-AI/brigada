@@ -302,7 +302,7 @@ func TestLandBatchRetroPathCheck(t *testing.T) {
 	b.RetroFiles = listed
 	c := batchMember(t, remote, 3, "main", nil, map[string]string{engine.ProjectConfigPath: "schema: 1\n"})
 	c.RetroFiles = listed
-	d := batchMember(t, remote, 4, "main", nil, map[string]string{"AGENTS.md": "rules\n", "kit/skills/y/SKILL.md": "y\n"})
+	d := batchMember(t, remote, 4, "main", nil, map[string]string{"AGENTS.md": "rules\n", "kit/skills/y/SKILL.md": "---\nname: y\ndescription: why it fails\n---\nreproduce first\n"})
 	d.RetroFiles = listed
 	members := []engine.LandMember{a, b, c, d}
 	r, dir := batchRun(t, remote, engine.GateAuto, "", members...)
@@ -343,7 +343,6 @@ func TestLandBatchRetroTexts(t *testing.T) {
 	b := batchMember(t, remote, 2, "main", nil, map[string]string{
 		"AGENTS.md":             "<!-- brigada: version=1 digest=abc -->\nrules\n",
 		"kit/skills/y/SKILL.md": skill,
-		"kit/skills/z/SKILL.md": "no frontmatter\n",
 	})
 	b.RetroFiles = listed
 	members := []engine.LandMember{a, b}
@@ -361,8 +360,8 @@ func TestLandBatchRetroTexts(t *testing.T) {
 	for _, x := range settled[2].Record.RetroTexts {
 		byPath[x.Path] = x
 	}
-	if len(byPath) != 3 {
-		t.Fatalf("retro texts = %+v, want the three changed files", settled[2].Record.RetroTexts)
+	if len(byPath) != 2 {
+		t.Fatalf("retro texts = %+v, want the two changed files", settled[2].Record.RetroTexts)
 	}
 	if x := byPath["AGENTS.md"]; x.Text != "rules\n" || x.Skill != nil || x.Error != "" {
 		t.Errorf("the role file = %+v, want its text without the header", x)
@@ -376,7 +375,57 @@ func TestLandBatchRetroTexts(t *testing.T) {
 		x.Skill.Text != want || x.Skill.TreeDigest != tree || x.Skill.Digest == "" {
 		t.Errorf("the skill = %+v (%+v), want it as an import sends it", x, x.Skill)
 	}
-	if x := byPath["kit/skills/z/SKILL.md"]; x.Skill != nil || !strings.Contains(x.Error, "frontmatter") {
-		t.Errorf("the unreadable skill = %+v, want the import's refusal", x)
+}
+
+// TestLandBatchRetroTextCheck: a retro's text that fits its bound on its
+// base but goes over it once squashed onto a target that moved is refused
+// at the landing (§14.3): the member parks with the file and the reason
+// named, the target head is unchanged and nothing of it lands. A retro
+// whose text stays within the bound still lands.
+func TestLandBatchRetroTextCheck(t *testing.T) {
+	t.Parallel()
+	remote := newRemote(t)
+	const foreman = ".brigada/instructions/foreman.md"
+	listed := []string{foreman}
+	lines := func(n int) string { return strings.Repeat(strings.Repeat("x", 99)+"\n", n) }
+	push := func(content string) {
+		scratch := t.TempDir()
+		git(t, "", "clone", "-q", "--branch", "main", remote, scratch)
+		if err := os.MkdirAll(filepath.Join(scratch, filepath.Dir(foreman)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(scratch, foreman), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git(t, scratch, "add", "-A")
+		git(t, scratch, "-c", "user.name=other", "-c", "user.email=other@brigada.invalid", "commit", "-qm", "foreman text")
+		git(t, scratch, "push", "-q", "origin", "main")
+	}
+	base := "top\n" + lines(40) + "bottom\n"
+	push(base)
+	a := batchMember(t, remote, 1, "main", nil, map[string]string{foreman: base + lines(30)})
+	a.RetroFiles = listed
+	b := batchMember(t, remote, 2, "main", nil, map[string]string{"b.txt": "b\n"})
+	if len(base)+len(lines(30)) > 8192 || len(base)+len(lines(30))+len(lines(30)) <= 8192 {
+		t.Fatalf("the sizes no longer straddle the bound")
+	}
+	push("top\n" + lines(30) + strings.TrimPrefix(base, "top\n"))
+	moved := remoteBranchCommit(t, remote, "main")
+	members := []engine.LandMember{a, b}
+	r, dir := batchRun(t, remote, engine.GateAuto, "", members...)
+
+	settled, errMsg, _ := batchLoop(r, dir)
+	if errMsg != "" {
+		t.Fatalf("the batch stopped: %s", errMsg)
+	}
+	wantOutcomes(t, settled, members, "1:parked", "2:landed")
+	if why := settled[1].Reason; !strings.Contains(why, "text check") || !strings.Contains(why, foreman) || !strings.Contains(why, "byte") {
+		t.Errorf("task 1's reason = %q, want the text check naming %s and the bound", why, foreman)
+	}
+	if got := parentOf(t, remote, settled[2].Record.Commit); got != moved {
+		t.Errorf("task 2 sits on %s, want the moved head %s: the parked retro left nothing", got, moved)
+	}
+	if settled[1].Record != nil {
+		t.Errorf("the parked retro has a record %+v, want none", settled[1].Record)
 	}
 }

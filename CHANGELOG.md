@@ -20,6 +20,10 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `status` warns, under each foreman row, when retros are on (`retro_min_tasks` above 0) and the foreman's text has no retro-offer guidance, so a text that predates retro offers is found; the warning names `brigada instructions diff foreman` and `brigada init --take-default foreman` (#303). It applies only to a foreman on `instructions_base: none`: on `default` the shipped default carries the guidance (#310).
 - A retro sees the base (experimental): for each role it may edit on `instructions_base: default`, its work, fix and review prompts carry brigada's shipped default for that role as read-only reference, after the evidence in its own `<retro-base>` delimiters (neutralized like the others), at most 32768 bytes on top of the evidence, so a rule it writes neither repeats nor contradicts the default. A retro edits the project's rules files only, never the base or `instructions_base`. The retro work and review templates move to versions 3 and 2. This completes the base layer (#310).
 
+### Fixed
+
+- A retro's texts are validated at the landing: the land job runs the work job's text checks (byte bounds, UTF-8, no NUL, skill frontmatter) on the squashed commit as well as the path check, so a retro whose texts fit on its base can no longer land over a bound on a moved target; the member parks with the file and the reason named (#309).
+
 ## [1.7.0] - 2026-12-04
 
 Adds the retro: with `retro_min_tasks` set, brigada offers the foreman a retro once enough troubled tasks have settled, and a landed retro changes the project's role files and skills. It is experimental and off by default. Four store migrations (0096 to 0099): once a 1.7.0 engine has opened the store, an older binary refuses it. Update the runners with the engine and restart both after you upgrade.
