@@ -61,6 +61,11 @@ type PlanTask struct {
 	// its worker (§6.1), each one of ToolGrantAllowlist; nil or empty =
 	// none.
 	ToolGrants []string
+	// Closes and Refs are the issue numbers the task's work finishes and
+	// does part of (§6.1): positive integers, none in both lists, at most
+	// 10 in the two together; nil or empty = none.
+	Closes []int64
+	Refs   []int64
 	// Retro marks the task a retro (§14.1): CreatePlan takes it only as
 	// the one task of a plan answering the project's open retro offer,
 	// binds it to that offer and moves the retro cursor; AmendPlan never
@@ -291,6 +296,9 @@ func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []P
 			return CreatePlanResult{}, fmt.Errorf("task %d %q: %w", i+1, t.Name, err)
 		}
 		tasks[i].ToolGrants = grants // stored, held and leased in the narrow form
+		if err := validateIssueLines(t.Closes, t.Refs); err != nil {
+			return CreatePlanResult{}, fmt.Errorf("task %d %q: %w", i+1, t.Name, err)
+		}
 		if t.Spec == "" {
 			return CreatePlanResult{}, fmt.Errorf("task %d: spec is required: the worker's task, verbatim (§1.4)", i+1)
 		}
@@ -426,9 +434,9 @@ func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []P
 			taskTitle = taskTitleOf(t.Spec)
 		}
 		state := taskPending
-		r, err := tx.Exec(`INSERT INTO tasks (plan_id, name, title, spec, check_cmd, class, state, base_ref, caps, setup, extra_repos, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, retro, created_at, updated_at)
-			VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			planID, t.Name, taskTitle, t.Spec, t.Check, class, state, baseRef, taskCapsJSON(t.Caps), setupRec, extraRecs[i], taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), t.Retro, nowStr, nowStr)
+		r, err := tx.Exec(`INSERT INTO tasks (plan_id, name, title, spec, check_cmd, class, state, base_ref, caps, setup, extra_repos, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, closes, refs, retro, created_at, updated_at)
+			VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			planID, t.Name, taskTitle, t.Spec, t.Check, class, state, baseRef, taskCapsJSON(t.Caps), setupRec, extraRecs[i], taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), issueLinesJSON(t.Closes), issueLinesJSON(t.Refs), t.Retro, nowStr, nowStr)
 		if err != nil {
 			return CreatePlanResult{}, fmt.Errorf("create the task: %w", err)
 		}

@@ -377,6 +377,12 @@ func refuseRetroPlanTx(tx *sql.Tx, project int64, tasks []PlanTask) error {
 	if len(t.ToolGrants) > 0 {
 		named = append(named, "tool grants")
 	}
+	if len(t.Closes) > 0 {
+		named = append(named, "closes")
+	}
+	if len(t.Refs) > 0 {
+		named = append(named, "refs")
+	}
 	if len(named) > 0 {
 		return fmt.Errorf("the retro task names %s: a retro takes none — its check is the project's default_check, and the engine lists the files it may change (§14.1, §14.3)", strings.Join(named, ", "))
 	}

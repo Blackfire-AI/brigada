@@ -209,6 +209,9 @@ func (e *Engine) applyPlanFileTx(tx *sql.Tx, project int64, repo, defaultBranch 
 		if _, err := validateToolGrants(t.ToolGrants); err != nil {
 			return skip("task %d: %v", t.ID, err)
 		}
+		if err := validateIssueLines(t.Closes, t.Refs); err != nil {
+			return skip("task %d: %v", t.ID, err)
+		}
 		for _, d := range t.Deps {
 			if id, ok := ids[d]; !ok || id == t.ID {
 				return skip("task %d depends on %q, which is no other task of the plan", t.ID, d)
@@ -255,12 +258,12 @@ func (e *Engine) applyPlanFileTx(tx *sql.Tx, project int64, repo, defaultBranch 
 		if known {
 			// The store's retro mark stands: a file never unmarks a
 			// retro the snapshot holds (§14.1).
-			_, err = tx.Exec("UPDATE tasks SET name = ?, title = ?, class = ?, state = ?, branch = NULLIF(?, ''), tier = ?, effective_tier = ?, effort = ?, effective_effort = ?, review_tier = ?, review_effort = ?, caps = ?, wait_landed = ?, tool_grants = ?, retro = MAX(retro, ?), updated_at = ? WHERE id = ?",
-				t.Name, t.Title, t.Class, state, t.Branch, taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, taskCapsJSON(t.Caps), t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), t.Retro, fmtTime(p.Updated), t.ID)
+			_, err = tx.Exec("UPDATE tasks SET name = ?, title = ?, class = ?, state = ?, branch = NULLIF(?, ''), tier = ?, effective_tier = ?, effort = ?, effective_effort = ?, review_tier = ?, review_effort = ?, caps = ?, wait_landed = ?, tool_grants = ?, closes = ?, refs = ?, retro = MAX(retro, ?), updated_at = ? WHERE id = ?",
+				t.Name, t.Title, t.Class, state, t.Branch, taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, taskCapsJSON(t.Caps), t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), issueLinesJSON(t.Closes), issueLinesJSON(t.Refs), t.Retro, fmtTime(p.Updated), t.ID)
 		} else {
-			_, err = tx.Exec(`INSERT INTO tasks (id, plan_id, name, title, spec, check_cmd, class, state, base_ref, branch, caps, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, retro, created_at, updated_at)
-				VALUES (?, ?, ?, ?, '', NULL, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				t.ID, p.ID, t.Name, t.Title, t.Class, state, defaultBranch, t.Branch, taskCapsJSON(t.Caps), taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), t.Retro, fmtTime(p.Created), fmtTime(p.Updated))
+			_, err = tx.Exec(`INSERT INTO tasks (id, plan_id, name, title, spec, check_cmd, class, state, base_ref, branch, caps, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, closes, refs, retro, created_at, updated_at)
+				VALUES (?, ?, ?, ?, '', NULL, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				t.ID, p.ID, t.Name, t.Title, t.Class, state, defaultBranch, t.Branch, taskCapsJSON(t.Caps), taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), issueLinesJSON(t.Closes), issueLinesJSON(t.Refs), t.Retro, fmtTime(p.Created), fmtTime(p.Updated))
 			// A retro restored from its file alone lost its evidence
 			// (§14.1): without an approving review — any state short of
 			// done that has not settled — no fix round could be written

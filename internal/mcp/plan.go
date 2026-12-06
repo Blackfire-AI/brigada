@@ -49,6 +49,12 @@ type planTaskArg struct {
 	// grants its worker, each one of the allowlist; absent or empty =
 	// none.
 	ToolGrants []string `json:"tool_grants,omitempty"`
+	// Closes and Refs (§6.1) are the issue numbers the task's work
+	// finishes and does part of; absent or empty = none. A number that is
+	// not a positive integer, one in both lists, or more than 10 in the
+	// two together refuses the whole call, naming the field.
+	Closes []int64 `json:"closes,omitempty"`
+	Refs   []int64 `json:"refs,omitempty"`
 	// Retro marks the task a retro (§14.1): the one task of a plan
 	// answering the open retro offer; default false.
 	Retro bool `json:"retro,omitempty"`
@@ -104,7 +110,7 @@ func callPlanCreate(ctx context.Context, c *api.Client, args json.RawMessage) (s
 	a = a.canonical()
 	p := api.PlanCreate{Title: a.Title, Tasks: make([]api.PlanTask, len(a.Tasks))}
 	for i, t := range a.Tasks {
-		p.Tasks[i] = api.PlanTask{Title: t.Title, Name: t.Name, Deps: t.Deps, Base: t.Base, Continue: t.Continue, Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: extraRepos(t.ExtraRepos), Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Retro: t.Retro}
+		p.Tasks[i] = api.PlanTask{Title: t.Title, Name: t.Name, Deps: t.Deps, Base: t.Base, Continue: t.Continue, Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: extraRepos(t.ExtraRepos), Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs, Retro: t.Retro}
 	}
 	res, err := c.CreatePlan(ctx, p, idemKey("plan_create", a))
 	if err != nil {
@@ -261,6 +267,10 @@ type planRespecArg struct {
 	// ToolGrants (§6.1) replaces the task's tool grants; absent keeps
 	// them, [] clears them. No omitempty, so the two hash differently.
 	ToolGrants []string `json:"tool_grants"`
+	// Closes and Refs (§6.1) replace the task's issue numbers; absent
+	// keeps each list, [] clears it. No omitempty: [] must survive.
+	Closes []int64 `json:"closes"`
+	Refs   []int64 `json:"refs"`
 }
 
 type planAddArg struct {
@@ -286,6 +296,9 @@ type planAddArg struct {
 	WaitLanded bool `json:"wait_landed,omitempty"`
 	// ToolGrants as planTaskArg's.
 	ToolGrants []string `json:"tool_grants,omitempty"`
+	// Closes and Refs as planTaskArg's.
+	Closes []int64 `json:"closes,omitempty"`
+	Refs   []int64 `json:"refs,omitempty"`
 }
 
 type planRetierArg struct {
@@ -335,7 +348,7 @@ func callPlanAmend(ctx context.Context, c *api.Client, args json.RawMessage) (st
 		am.Cancel = append(am.Cancel, api.PlanCancel{Task: string(c.Task), Reason: c.Reason})
 	}
 	for _, t := range a.Add {
-		am.Add = append(am.Add, api.PlanTask{Title: t.Title, Name: t.Name, Deps: refStrings(t.Deps), Base: string(t.Base), Continue: string(t.Continue), Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: extraRepos(t.ExtraRepos), Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants})
+		am.Add = append(am.Add, api.PlanTask{Title: t.Title, Name: t.Name, Deps: refStrings(t.Deps), Base: string(t.Base), Continue: string(t.Continue), Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: extraRepos(t.ExtraRepos), Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs})
 	}
 	for _, rt := range a.Retarget {
 		am.Retarget = append(am.Retarget, api.PlanRetarget{Task: string(rt.Task), Deps: refStrings(rt.Deps), Base: string(rt.Base), Continue: string(rt.Continue)})
@@ -344,7 +357,7 @@ func callPlanAmend(ctx context.Context, c *api.Client, args json.RawMessage) (st
 		am.Retier = append(am.Retier, api.PlanRetier{Task: string(rt.Task), Tier: rt.Tier, Effort: rt.Effort, ReviewTier: rt.ReviewTier, ReviewEffort: rt.ReviewEffort, Caps: rt.Caps, Skills: rt.Skills})
 	}
 	for _, rs := range a.Respec {
-		am.Respec = append(am.Respec, api.PlanRespec{Task: string(rs.Task), Spec: rs.Spec, Mode: rs.Mode, Skills: rs.Skills, ToolGrants: rs.ToolGrants})
+		am.Respec = append(am.Respec, api.PlanRespec{Task: string(rs.Task), Spec: rs.Spec, Mode: rs.Mode, Skills: rs.Skills, ToolGrants: rs.ToolGrants, Closes: rs.Closes, Refs: rs.Refs})
 	}
 	for _, n := range a.Note {
 		am.Note = append(am.Note, api.PlanNote{Task: string(n.Task), Note: n.Note})

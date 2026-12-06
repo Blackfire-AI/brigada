@@ -232,6 +232,36 @@ func TestToolGrantsLineRoundTripsAndStaysOptional(t *testing.T) {
 	}
 }
 
+// TestIssueLinesRoundTripAndStayOptional: closes and refs lines hold the
+// numbers in order, a task with none writes no line, and an empty or
+// non-integer list is a file the engine would never write (§6.4).
+func TestIssueLinesRoundTripAndStayOptional(t *testing.T) {
+	p := goldenPlan()
+	p.Tasks[0].Closes = []int64{3, 4}
+	p.Tasks[0].Refs = []int64{9}
+	data, err := Render(p)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if !strings.Contains(string(data), "    closes: [3, 4]\n    refs: [9]\n") {
+		t.Errorf("rendering lacks the closes and refs lines:\n%s", data)
+	}
+	back, err := Parse(data)
+	if err != nil || !reflect.DeepEqual(back.Tasks[0].Closes, p.Tasks[0].Closes) || !reflect.DeepEqual(back.Tasks[0].Refs, p.Tasks[0].Refs) {
+		t.Errorf("parsed closes/refs = %v/%v, %v; want %v/%v", back.Tasks[0].Closes, back.Tasks[0].Refs, err, p.Tasks[0].Closes, p.Tasks[0].Refs)
+	}
+	plain, err := Render(goldenPlan())
+	if err != nil || strings.Contains(string(plain), "closes:") || strings.Contains(string(plain), "refs:") {
+		t.Errorf("a plan with no issue lines renders a line (err %v):\n%s", err, plain)
+	}
+	for _, bad := range []string{"closes: []", `closes: ["3"]`} {
+		mangled := strings.Replace(string(data), "closes: [3, 4]", bad, 1)
+		if _, err := Parse([]byte(mangled)); err == nil {
+			t.Errorf("parse took %s", bad)
+		}
+	}
+}
+
 // TestWaitLandedLineStaysOptional: wait_landed is written only when true
 // (§6.4), so a plan with none renders no line and a file the writer
 // would not write — wait_landed: false — is refused.

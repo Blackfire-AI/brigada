@@ -514,6 +514,8 @@ func TestRetroPlanCreateRefusals(t *testing.T) {
 		{"skills", with(func(p *PlanTask) { p.Skills = []string{"go"} }), "skills"},
 		{"extra repositories", with(func(p *PlanTask) { p.ExtraRepos = []ExtraRepo{} }), "extra repositories"},
 		{"tool grants", with(func(p *PlanTask) { p.ToolGrants = []string{"Bash(git add:*)"} }), "tool grants"},
+		{"closes", with(func(p *PlanTask) { p.Closes = []int64{4} }), "closes"},
+		{"refs", with(func(p *PlanTask) { p.Refs = []int64{5} }), "refs"},
 	}
 	plans := e.int("SELECT COUNT(*) FROM plans")
 	for _, c := range cases {

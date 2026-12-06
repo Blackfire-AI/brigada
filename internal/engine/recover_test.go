@@ -186,6 +186,52 @@ func TestRecoverRebuildsPlanNewerThanSnapshotAndKeepsOlder(t *testing.T) {
 	}
 }
 
+// TestRecoverCarriesIssueLines: a recovered task keeps its closes and
+// refs, a task with none keeps '[]', the mirror reads them back out, and
+// a file whose lists break the rules is refused as plan creation refuses
+// it.
+func TestRecoverCarriesIssueLines(t *testing.T) {
+	t.Parallel()
+	r := newRecoverEnv(t)
+	stored := time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC)
+	r.pushFile(planfile.Plan{
+		ID: 70, Title: "lines", State: "active",
+		Created: stored.Add(time.Hour), Updated: stored.Add(2 * time.Hour),
+		Tasks: []planfile.Task{
+			{ID: 701, Name: "a", Title: "a", Class: "implement", State: "ready", Closes: []int64{3, 4}, Refs: []int64{9}},
+			{ID: 702, Name: "b", Title: "b", Class: "implement", State: "ready"},
+		},
+	})
+	r.recoverPlans()
+	if got := r.str("SELECT closes || refs FROM tasks WHERE id = 701"); got != "[3,4][9]" {
+		t.Errorf("recovered closes/refs = %q, want [3,4][9]", got)
+	}
+	if got := r.str("SELECT closes || refs FROM tasks WHERE id = 702"); got != "[][]" {
+		t.Errorf("a task with none recovered %q, want [][]", got)
+	}
+	snap := r.planSnapshot(70)
+	if a := taskByName(t, snap, "a"); !slices.Equal(a.Closes, []int64{3, 4}) || !slices.Equal(a.Refs, []int64{9}) {
+		t.Errorf("mirrored closes/refs = %v/%v", a.Closes, a.Refs)
+	}
+	if b := taskByName(t, snap, "b"); len(b.Closes) != 0 || len(b.Refs) != 0 {
+		t.Errorf("mirrored lines of a plain task = %v/%v", b.Closes, b.Refs)
+	}
+
+	r.pushFile(planfile.Plan{
+		ID: 71, Title: "bad lines", State: "active",
+		Created: stored.Add(time.Hour), Updated: stored.Add(2 * time.Hour),
+		Tasks: []planfile.Task{{ID: 711, Name: "x", Title: "x", Class: "implement", State: "ready", Closes: []int64{5}, Refs: []int64{5}}},
+	})
+	for _, p := range r.recoverPlans() {
+		if p.PlanID == 71 && p.Action == PlanRebuilt {
+			t.Errorf("a plan with a number in both lists was rebuilt: %+v", p)
+		}
+	}
+	if got := r.int("SELECT COUNT(*) FROM tasks WHERE id = 711"); got != 0 {
+		t.Errorf("the refused plan's task was written")
+	}
+}
+
 // TestRecoverCarriesToolGrants: a recovered task keeps its grants — a
 // legacy prefix pattern a file written before issue #277 holds loads and
 // is recorded as its narrow form — and one with none keeps the empty

@@ -1267,6 +1267,64 @@ func TestTaskToolGrantsMigrationKeepsTheRows(t *testing.T) {
 	}
 }
 
+// TestTaskIssueLinesMigrationKeepsTheRows builds the store carrying 0102
+// and opens it with this binary: tasks gains closes and refs, every old
+// row names no issue ('[]'), and the columns take the JSON arrays the
+// engine writes, never NULL.
+func TestTaskIssueLinesMigrationKeepsTheRows(t *testing.T) {
+	migs, err := allMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := 0
+	for _, m := range migs {
+		if m.name == "task_issue_lines" {
+			before = m.version - 1
+			break
+		}
+	}
+	if before != 102 {
+		t.Fatalf("task_issue_lines applies after version %d, want 102 (0102_role_import_header)", before)
+	}
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := sql.Open("sqlite", dsn(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range migs[:before] {
+		exec(t, db, m.sql)
+	}
+	exec(t, db, "PRAGMA user_version = "+strconv.Itoa(before))
+	project := insertProject(t, db)
+	plan := insertPlan(t, db, project)
+	task := insertTask(t, db, plan)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s := openStore(t, path)
+	cols := queryStrings(t, s.db, "SELECT name FROM pragma_table_info('tasks')")
+	for _, c := range []string{"closes", "refs"} {
+		if !slices.Contains(cols, c) {
+			t.Errorf("tasks after upgrade has no %s column: %v", c, cols)
+		}
+		if got := queryString(t, s.db, "SELECT "+c+" FROM tasks WHERE id = ?", task); got != "[]" {
+			t.Errorf("old task %s = %q, want '[]'", c, got)
+		}
+	}
+	if got := queryString(t, s.db, "SELECT state FROM tasks WHERE id = ?", task); got != "ready" {
+		t.Errorf("existing task state = %q, want ready untouched", got)
+	}
+	exec(t, s.db, "UPDATE tasks SET closes = '[3,4]', refs = '[9]' WHERE id = ?", task)
+	if got := queryString(t, s.db, "SELECT closes || refs FROM tasks WHERE id = ?", task); got != "[3,4][9]" {
+		t.Errorf("closes/refs = %q, want [3,4][9]", got)
+	}
+	for _, c := range []string{"closes", "refs"} {
+		if _, err := s.db.Exec("UPDATE tasks SET "+c+" = NULL WHERE id = ?", task); err == nil {
+			t.Errorf("%s took NULL, want the NOT NULL refusal", c)
+		}
+	}
+}
+
 // TestLandingSourceMigration pins what 0056_landing_source added (§7.1):
 // a landing record names how it was made — 'job' by default, 'trailer'
 // for one detected from the default branch — and no other word.

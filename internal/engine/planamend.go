@@ -75,6 +75,11 @@ type PlanRespec struct {
 	// ToolGrants replaces the task's tool grants (§6.1) — nil keeps
 	// them, a list (even empty) replaces them.
 	ToolGrants []string
+	// Closes and Refs replace the task's issue numbers (§6.1) — nil keeps
+	// each list, a list (even empty) replaces it. The lists are checked
+	// together as the task would hold them after the edit.
+	Closes []int64
+	Refs   []int64
 }
 
 // PlanNote sets the pending note of a task (§6.2): the words its next
@@ -207,6 +212,8 @@ type amendNode struct {
 	// grants are the task's tool grants (§6.1), which the approval rules
 	// judge (§6.3).
 	grants []string
+	// closes and refs are the task's issue numbers (§6.1).
+	closes, refs []int64
 }
 
 func (n amendNode) label() string {
@@ -308,6 +315,9 @@ func (e *Engine) amendPlanTx(tx *sql.Tx, project, plan int64, am PlanAmendment, 
 		}
 		t.ToolGrants = grants
 		am.Add[i].ToolGrants = grants // stored, held and leased in the narrow form
+		if err := validateIssueLines(t.Closes, t.Refs); err != nil {
+			return AmendPlanResult{}, fmt.Errorf("added task %d %q: %w", i+1, t.Name, err)
+		}
 		if t.Spec == "" {
 			return AmendPlanResult{}, fmt.Errorf("added task %d: spec is required: the worker's task, verbatim (§1.4)", i+1)
 		}
@@ -489,6 +499,7 @@ func (e *Engine) amendPlanTx(tx *sql.Tx, project, plan int64, am PlanAmendment, 
 	respecText := map[int]string{}
 	respecSkills := map[int][]string{}
 	respecGrants := map[int][]string{}
+	respecIssues := map[int]bool{}
 	for _, rs := range am.Respec {
 		i, err := resolve(rs.Task)
 		if err != nil {
@@ -519,6 +530,20 @@ func (e *Engine) amendPlanTx(tx *sql.Tx, project, plan int64, am PlanAmendment, 
 			return AmendPlanResult{}, fmt.Errorf("respec %s: %w", nodes[i].label(), err)
 		}
 		rs.ToolGrants = grants
+		if rs.Closes != nil || rs.Refs != nil {
+			closes, refs := nodes[i].closes, nodes[i].refs
+			if rs.Closes != nil {
+				closes = rs.Closes
+			}
+			if rs.Refs != nil {
+				refs = rs.Refs
+			}
+			if err := validateIssueLines(closes, refs); err != nil {
+				return AmendPlanResult{}, fmt.Errorf("respec %s: %w", nodes[i].label(), err)
+			}
+			nodes[i].closes, nodes[i].refs = closes, refs
+			respecIssues[i] = true
+		}
 		respecText[i] = rs.Spec
 		respecSkills[i] = rs.Skills
 		respecGrants[i] = rs.ToolGrants
@@ -844,6 +869,12 @@ func (e *Engine) amendPlanTx(tx *sql.Tx, project, plan int64, am PlanAmendment, 
 				return AmendPlanResult{}, fmt.Errorf("respec %s: %w", nodes[i].label(), err)
 			}
 		}
+		if respecIssues[i] {
+			if _, err := tx.Exec(`UPDATE tasks SET closes = ?, refs = ?, updated_at = ? WHERE id = ?`,
+				issueLinesJSON(nodes[i].closes), issueLinesJSON(nodes[i].refs), nowStr, nodes[i].id); err != nil {
+				return AmendPlanResult{}, fmt.Errorf("respec %s: %w", nodes[i].label(), err)
+			}
+		}
 		res.Respecced = append(res.Respecced, nodes[i].id)
 	}
 	for k, i := range noted {
@@ -862,9 +893,9 @@ func (e *Engine) amendPlanTx(tx *sql.Tx, project, plan int64, am PlanAmendment, 
 		if addedHold[k] != "" {
 			taskState = taskNeedsForeman
 		}
-		r, err := tx.Exec(`INSERT INTO tasks (plan_id, name, title, spec, check_cmd, class, state, base_ref, caps, setup, extra_repos, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, created_at, updated_at)
-			VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			plan, nodes[i].name, nodes[i].title, nodes[i].spec, nodes[i].check, nodes[i].class, taskState, baseRef, taskCapsJSON(am.Add[k].Caps), setupRec, nodes[i].extraRec, taskTier(am.Add[k].Tier), taskTier(am.Add[k].Tier), am.Add[k].Effort, am.Add[k].Effort, am.Add[k].ReviewTier, am.Add[k].ReviewEffort, am.Add[k].WaitLanded, taskToolGrantsJSON(am.Add[k].ToolGrants), nowStr, nowStr)
+		r, err := tx.Exec(`INSERT INTO tasks (plan_id, name, title, spec, check_cmd, class, state, base_ref, caps, setup, extra_repos, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, closes, refs, created_at, updated_at)
+			VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			plan, nodes[i].name, nodes[i].title, nodes[i].spec, nodes[i].check, nodes[i].class, taskState, baseRef, taskCapsJSON(am.Add[k].Caps), setupRec, nodes[i].extraRec, taskTier(am.Add[k].Tier), taskTier(am.Add[k].Tier), am.Add[k].Effort, am.Add[k].Effort, am.Add[k].ReviewTier, am.Add[k].ReviewEffort, am.Add[k].WaitLanded, taskToolGrantsJSON(am.Add[k].ToolGrants), issueLinesJSON(am.Add[k].Closes), issueLinesJSON(am.Add[k].Refs), nowStr, nowStr)
 		if err != nil {
 			return AmendPlanResult{}, fmt.Errorf("create the task: %w", err)
 		}
@@ -1088,7 +1119,7 @@ func joinIDs(ids []int64) string {
 // loadAmendNodesTx reads a plan's tasks, by id, with their dependencies
 // as indexes into the same list.
 func loadAmendNodesTx(tx *sql.Tx, plan int64) ([]amendNode, error) {
-	rows, err := tx.Query(`SELECT id, name, state, title, spec, COALESCE(check_cmd, ''), class, skip_approved, COALESCE(extra_repos, ''), wait_landed, tool_grants
+	rows, err := tx.Query(`SELECT id, name, state, title, spec, COALESCE(check_cmd, ''), class, skip_approved, COALESCE(extra_repos, ''), wait_landed, tool_grants, closes, refs
 		FROM tasks WHERE plan_id = ? ORDER BY id`, plan)
 	if err != nil {
 		return nil, fmt.Errorf("read the tasks of plan %d: %w", plan, err)
@@ -1096,8 +1127,8 @@ func loadAmendNodesTx(tx *sql.Tx, plan int64) ([]amendNode, error) {
 	var nodes []amendNode
 	for rows.Next() {
 		n := amendNode{base: -1, cont: -1}
-		var extraRec, grants string
-		if err := rows.Scan(&n.id, &n.name, &n.state, &n.title, &n.spec, &n.check, &n.class, &n.skipApproved, &extraRec, &n.waitLanded, &grants); err != nil {
+		var extraRec, grants, closes, refs string
+		if err := rows.Scan(&n.id, &n.name, &n.state, &n.title, &n.spec, &n.check, &n.class, &n.skipApproved, &extraRec, &n.waitLanded, &grants, &closes, &refs); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("read the tasks of plan %d: %w", plan, err)
 		}
@@ -1107,6 +1138,7 @@ func loadAmendNodesTx(tx *sql.Tx, plan int64) ([]amendNode, error) {
 			n.extra = spec.Repos
 		}
 		n.grants = parseTaskToolGrants(grants)
+		n.closes, n.refs = parseIssueLines(closes), parseIssueLines(refs)
 		nodes = append(nodes, n)
 	}
 	if err := rows.Err(); err != nil {

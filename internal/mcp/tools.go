@@ -107,6 +107,23 @@ var respecToolGrantsSchema = map[string]any{
 	"description": "the task's tool grants, replacing the recorded ones: omit the field to keep them, [] to clear them. A pattern outside the allowlist refuses the whole call, named",
 }
 
+// issueLineSchema builds the closes or refs property of a plan task or a
+// respec entry (§6.1): a list of issue numbers.
+func issueLineSchema(what, extra string) map[string]any {
+	return map[string]any{
+		"type":        "array",
+		"items":       map[string]any{"type": "integer", "minimum": 1},
+		"description": "issue numbers in the project's own tracker " + what + ". Each is a positive integer, no number is in both closes and refs, and the two lists hold at most 10 numbers together; a task that breaks one refuses the whole call, naming the field. The land job writes one line for each into the commit message. " + extra,
+	}
+}
+
+var (
+	taskClosesSchema   = issueLineSchema("the task's work finishes", "Omit for none")
+	taskRefsSchema     = issueLineSchema("the task's work does part of", "Omit for none")
+	respecClosesSchema = issueLineSchema("the task's work finishes, replacing the recorded ones", "Omit the field to keep them, [] to clear them")
+	respecRefsSchema   = issueLineSchema("the task's work does part of, replacing the recorded ones", "Omit the field to keep them, [] to clear them")
+)
+
 // tools is the bridge's whole offer (§12.2), the same for a headless turn
 // and an attached chat: a new tool adds an entry here, and ToolNames
 // carries the addition to the foreman's tool scope.
@@ -169,7 +186,9 @@ var tools = []Tool{
 							"skills":        taskSkillsSchema,
 							"wait_landed":   map[string]any{"type": "boolean", "description": "wait for landing, not mere completion: the task stays pending until every implement dependency has actually landed on the target, rather than releasing as soon as its dependencies are done; default false"},
 							"tool_grants":   taskToolGrantsSchema,
-							"retro":         map[string]any{"type": "boolean", "description": "make the task a retro, the answer to the open retro offer a retro_offered event made: it changes the project's role instructions and skills from the offered tasks' record. It must be the plan's only task, an implement task naming no check, deps, skills, extra_repos or tool_grants, and is refused when no offer is open or the offer already has a task; its spec says what to look at, never repeating the evidence. Default false"},
+							"closes":        taskClosesSchema,
+							"refs":          taskRefsSchema,
+							"retro":         map[string]any{"type": "boolean", "description": "make the task a retro, the answer to the open retro offer a retro_offered event made: it changes the project's role instructions and skills from the offered tasks' record. It must be the plan's only task, an implement task naming no check, deps, skills, extra_repos, tool_grants, closes or refs, and is refused when no offer is open or the offer already has a task; its spec says what to look at, never repeating the evidence. Default false"},
 						},
 						"required": []string{"spec"},
 					},
@@ -216,6 +235,8 @@ var tools = []Tool{
 							"skills":        taskSkillsSchema,
 							"wait_landed":   map[string]any{"type": "boolean", "description": "wait for landing, not mere completion: the task stays pending until every implement dependency has actually landed on the target, rather than releasing as soon as its dependencies are done; default false"},
 							"tool_grants":   taskToolGrantsSchema,
+							"closes":        taskClosesSchema,
+							"refs":          taskRefsSchema,
 						},
 						"required": []string{"spec"},
 					},
@@ -260,6 +281,8 @@ var tools = []Tool{
 							"mode":        map[string]any{"type": "string", "enum": []string{"replace", "append"}, "description": "replace (default) swaps the whole spec; append adds spec after the current one"},
 							"skills":      respecSkillsSchema,
 							"tool_grants": respecToolGrantsSchema,
+							"closes":      respecClosesSchema,
+							"refs":        respecRefsSchema,
 						},
 						"required": []string{"task", "spec"},
 					},
