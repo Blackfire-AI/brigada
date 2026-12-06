@@ -5,9 +5,9 @@
 plan: 88
 title: "#321 follow-up: widen TestLandChecksTakeTheirGrantsBound's margin (PR #322 test-macos)"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: done
 created: 2026-12-06T12:32:59.355227058Z
-updated: 2026-12-06T12:33:31.177421224Z
+updated: 2026-12-06T12:39:24.794466927Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
