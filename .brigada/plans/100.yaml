@@ -124,7 +124,7 @@ tasks:
     effort: low
     skills: ["docs-change"]
     refs: [329]
-    state: reviewing
+    state: running
     branch: "brigada/task-632"
     rounds: 2
   - id: 633
