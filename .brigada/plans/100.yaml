@@ -62,7 +62,7 @@ tasks:
     refs: [329]
     state: reviewing
     branch: "brigada/task-625"
-    rounds: 0
+    rounds: 1
   - id: 626
     name: "contract"
     title: "Retro contract lines: already-covered and still-hit rules (Refs #329)"
@@ -111,9 +111,9 @@ tasks:
     effort: medium
     skills: ["surface-parity"]
     refs: [329]
-    state: reviewing
+    state: running
     branch: "brigada/task-631"
-    rounds: 0
+    rounds: 1
   - id: 632
     name: "decline-defaults"
     title: "Shipped foreman default and operator skill: decline and the lapse rule (Refs #329)"
