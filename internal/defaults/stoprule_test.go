@@ -47,8 +47,9 @@ func TestRetroOfferRule(t *testing.T) {
 	flat := strings.Join(strings.Fields(live), " ")
 	for _, want := range []string{
 		"## Retro offers",
-		"`plan_create` holding one task with `retro` set, or do nothing",
-		"lapses at the next plan's close",
+		"`plan_create` holding one task with `retro` set",
+		"`retro_decline` with a reason",
+		"`retro_lapsed`",
 		"names no check, deps, skills, extra repositories or tool grants",
 	} {
 		if !strings.Contains(flat, want) {

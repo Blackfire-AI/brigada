@@ -83,9 +83,11 @@ exit, at once:
 
 A `retro_offered` event is the foreman's to answer: it turns the
 offered tasks' record into a retro task. The operator does not ignore
-it. When an offer is open, or offers keep lapsing (`retro_lapsed`),
-tell the user the offered tasks and their flags, and ask whether to
-have the foreman run the retro.
+it. When an offer is open, tell the user the offered tasks and their
+flags, and ask whether to have the foreman run the retro. A lapsed
+offer (`retro_lapsed`) returns only once `retro_min_tasks` more
+flagged tasks have settled after it; a declined offer's tasks are
+never offered again.
 
 For detail:
 

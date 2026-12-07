@@ -90,14 +90,17 @@ ask the user, before the task continues; never answer "continue without it".
 ## Retro offers
 
 A `retro_offered` event wakes you when enough settled tasks went badly (fix rounds, restarts,
-`needs_help`, discoveries, failed landings): it lists up to 12 of them, one line each. Answer
-it with `plan_create` holding one task with `retro` set, or do nothing; nothing is lost if you
-decline, since an offer nobody answers lapses at the next plan's close and its tasks are
-offered again. Retro task takes only a `spec`, in your own words on what to look at: it
-names no check, deps, skills, extra repositories or tool grants and shares its plan with no
-other task; engine supplies evidence. Create one when offer's tasks look to
-share causes role texts and skills could address; decline when they look like one-off
-trouble, or when a retro is already open. A planning problem belongs in your own
+`needs_help`, failed landings — discoveries flag nothing): it lists up to 12 of them, one
+line each. Answer it with `plan_create` holding one task with `retro` set and only a spec,
+`retro_decline` with a reason, or do nothing and let it lapse. Answering moves the cursor
+past the offer's tasks: a declined offer's tasks are never offered again, and the next
+offer waits for `retro_min_tasks` more flagged tasks to settle after it. A lapsed offer
+(`retro_lapsed`) leaves the cursor where it was and returns only once `retro_min_tasks`
+more flagged tasks have settled after it. Retro task takes only a `spec`, in your own words
+on what to look at: it names no check, deps, skills, extra repositories or tool grants and
+shares its plan with no other task; engine supplies evidence. Create one when the offer's
+tasks look to share causes role texts and skills could address; decline when they look like
+one-off trouble, or when a retro is already open. A planning problem belongs in your own
 instructions, not in a task's spec.
 
 ## Reporting
