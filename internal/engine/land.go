@@ -968,6 +968,11 @@ func (e *Engine) forgetWaitingLandingsTx(tx *sql.Tx, project int64, target strin
 		if _, err := tx.Exec("DELETE FROM landings WHERE task_id = ?", id); err != nil {
 			return fmt.Errorf("forget the stale landing of task %d: %w", id, err)
 		}
+		// A forgotten retro landing's outside findings no longer stand
+		// (§14.2); its landing written again records them anew.
+		if err := withdrawRetroOutsideTx(tx, project, id, now); err != nil {
+			return err
+		}
 		if err := e.maybeLandTaskTx(tx, id, now); err != nil {
 			return err
 		}
@@ -1027,6 +1032,11 @@ func (e *Engine) forgetRestartedLandingTx(tx *sql.Tx, taskID int64, now time.Tim
 	}
 	if _, err := tx.Exec("DELETE FROM landings WHERE task_id = ?", taskID); err != nil {
 		return fmt.Errorf("forget the restarted landing of task %d: %w", taskID, err)
+	}
+	// The restarted retro's findings followed the forgotten landing
+	// (§14.2): they no longer stand.
+	if err := withdrawRetroOutsideTx(tx, project, taskID, now); err != nil {
+		return err
 	}
 	// The holds decided the landing that is gone; the new head's landing
 	// is a new question for the gate, held anew if a rule still trips.
@@ -1387,6 +1397,11 @@ func (e *Engine) landSucceededTx(tx *sql.Tx, job *jobRow, rec landRecord, now ti
 	if _, err := appendEventTx(tx, evTaskLanded, job.ProjectID, job.TaskID, job.ID,
 		eventPayload{Status: taskDone, Branch: rec.TargetBranch, Commit: rec.Commit, Pushed: pushed,
 			PushCmd: rec.PushCmd, AfterLandError: rec.AfterLandErr, CheckReusedJob: rec.CheckReusedJob}, now); err != nil {
+		return err
+	}
+	// A landed retro settles here: its outside findings are recorded
+	// from the result behind its approved head (§14.2).
+	if err := recordLandedRetroOutsideTx(tx, job.ProjectID, job.TaskID, now); err != nil {
 		return err
 	}
 	if err := e.releaseDependentLandsTx(tx, job.TaskID, now); err != nil {

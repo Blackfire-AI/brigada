@@ -55,6 +55,10 @@ type WorkerResult struct {
 	// job uses it when it is there and falls back to its own format when
 	// it is not (§7.1); the runner passes it on untouched.
 	CommitMessage string `json:"commit_message,omitempty"`
+	// Outside is a retro's outside findings (§14.2), the problems its
+	// texts cannot fix. The runner passes it on verbatim: the engine
+	// keeps what fits, and a malformed field never costs the result.
+	Outside json.RawMessage `json:"outside,omitempty"`
 	// Progress is the last progress events, attached when the runner
 	// ends a stalled or time-capped run (§5.6) so what the worker was
 	// doing rides with the outcome. A worker's own block never carries

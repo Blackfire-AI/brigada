@@ -159,6 +159,11 @@ func (e *Engine) recordLandedTx(tx *sql.Tx, repoURL, branch string, landed []Lan
 		if err := releaseLandMemberTx(tx, lc.TaskID); err != nil {
 			return err
 		}
+		// A retro landed by hand settles here: its outside findings are
+		// recorded from the result behind its approved head (§14.2).
+		if err := recordLandedRetroOutsideTx(tx, project, lc.TaskID, now); err != nil {
+			return err
+		}
 		if _, err := e.settleLandedTx(tx, lc.TaskID, lc.Commit, false, now); err != nil {
 			return err
 		}

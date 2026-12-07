@@ -91,6 +91,11 @@ func (e *Engine) RepairFalseTrailerLandings(ctx context.Context) ([]int64, error
 			if _, err := tx.Exec(`DELETE FROM landings WHERE task_id = ?`, l.task); err != nil {
 				return fmt.Errorf("drop the false landing of task %d: %w", l.task, err)
 			}
+			// A retro's findings recorded with the false landing no
+			// longer stand (§14.2).
+			if err := withdrawRetroOutsideTx(tx, project, l.task, now); err != nil {
+				return err
+			}
 			// The task stays done; re-running the land rule queues its
 			// real land job or holds it at the gate (§7.1).
 			if err := e.maybeLandTaskTx(tx, l.task, now); err != nil {

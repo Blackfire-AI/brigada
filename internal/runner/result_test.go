@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -179,6 +180,26 @@ func TestParseResultCommitMessage(t *testing.T) {
 	without := parseResult("```json\n{\"status\":\"done\",\"summary\":\"s\"}\n```\n")
 	if without.CommitMessage != "" {
 		t.Errorf("CommitMessage = %q, want empty", without.CommitMessage)
+	}
+}
+
+// TestParseResultOutside checks a retro's optional outside field
+// (§14.2): passed on verbatim, a malformed one included, so the engine
+// keeps what fits; absent when the block carries none.
+func TestParseResultOutside(t *testing.T) {
+	for _, outside := range []string{`[{"about":"brigada","tasks":[3],"text":"t"}]`, `"not a list"`} {
+		with := parseResult("```json\n{\"status\":\"done\",\"summary\":\"s\",\"outside\":" + outside + "}\n```\n")
+		if with.Status != statusDone || string(with.Outside) != outside {
+			t.Errorf("result = %+v, want done with outside %s verbatim", with, outside)
+		}
+		b, err := json.Marshal(with)
+		if err != nil || !strings.Contains(string(b), `"outside":`+outside) {
+			t.Errorf("completion = %s (%v), want outside passed on", b, err)
+		}
+	}
+	without := parseResult("```json\n{\"status\":\"done\",\"summary\":\"s\"}\n```\n")
+	if b, _ := json.Marshal(without); strings.Contains(string(b), "outside") {
+		t.Errorf("completion = %s, want no outside", b)
 	}
 }
 

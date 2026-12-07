@@ -93,7 +93,7 @@ The worker's final message ends with one JSON block:
 
 `discoveries` is optional. It holds facts the worker learned that matter beyond its own task: an API quirk, a flaky test, a wrong assumption in the plan, something a later task will trip over. An absent or empty field means none. A review's verdict block (§7) and foreman turns don't carry it. Workers never message each other, and the engine never forwards discoveries into another worker's prompt on its own. Only the foreman's decision can carry them (§4.2).
 
-A retro's result may also carry `outside`, the problems its texts cannot fix (§14.2; not built).
+A retro's result may also carry `outside`, the problems its texts cannot fix (§14.2). The runner passes it on verbatim and the engine keeps what fits, so a malformed `outside` never costs the result.
 
 `commit_message` is optional. It holds the commit message the land job commits the work with: one subject line, a blank line, then the body, written in the repository's own commit style — which the worker reads from the project's instructions (§5.9) and the log, the instructions winning where the two differ. The land job and `brigada land` use it as the message's subject and body under the same bounds and data rules as their own (§7.1); its trailers and the task's issue lines (§7.1) are never the worker's to write, and the worker prompt says so. An absent, empty or subjectless field is no error: the land job builds the message as it does without one. Like every field it is data, kept with the job's result message; a review's verdict block and foreman turns don't carry it.
 

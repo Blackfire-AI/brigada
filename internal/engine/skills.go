@@ -802,7 +802,13 @@ func taskReviewerGuidanceTx(tx *sql.Tx, taskID int64) ([]prompt.Option, string, 
 	if retro, baseVersion, ok, err := retroGuidanceTx(tx, taskID); err != nil {
 		return nil, "", err
 	} else if ok {
-		return retro, marshalPromptMeta(promptMeta{Template: prompt.RetroReviewTemplateVersion, BaseVersion: baseVersion}), nil
+		// The review judges the outside findings of the result behind
+		// the head under review (§14.2).
+		outside, _, err := retroReviewOutsideTx(tx, taskID)
+		if err != nil {
+			return nil, "", err
+		}
+		return append(retro, outside), marshalPromptMeta(promptMeta{Template: prompt.RetroReviewTemplateVersion, BaseVersion: baseVersion}), nil
 	}
 	return append(reviewerGuidance(ti), prompt.WithSkillsDir(dir)), marshalPromptMeta(reviewerPromptMeta(ti)), nil
 }
