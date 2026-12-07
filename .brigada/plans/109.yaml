@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 109
-title: "history: bare view as a table, last 50 rows by default, --all (#191)"
+title: "#335: retro_mark, outside findings, approval_retro"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-11-05T15:36:47.62275Z
-updated: 2026-11-05T16:08:19.62689Z
+state: reviewing
+created: 2026-12-07T15:38:50.417602399Z
+updated: 2026-12-07T15:38:50.417602399Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,31 +19,73 @@ updated: 2026-11-05T16:08:19.62689Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 357
-    name: "history-table"
-    title: "history: bare view as a table, last 50 rows, --all"
+  - id: 660
+    name: "mark"
+    title: "retro_mark: the foreman's mark on a task (Refs #335)"
     class: "implement"
     deps: []
     base: ""
     effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["cli-flag", "surface-parity"]
-    state: cancelled
+    skills: ["surface-parity"]
+    refs: [335]
+    state: pending
     branch: ""
     rounds: 0
-  - id: 358
-    name: "history-table-amended"
-    title: "history: bare view as a table, last 50 rows, --all"
+  - id: 661
+    name: "outside-engine"
+    title: "Outside findings: retro result, engine record, contract lines (Refs #335)"
+    class: "implement"
+    deps: ["mark"]
+    base: "mark"
+    continue: "mark"
+    tier: heavy
+    effort: medium
+    refs: [335]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 662
+    name: "outside-surfaces"
+    title: "Outside findings surfaces: plan_done, wake, notification, brigada retro, API (Refs #335)"
+    class: "implement"
+    deps: ["outside-engine"]
+    base: "outside-engine"
+    continue: "outside-engine"
+    effort: medium
+    skills: ["surface-parity"]
+    refs: [335]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 663
+    name: "approval-retro"
+    title: "approval_retro project rule (Refs #335)"
     class: "implement"
     deps: []
     base: ""
     effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["cli-flag", "surface-parity"]
-    state: done
-    branch: "brigada/task-358"
-    rounds: 1
+    skills: ["config-setting"]
+    refs: [335]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 664
+    name: "closeout"
+    title: "#335 close-out: foreman default, defaults version, docs, not-built marks (Closes #335)"
+    class: "implement"
+    deps: ["outside-surfaces", "approval-retro"]
+    base: ""
+    effort: medium
+    skills: ["docs-change"]
+    closes: [335]
+    wait_landed: true
+    state: pending
+    branch: ""
+    rounds: 0
