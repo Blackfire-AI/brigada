@@ -48,7 +48,7 @@ tasks:
     effort: medium
     skills: ["schema-migration", "surface-parity"]
     refs: [329]
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 625
@@ -175,6 +175,6 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     refs: [329]
-    state: reviewing
+    state: done
     branch: "brigada/task-637"
     rounds: 0
