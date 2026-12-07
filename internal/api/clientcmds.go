@@ -468,11 +468,12 @@ func (c *Client) CreatePlan(ctx context.Context, p PlanCreate, idemKey string) (
 
 // DeclineRetroOffer declines the open retro offer of the foreman
 // token's project with a reason (§12.2, §14.1) and returns the declined
-// tasks. idemKey is the call's idempotency key (§12.1): a repeat under it
-// replays the first answer and declines nothing more.
-func (c *Client) DeclineRetroOffer(ctx context.Context, reason, idemKey string) ([]int64, error) {
+// tasks. It sends no idempotency key: the call acts on the offer open
+// now, and the engine refuses a repeat ("no retro offer is open") instead
+// of replaying the first answer.
+func (c *Client) DeclineRetroOffer(ctx context.Context, reason string) ([]int64, error) {
 	var out retroDeclineResponse
-	if err := c.callKeyed(ctx, http.MethodPost, "/v1/foreman/retro-decline", idemKey, retroDeclineRequest{Reason: reason}, &out); err != nil {
+	if err := c.callKeyed(ctx, http.MethodPost, "/v1/foreman/retro-decline", "", retroDeclineRequest{Reason: reason}, &out); err != nil {
 		return nil, err
 	}
 	return out.Tasks, nil
