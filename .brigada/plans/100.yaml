@@ -137,7 +137,7 @@ tasks:
     skills: ["surface-parity", "cli-flag"]
     refs: [329]
     wait_landed: true
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 634
