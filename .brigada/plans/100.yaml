@@ -73,8 +73,8 @@ tasks:
     tier: light
     effort: low
     refs: [329]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-626"
     rounds: 0
   - id: 627
     name: "cli"
