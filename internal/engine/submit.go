@@ -278,6 +278,17 @@ func (e *Engine) submitTx(tx *sql.Tx, p SubmitParams, now time.Time) (SubmitResu
 	return SubmitResult{Answer: AnsCreated, JobID: id, Run: run}, nil
 }
 
+// recordTaskSpecTx keeps a task's spec in its history before any job
+// exists (§9): at creation and at each respec. The message needs an event
+// naming the task, which is how the task filter reaches it.
+func recordTaskSpecTx(tx *sql.Tx, project, taskID int64, spec string, now time.Time) error {
+	eventID, err := appendEventTx(tx, evTaskSpecRecorded, project, taskID, 0, eventPayload{}, now)
+	if err != nil {
+		return err
+	}
+	return appendMessageTx(tx, project, eventID, msgKindTaskSpec, authorEngine, spec, now)
+}
+
 // taskSpecTx reads the task's spec (§6.1): the verbatim text the worker
 // prompt wraps (§1.4) and the task_spec message keeps (§9).
 func taskSpecTx(tx *sql.Tx, taskID int64) (string, error) {
