@@ -140,9 +140,10 @@ func summaryOf(it Item, withWork bool) string {
 	add("answer", p.Answer)
 	add("status", p.Status)
 	// A retro event of the project's timeline (§14.5): an offer's or a
-	// lapse's plan and tasks, the offer's count of flagged tasks, and an
-	// application's commit with each text's old and new digest; the
-	// offer's reason below holds a line per task with its flags.
+	// lapse's plan and tasks, a decline's tasks, the offer's count of
+	// flagged tasks, and an application's commit with each text's old and
+	// new digest; the offer's reason below holds a line per task with its
+	// flags.
 	if strings.HasPrefix(it.Kind, "retro_") {
 		addInt("plan", p.Plan)
 		if len(p.Tasks) > 0 {

@@ -136,3 +136,61 @@ func TestServeCallStatusAndHistoryShowTheRetro(t *testing.T) {
 		}
 	}
 }
+
+// TestServeCallRetroDecline: retro_decline ends the open offer with the
+// foreman's reason (§12.2, §14.1): status stops showing it, history
+// records it, a repeat of the call replays the first answer under its
+// content-derived key (§12.1), even over a newer offer, which stays open,
+// and another reason is a call of its own.
+func TestServeCallRetroDecline(t *testing.T) {
+	e := newEnvToken(t, foremanTokenFile, "foreman-secret-9")
+	_, task := seedRetroRecord(t, e)
+	s := start(t, e)
+	id := 0
+	call := func(name string, args map[string]any) (string, bool) {
+		id++
+		return toolText(t, s.call(id, "tools/call", map[string]any{"name": name, "arguments": args}))
+	}
+
+	if text, isError := call("retro_decline", map[string]any{"reason": "  "}); !isError || !strings.Contains(text, "reason is required") {
+		t.Fatalf("decline with a blank reason = %q (error %v), want the refusal", text, isError)
+	}
+	args := map[string]any{"reason": "the runner was at fault"}
+	text, isError := call("retro_decline", args)
+	if want := fmt.Sprintf("retro offer declined: its tasks #%d are never offered again", task); isError || text != want {
+		t.Fatalf("retro_decline = %q (error %v), want %q", text, isError, want)
+	}
+	if text, isError = call("status", map[string]any{}); isError || strings.Contains(text, "retro offer (project") {
+		t.Errorf("status after the decline = %q (error %v), want no offer", text, isError)
+	}
+	want := fmt.Sprintf("retro_declined project 1: tasks=%d reason=the runner was at fault", task)
+	if text, isError = call("history", map[string]any{}); isError || !strings.Contains(text, want) {
+		t.Errorf("history lacks %q (error %v):\n%s", want, isError, text)
+	}
+	first := fmt.Sprintf("retro offer declined: its tasks #%d are never offered again", task)
+	if text, isError = call("retro_decline", args); isError || text != first {
+		t.Errorf("repeated decline = %q (error %v), want the first answer %q", text, isError, first)
+	}
+	other := map[string]any{"reason": "still not worth one"}
+	if text, isError = call("retro_decline", other); !isError || !strings.Contains(text, "no retro offer is open") {
+		t.Errorf("decline with no offer = %q (error %v), want the refusal", text, isError)
+	}
+
+	// A newer offer: the repeated reason replays and leaves it open.
+	if err := e.st.Update(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO retro_offers (project_id, tasks, offered_at) VALUES (1, ?, ?)`,
+			fmt.Sprintf(`[{"task_id":%d,"flags":["needs_help"]}]`, task), seedTS)
+		return err
+	}); err != nil {
+		t.Fatalf("seed the newer offer: %v", err)
+	}
+	if text, isError = call("retro_decline", args); isError || text != first {
+		t.Errorf("same reason over a newer offer = %q (error %v), want the replay %q", text, isError, first)
+	}
+	if text, isError = call("status", map[string]any{}); isError || !strings.Contains(text, "retro offer (project") {
+		t.Errorf("status after the replay = %q (error %v), want the newer offer open", text, isError)
+	}
+	if text, isError = call("retro_decline", other); isError || text != first {
+		t.Errorf("another reason over the newer offer = %q (error %v), want it declined", text, isError)
+	}
+}

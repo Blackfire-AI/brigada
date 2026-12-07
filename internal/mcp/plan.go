@@ -464,6 +464,40 @@ func callPlanAccept(ctx context.Context, c *api.Client, args json.RawMessage) (s
 	return text, nil
 }
 
+// retroDeclineArgs is the retro_decline tool's arguments (§12.2): the
+// required reason.
+type retroDeclineArgs struct {
+	Reason string `json:"reason"`
+}
+
+// callRetroDecline runs the retro_decline tool (§12.2, §14.1): the
+// project's open retro offer is declined through
+// /v1/foreman/retro-decline, rendered as text naming the declined tasks.
+// The idempotency key is minted from the arguments, as plan_accept's is
+// (§12.1). So a call that repeats a reason under the same credential
+// within the API's replay window gets the first decline's answer, and an
+// offer made since stays open.
+func callRetroDecline(ctx context.Context, c *api.Client, args json.RawMessage) (string, error) {
+	var a retroDeclineArgs
+	if len(args) > 0 {
+		if err := json.Unmarshal(args, &a); err != nil {
+			return "", fmt.Errorf("arguments: %w", err)
+		}
+	}
+	if strings.TrimSpace(a.Reason) == "" {
+		return "", fmt.Errorf("reason is required: say why the retro offer is declined")
+	}
+	tasks, err := c.DeclineRetroOffer(ctx, a.Reason, idemKey("retro_decline", a))
+	if err != nil {
+		return "", err
+	}
+	ids := make([]string, len(tasks))
+	for i, id := range tasks {
+		ids[i] = fmt.Sprintf("#%d", id)
+	}
+	return fmt.Sprintf("retro offer declined: its tasks %s are never offered again", strings.Join(ids, ", ")), nil
+}
+
 // idemKey mints one logical call's idempotency key (§12.1): the tool's
 // name plus a hash of its arguments, canonicalized through the parsed
 // shape so two serializations of one call — the same fields in another

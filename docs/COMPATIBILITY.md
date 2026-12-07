@@ -81,6 +81,7 @@ Within schema 1, new keys are added as optional keys. A file that worked before 
 - `land_retry` (experimental): `task` (required).
 - `check_log` (experimental): `job` (required), `offset` and `limit`.
 - `ask_user`: `text` (required).
+- `retro_decline` (experimental): `reason` (required). It declines the project's open retro offer, and is refused when no offer is open or the offer already has a task.
 - `status`: `instructions`, `all` and `json`, all booleans, and `plan`, a plan id.
 - `history`: `plan`, `task` and `limit`.
 - `issue_read` (experimental): `number` (required) and `comments`, a boolean; it reads the project's own repository alone, never one the call names.
@@ -107,7 +108,7 @@ Within schema 1, new keys are added as optional keys. A file that worked before 
 
 **Quota scope.** Migration 0085 adds `agents.quota_scope` and backfills it — `opencode/<provider>` for opencode agents (the model's first path segment; `opencode/default` for the CLI default) and the account label for every other harness — and clears inherited cooling on an opencode account whose providers split the old account-wide pool. An older runner's advertisement that carries no `quota_scope` keeps the agent's stored scope, so a mixed-version fleet does not flip an agent's cooling group; an agent with an empty scope cools with its account, as before.
 
-**Retro.** The retro (issue #295) is experimental, with `retro_min_tasks` and the task field `retro`. It adds the runner capability `retro`, advertised at registration and recorded in `runners.capabilities` (migration 0098): a retro's work, fix, review and land jobs lease only to a runner that advertises it, and wait held with none, so an older runner never takes one. It adds migrations 0096 and 0097 (the `retro` mark on tasks, the `retro_offers` and `retro_cursors` tables, and the source `retro` on role texts and skills with their landed commit and replaced digest), 0098 (`runners.capabilities` and `role_instructions.path`) and 0099 (`landings.retro_texts` and `.retro_pending`); an older binary refuses a store they have migrated. The history events `retro_offered`, `retro_lapsed`, `retro_applied` and `retro_apply_failed` are new, and `task_restarted` carries its caller.
+**Retro.** The retro (issue #295) is experimental, with `retro_min_tasks`, the task field `retro` and the foreman tool `retro_decline`. It adds the runner capability `retro`, advertised at registration and recorded in `runners.capabilities` (migration 0098): a retro's work, fix, review and land jobs lease only to a runner that advertises it, and wait held with none, so an older runner never takes one. It adds migrations 0096 and 0097 (the `retro` mark on tasks, the `retro_offers` and `retro_cursors` tables, and the source `retro` on role texts and skills with their landed commit and replaced digest), 0098 (`runners.capabilities` and `role_instructions.path`), 0099 (`landings.retro_texts` and `.retro_pending`) and 0104 (`retro_offers.declined_at` and `.decline_reason`); an older binary refuses a store they have migrated. The history events `retro_offered`, `retro_lapsed`, `retro_declined`, `retro_applied` and `retro_apply_failed` are new, and `task_restarted` carries its caller.
 
 ## What is not covered
 

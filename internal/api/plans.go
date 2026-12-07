@@ -187,6 +187,37 @@ type planCreateResponse struct {
 	Reasons []string `json:"reasons,omitempty"`
 }
 
+// handleRetroDecline is the foreman's retro_decline behind the API
+// (§12.2, §14.1): the open offer of the token's own project is declined
+// with the reason. The engine's refusals — an empty reason, no open
+// offer, an offer that already has a task — are a 400.
+func (s *Server) handleRetroDecline(w http.ResponseWriter, r *http.Request, id identity) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req retroDeclineRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	tasks, err := s.eng.DeclineRetroOffer(r.Context(), id.project, req.Reason)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, retroDeclineResponse{Tasks: tasks})
+}
+
+// retroDeclineRequest is the retro_decline body, and
+// retroDeclineResponse names the declined offer's tasks in the order
+// they settled.
+type retroDeclineRequest struct {
+	Reason string `json:"reason"`
+}
+
+type retroDeclineResponse struct {
+	Tasks []int64 `json:"tasks"`
+}
+
 // handlePlanDecision is the user's yes or no on a plan awaiting approval
 // (§6.3): approve queues its first wave, reject cancels its tasks.
 // Client and admin tokens only — the foreman never confirms its own

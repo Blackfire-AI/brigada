@@ -51,6 +51,7 @@ func TestStatusAndHistoryShowTheRetro(t *testing.T) {
 			{`INSERT INTO events (kind, project_id, payload, created_at) VALUES ('retro_lapsed', 1, '{"plan":1,"tasks":[1]}', ?)`, []any{now}},
 			{`INSERT INTO events (kind, project_id, payload, created_at) VALUES ('retro_offered', 1, ?, ?)`,
 				[]any{`{"plan":1,"tasks":[1],"count":1,"reason":"task 1 \"fix the parser\"; skills: go; flags: needs_help, discoveries"}`, now}},
+			{`INSERT INTO events (kind, project_id, payload, created_at) VALUES ('retro_declined', 1, '{"tasks":[1],"reason":"the runner was at fault"}', ?)`, []any{now}},
 			{`INSERT INTO events (kind, project_id, task_id, payload, created_at) VALUES ('retro_applied', 1, 1, ?, ?)`,
 				[]any{`{"commit":"c0ffee1234567890","reason":"applied instructions.worker","retro_texts":[{"key":"instructions.worker","old":"aaaaaaaaaaaaaaaa","new":"bbbbbbbbbbbbbbbb"}]}`, now}},
 			{`INSERT INTO events (kind, project_id, task_id, payload, created_at) VALUES ('retro_apply_failed', 1, 1, ?, ?)`,
@@ -95,12 +96,14 @@ func TestStatusAndHistoryShowTheRetro(t *testing.T) {
 		{[]string{"history"}, []string{
 			"  retro  offered       #1 needs_help, discoveries\n",
 			"  retro  lapsed        #1\n",
+			"  retro  declined      #1: the runner was at fault\n",
 			"  retro  applied       c0ffee1 instructions.worker\n",
 			"  retro  apply failed  c0ffee1\n",
 		}},
 		{[]string{"history", "--raw"}, []string{
 			`retro_offered project 1: plan=1 tasks=1 count=1 reason=task 1 "fix the parser"; skills: go; flags: needs_help, discoveries`,
 			"retro_lapsed project 1: plan=1 tasks=1",
+			"retro_declined project 1: tasks=1 reason=the runner was at fault",
 			"retro_applied task 1: commit=c0ffee1234567890 texts=instructions.worker:aaaaaaaaaaaa->bbbbbbbbbbbb reason=applied instructions.worker",
 			"retro_apply_failed task 1: commit=c0ffee1234567890 reason=the retro's texts were not applied",
 		}},
