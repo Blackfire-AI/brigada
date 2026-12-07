@@ -101,6 +101,7 @@ func TestProjectSettingsView(t *testing.T) {
 		{Key: SettingPlanReviewEffort, Value: "medium", Default: true, Source: SourceDefault},
 		{Key: SettingApprovalTiers, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingApprovalRestarted, Value: "false", Default: true, Source: SourceDefault},
+		{Key: SettingApprovalRetro, Value: "false", Default: true, Source: SourceDefault},
 		{Key: SettingLandTarget, Value: "main", Default: true, Source: SourceDefault},
 		{Key: SettingAfterLand, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingLandReady, Value: "none", Default: true, Source: SourceDefault},
@@ -168,6 +169,7 @@ func TestSetProjectSettingsRefusals(t *testing.T) {
 		{SettingApprovalTiers: "huge"},
 		{SettingApprovalTiers: "light+premium"},
 		{SettingApprovalRestarted: "maybe"},
+		{SettingApprovalRetro: "maybe"},
 		{SettingLandTarget: "bad..name"},
 		{SettingLandTarget: "feature/x.lock"},
 		{SettingForemanWakesPerDay: "0"},
@@ -224,6 +226,7 @@ func TestGateLandSettingsRoundTrip(t *testing.T) {
 		SettingGatePush:          GateNever,
 		SettingApprovalTiers:     "light+heavy",
 		SettingApprovalRestarted: "true",
+		SettingApprovalRetro:     "true",
 		SettingLandTarget:        "brigada/landed",
 		SettingAfterLand:         "make announce",
 		SettingLandReady:         ".brigada/land-ready.sh",
@@ -237,7 +240,7 @@ func TestGateLandSettingsRoundTrip(t *testing.T) {
 	raw := e.str("SELECT settings FROM projects WHERE id = ?", e.project)
 	for _, want := range []string{
 		`"gate_plan":"ask"`, `"gate_land":"ask"`, `"gate_push":"never"`,
-		`"approval_tiers":["light","heavy"]`, `"approval_restarted":true`,
+		`"approval_tiers":["light","heavy"]`, `"approval_restarted":true`, `"approval_retro":true`,
 		`"land_target":"brigada/landed"`, `"after_land":"make announce"`,
 		`"land_ready":".brigada/land-ready.sh"`,
 	} {
