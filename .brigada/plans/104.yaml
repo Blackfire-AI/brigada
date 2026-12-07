@@ -5,9 +5,9 @@
 plan: 104
 title: "#329 follow-up: retro_offered answer note and CHANGELOG gaps"
 repo: "github.com/Blackfire-AI/brigada"
-state: reviewing
+state: active
 created: 2026-12-07T12:44:56.423206069Z
-updated: 2026-12-07T12:44:56.423206069Z
+updated: 2026-12-07T12:51:47.761523615Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -36,6 +36,6 @@ tasks:
     effort: medium
     skills: ["docs-change"]
     refs: [329]
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
