@@ -60,8 +60,8 @@ tasks:
     tier: heavy
     effort: medium
     refs: [329]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-625"
     rounds: 0
   - id: 626
     name: "contract"
