@@ -62,7 +62,7 @@ tasks:
     effort: medium
     skills: ["surface-parity"]
     refs: [335]
-    state: done
+    state: running
     branch: "brigada/task-662"
     rounds: 0
   - id: 663
