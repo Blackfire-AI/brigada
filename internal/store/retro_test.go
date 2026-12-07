@@ -171,3 +171,62 @@ func TestRetroLandingTextsMigrationKeepsTheRows(t *testing.T) {
 		t.Error("retro_pending 2 was taken, want the CHECK to refuse it")
 	}
 }
+
+// TestRetroDeclineMigrationKeepsTheRows builds the store of a binary that
+// predates 0104_retro_decline — a lapsed offer, a bound one with its
+// applied commit, and an open one — and opens it with this binary
+// (design §14.1, §11): every row keeps every column, none reads
+// declined, the open offer is still the project's one open offer, and
+// the decline columns take a decline and refuse what the design forbids.
+func TestRetroDeclineMigrationKeepsTheRows(t *testing.T) {
+	path, db := buildBefore(t, "retro_decline", 103)
+	project := insertProject(t, db)
+	task := insertTask(t, db, insertPlan(t, db, project))
+	lapsed := insertID(t, db, `INSERT INTO retro_offers (project_id, tasks, offered_at, lapsed_at) VALUES (?, '[{"task_id":1,"flags":["needs_help"]}]', ?, ?)`, project, ts, ts)
+	bound := insertID(t, db, `INSERT INTO retro_offers (project_id, tasks, offered_at, retro_task_id, applied_commit) VALUES (?, '[{"task_id":2,"flags":["fix_rounds"]}]', ?, ?, 'abc')`, project, ts, task)
+	open := insertID(t, db, `INSERT INTO retro_offers (project_id, tasks, offered_at) VALUES (?, '[{"task_id":3,"flags":["land_failed"]}]', ?)`, project, ts)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := openStore(t, path)
+	row := func(id int64) string {
+		return queryString(t, s.db, `SELECT project_id || '|' || tasks || '|' || offered_at || '|' || COALESCE(retro_task_id, '') || '|' ||
+			COALESCE(lapsed_at, '') || '|' || COALESCE(applied_commit, '') || '|' || COALESCE(declined_at, 'null') || '|' || COALESCE(decline_reason, 'null')
+			FROM retro_offers WHERE id = ?`, id)
+	}
+	p := strconv.FormatInt(project, 10)
+	for _, c := range []struct {
+		id   int64
+		want string
+	}{
+		{lapsed, p + `|[{"task_id":1,"flags":["needs_help"]}]|` + ts + `||` + ts + `||null|null`},
+		{bound, p + `|[{"task_id":2,"flags":["fix_rounds"]}]|` + ts + `|` + strconv.FormatInt(task, 10) + `||abc|null|null`},
+		{open, p + `|[{"task_id":3,"flags":["land_failed"]}]|` + ts + `||||null|null`},
+	} {
+		if got := row(c.id); got != c.want {
+			t.Errorf("offer %d = %q, want %q", c.id, got, c.want)
+		}
+	}
+	if got := queryInt(t, s.db, `SELECT id FROM retro_offers WHERE project_id = ? AND retro_task_id IS NULL AND lapsed_at IS NULL AND declined_at IS NULL`, project); got != int(open) {
+		t.Errorf("open offer = %d, want %d", got, open)
+	}
+	if _, err := s.db.Exec(`INSERT INTO retro_offers (project_id, offered_at) VALUES (?, ?)`, project, ts); err == nil {
+		t.Error("a second open offer was taken, want one open offer per project")
+	}
+	for _, bad := range []struct{ name, sql string }{
+		{"declined with no reason", `UPDATE retro_offers SET declined_at = '` + ts + `' WHERE id = ?`},
+		{"an empty reason", `UPDATE retro_offers SET declined_at = '` + ts + `', decline_reason = '  ' WHERE id = ?`},
+		{"a reason with no decline", `UPDATE retro_offers SET decline_reason = 'no' WHERE id = ?`},
+		{"declined and lapsed", `UPDATE retro_offers SET declined_at = '` + ts + `', decline_reason = 'no', lapsed_at = '` + ts + `' WHERE id = ?`},
+		{"declined and bound", `UPDATE retro_offers SET declined_at = '` + ts + `', decline_reason = 'no', retro_task_id = 99 WHERE id = ?`},
+		{"bound and lapsed", `UPDATE retro_offers SET retro_task_id = 99, lapsed_at = '` + ts + `' WHERE id = ?`},
+	} {
+		if _, err := s.db.Exec(bad.sql, open); err == nil {
+			t.Errorf("%s was taken, want the CHECK to refuse it", bad.name)
+		}
+	}
+	exec(t, s.db, `UPDATE retro_offers SET declined_at = ?, decline_reason = 'not now' WHERE id = ?`, ts, open)
+	// The next offer opens once the last is declined.
+	exec(t, s.db, `INSERT INTO retro_offers (project_id, offered_at) VALUES (?, ?)`, project, ts)
+}

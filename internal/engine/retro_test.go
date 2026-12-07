@@ -104,7 +104,7 @@ func (e *env) flagsOf(task int64) []string {
 func (e *env) openOffer() (tasks []retroOfferTask, ok bool) {
 	e.t.Helper()
 	raw := e.str(`SELECT COALESCE((SELECT tasks FROM retro_offers WHERE project_id = ?
-		AND retro_task_id IS NULL AND lapsed_at IS NULL), '')`, e.project)
+		AND retro_task_id IS NULL AND lapsed_at IS NULL AND declined_at IS NULL), '')`, e.project)
 	if raw == "" {
 		return nil, false
 	}
@@ -263,8 +263,9 @@ func TestRetroOfferBoundAndThreshold(t *testing.T) {
 }
 
 // TestRetroOfferLapsesAndBindMovesTheCursor: an offer no task was bound
-// to lapses at the next close, the cursor where it was, so the same
-// tasks are offered again; binding a retro task moves the cursor to the
+// to lapses at the next close, the cursor where it was, and is not made
+// again as it was: the next offer waits for a new flagged task and then
+// holds the newest after the cursor; binding a retro task moves the cursor to the
 // offer's last task, past the older flagged tasks the offer left out, no
 // offer is made while that retro is open, and the next offer starts after
 // the cursor.
@@ -283,9 +284,14 @@ func TestRetroOfferLapsesAndBindMovesTheCursor(t *testing.T) {
 	if n := e.int("SELECT COUNT(*) FROM retro_cursors"); n != 0 {
 		t.Errorf("cursor rows after a lapse = %d, want none", n)
 	}
+	if again, ok := e.openOffer(); ok {
+		t.Fatalf("offer at the lapsing close = %v, want none: a lapsed offer is not made again as it was", offeredIDs(again))
+	}
+	ids = append(ids, e.seedFlagged(1)...)
+	e.retroClose()
 	second, ok := e.openOffer()
-	if !ok || !equalIDs(offeredIDs(second), offeredIDs(first)) {
-		t.Fatalf("offer after the lapse = %v, want the same tasks %v", offeredIDs(second), offeredIDs(first))
+	if want := ids[len(ids)-retroOfferMax:]; !ok || !equalIDs(offeredIDs(second), want) {
+		t.Fatalf("offer after new trouble = %v, want the newest after the cursor %v", offeredIDs(second), want)
 	}
 	if n := e.int("SELECT COUNT(*) FROM foreman_inbox i JOIN events v ON v.id = i.event_id WHERE v.kind = ?", evRetroLapsed); n != 0 {
 		t.Errorf("retro_lapsed inbox rows = %d, want none: a lapse wakes nobody", n)
@@ -318,7 +324,7 @@ func TestRetroOfferLapsesAndBindMovesTheCursor(t *testing.T) {
 	}
 
 	// The retro settles: the next close offers what lies after the cursor,
-	// and the two older tasks the bound offer left out are passed.
+	// and the three older tasks the bound offer left out are passed.
 	e.exec("UPDATE tasks SET state = 'retired', settled_at = ? WHERE id = ?", fmtTime(e.clock.Now()), retro)
 	e.retroClose()
 	if left, ok := e.openOffer(); ok {
@@ -329,6 +335,127 @@ func TestRetroOfferLapsesAndBindMovesTheCursor(t *testing.T) {
 	third, ok := e.openOffer()
 	if !ok || !equalIDs(offeredIDs(third), fresh) {
 		t.Errorf("offer after new trouble = %v, want %v", offeredIDs(third), fresh)
+	}
+}
+
+// TestRetroLapsedOfferWaitsForNewFlaggedTasks: while the newest offer
+// lapsed, a close makes no offer until retro_min_tasks flagged tasks have
+// settled after that offer's last task (§14.1); settled tasks that flag
+// nothing do not count, and the new offer holds the newest flagged tasks
+// after the cursor, the lapsed offer's among them.
+func TestRetroLapsedOfferWaitsForNewFlaggedTasks(t *testing.T) {
+	e := newEnv(t)
+	e.setSettings(`{"retro_min_tasks": 2}`)
+	ids := e.seedFlagged(2)
+	e.retroClose()
+	if _, ok := e.openOffer(); !ok {
+		t.Fatal("no first offer")
+	}
+	e.retroClose() // lapses it
+	if len(e.retroEvents(evRetroLapsed)) != 1 {
+		t.Fatal("the offer did not lapse")
+	}
+	if _, ok := e.openOffer(); ok {
+		t.Fatal("the lapsed offer was made again at its lapsing close")
+	}
+	e.clock.Advance(time.Minute)
+	e.seedSettled(taskRetired, e.clock.Now(), ev(evTaskDiscoveries)) // settled, not flagged
+	ids = append(ids, e.seedFlagged(1)...)
+	e.retroClose()
+	e.retroClose()
+	if _, ok := e.openOffer(); ok {
+		t.Fatal("an offer was made with one new flagged task below retro_min_tasks 2")
+	}
+	if n := len(e.retroEvents(evRetroOffered)); n != 1 {
+		t.Fatalf("retro_offered events = %d, want the first alone", n)
+	}
+	ids = append(ids, e.seedFlagged(1)...)
+	e.retroClose()
+	offer, ok := e.openOffer()
+	if !ok || !equalIDs(offeredIDs(offer), ids) {
+		t.Fatalf("offer after two new flagged tasks = %v, want %v", offeredIDs(offer), ids)
+	}
+	if evs := e.retroEvents(evRetroOffered); len(evs) != 2 || evs[1].Count != 4 {
+		t.Errorf("retro_offered = %+v, want a second counting 4", evs)
+	}
+}
+
+// TestRetroDeclineMovesTheCursor: retro_decline ends the open offer with
+// its reason, records retro_declined with the reason and the offer's
+// tasks, moves the cursor to the offer's last task — past the older ones
+// the offer left out — and wakes nobody; the declined tasks are never
+// offered again, and the next offer holds only what settled after.
+func TestRetroDeclineMovesTheCursor(t *testing.T) {
+	e := newEnv(t)
+	ids := e.offerOpen(13)
+	offer, _ := e.openOffer()
+	got, err := e.eng.DeclineRetroOffer(e.ctx, e.project, "  the trouble was the flaky runner, now fixed  ")
+	if err != nil {
+		t.Fatalf("decline: %v", err)
+	}
+	if !equalIDs(got, offeredIDs(offer)) {
+		t.Errorf("declined tasks = %v, want the offer's %v", got, offeredIDs(offer))
+	}
+	if row := e.str(`SELECT COALESCE(declined_at, '') || '|' || COALESCE(decline_reason, '') || '|' || COALESCE(retro_task_id, 0) || '|' || COALESCE(lapsed_at, '')
+		FROM retro_offers WHERE project_id = ?`, e.project); row != fmtTime(e.clock.Now())+"|the trouble was the flaky runner, now fixed|0|" {
+		t.Errorf("offer row = %q, want declined now with the trimmed reason", row)
+	}
+	if _, ok := e.openOffer(); ok {
+		t.Error("the declined offer is still open")
+	}
+	last := ids[len(ids)-1]
+	if cur := e.int("SELECT task_id FROM retro_cursors WHERE project_id = ?", e.project); cur != last {
+		t.Errorf("cursor at task %d, want the offer's last %d", cur, last)
+	}
+	evs := e.retroEvents(evRetroDeclined)
+	if len(evs) != 1 || evs[0].Reason != "the trouble was the flaky runner, now fixed" || !equalIDs(evs[0].Tasks, offeredIDs(offer)) {
+		t.Fatalf("retro_declined = %+v, want the reason and tasks %v", evs, offeredIDs(offer))
+	}
+	if n := e.int("SELECT COUNT(*) FROM foreman_inbox i JOIN events v ON v.id = i.event_id WHERE v.kind = ?", evRetroDeclined); n != 0 {
+		t.Errorf("retro_declined inbox rows = %d, want none: the foreman's own answer wakes nobody", n)
+	}
+
+	// The declined tasks, and the one the offer left out, are never offered again.
+	e.retroClose()
+	if again, ok := e.openOffer(); ok {
+		t.Fatalf("offer after the decline = %v, want none", offeredIDs(again))
+	}
+	fresh := e.seedFlagged(1)
+	e.retroClose()
+	next, ok := e.openOffer()
+	if !ok || !equalIDs(offeredIDs(next), fresh) {
+		t.Errorf("offer after new trouble = %v, want only %v", offeredIDs(next), fresh)
+	}
+}
+
+// TestRetroDeclineRefusals: retro_decline refuses an empty reason, no
+// open offer — none made, or the last one declined — and an offer that
+// already has a retro task, writing nothing.
+func TestRetroDeclineRefusals(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.eng.DeclineRetroOffer(e.ctx, e.project, "not now"); err == nil || !strings.Contains(err.Error(), "no retro offer is open") {
+		t.Errorf("decline with no offer = %v, want no open offer", err)
+	}
+	e.offerOpen(2)
+	for _, reason := range []string{"", "  \n\t "} {
+		if _, err := e.eng.DeclineRetroOffer(e.ctx, e.project, reason); err == nil || !strings.Contains(err.Error(), "reason is required") {
+			t.Errorf("decline with reason %q = %v, want the reason required", reason, err)
+		}
+	}
+	if _, ok := e.openOffer(); !ok {
+		t.Fatal("a refused decline ended the offer")
+	}
+
+	res := e.createPlan([]PlanTask{retroTask()})
+	_, err := e.eng.DeclineRetroOffer(e.ctx, e.project, "not now")
+	if want := fmt.Sprintf("already has task %d", res.Tasks[0].TaskID); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("decline of a bound offer = %v, want %q", err, want)
+	}
+	if n := e.int("SELECT COUNT(*) FROM retro_offers WHERE declined_at IS NOT NULL OR decline_reason IS NOT NULL"); n != 0 {
+		t.Errorf("declined offers after refusals = %d, want none", n)
+	}
+	if n := len(e.retroEvents(evRetroDeclined)); n != 0 {
+		t.Errorf("retro_declined events after refusals = %d, want none", n)
 	}
 }
 

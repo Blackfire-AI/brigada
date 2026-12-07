@@ -45,6 +45,10 @@ var flagOrder = []string{
 	flagRestarted, flagNeedsHelp, flagLandFailed,
 }
 
+// retroOfferOpenSQL is the condition of an open offer (§14.1, §11): one
+// neither bound to a retro task, nor lapsed, nor declined.
+const retroOfferOpenSQL = `retro_task_id IS NULL AND lapsed_at IS NULL AND declined_at IS NULL`
+
 // retroOfferTask is one offered task as retro_offers.tasks keeps it.
 type retroOfferTask struct {
 	TaskID int64    `json:"task_id"`
@@ -188,7 +192,7 @@ func lapseRetroOfferTx(tx *sql.Tx, project, plan int64, now time.Time) error {
 	var id int64
 	var raw string
 	err := tx.QueryRow(`SELECT id, tasks FROM retro_offers
-		WHERE project_id = ? AND retro_task_id IS NULL AND lapsed_at IS NULL`, project).Scan(&id, &raw)
+		WHERE project_id = ? AND `+retroOfferOpenSQL, project).Scan(&id, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -216,8 +220,14 @@ func lapseRetroOfferTx(tx *sql.Tx, project, plan int64, now time.Time) error {
 // flagged tasks after the cursor reach retro_min_tasks, the newest of
 // them, at most retroOfferMax, become the offer, in the order they
 // settled, and retro_offered lands in the inbox, counting them all; the
-// caller's wake carries it. The cursor never moves
-// here: a retro task bound to the offer moves it (bindRetroOfferTx).
+// caller's wake carries it. While the project's newest offer is lapsed —
+// the one this close lapsed included — an offer is made only once
+// retro_min_tasks flagged tasks have settled after that offer's last
+// task, so the foreman is woken once per batch of new evidence, never
+// once per plan for the same tasks; the offer then holds the newest
+// flagged tasks after the cursor as any does. The cursor never moves
+// here: a retro task bound to the offer, or a decline, moves it
+// (bindRetroOfferTx, DeclineRetroOffer).
 func (e *Engine) retroOfferTx(tx *sql.Tx, project, plan int64, now time.Time) error {
 	if err := lapseRetroOfferTx(tx, project, plan, now); err != nil {
 		return err
@@ -253,6 +263,21 @@ func (e *Engine) retroOfferTx(tx *sql.Tx, project, plan int64, now time.Time) er
 	if flagged < need {
 		return nil
 	}
+	after, gated, err := lapsedOfferEndTx(tx, project)
+	if err != nil {
+		return err
+	}
+	if gated {
+		fresh := 0
+		for _, t := range offerTasks {
+			if t.settledAt > after.settledAt || (t.settledAt == after.settledAt && t.id > after.id) {
+				fresh++
+			}
+		}
+		if fresh < need {
+			return nil
+		}
+	}
 	older := max(flagged-retroOfferMax, 0)
 	offer, offerTasks = offer[older:], offerTasks[older:]
 	lines := make([]string, 0, len(offer))
@@ -279,6 +304,51 @@ func (e *Engine) retroOfferTx(tx *sql.Tx, project, plan int64, now time.Time) er
 	return inboxEventTx(tx, evRetroOffered, project, 0, 0, eventPayload{
 		Plan: plan, Tasks: ids, Count: int64(flagged), Reason: strings.Join(lines, "\n"),
 	}, now)
+}
+
+// lapsedOfferEndTx reads where the project's newest offer ends in the
+// order tasks settled when that offer lapsed (§14.1): its last task and
+// the moment it settled. gated is false when the newest offer did not
+// lapse — it is open, bound or declined — or the project has none.
+func lapsedOfferEndTx(tx *sql.Tx, project int64) (end settledTask, gated bool, err error) {
+	var raw string
+	var lapsed sql.NullString
+	err = tx.QueryRow(`SELECT tasks, lapsed_at FROM retro_offers WHERE project_id = ? ORDER BY id DESC LIMIT 1`, project).Scan(&raw, &lapsed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return settledTask{}, false, nil
+	}
+	if err != nil {
+		return settledTask{}, false, fmt.Errorf("read the newest retro offer of project %d: %w", project, err)
+	}
+	if !lapsed.Valid {
+		return settledTask{}, false, nil
+	}
+	var offered []retroOfferTask
+	if err := json.Unmarshal([]byte(raw), &offered); err != nil || len(offered) == 0 {
+		return settledTask{}, false, nil
+	}
+	end.id = offered[len(offered)-1].TaskID
+	at, err := settledMomentTx(tx, end.id)
+	if err != nil || !at.Valid {
+		return settledTask{}, false, err
+	}
+	end.settledAt = at.String
+	return end, true, nil
+}
+
+// settledMomentTx reads a task's place in the order tasks settled
+// (settledMomentSQL); NULL when it has not settled.
+func settledMomentTx(tx *sql.Tx, task int64) (sql.NullString, error) {
+	var at sql.NullString
+	err := tx.QueryRow(`SELECT `+settledMomentSQL+` FROM tasks t
+		LEFT JOIN landings l ON l.task_id = t.id WHERE t.id = ?`, task).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sql.NullString{}, nil
+	}
+	if err != nil {
+		return sql.NullString{}, fmt.Errorf("read when task %d settled: %w", task, err)
+	}
+	return at, nil
 }
 
 // foremanWakeableTx reports whether a judgment event would reach the
@@ -308,28 +378,59 @@ func (e *Engine) foremanWakeableTx(tx *sql.Tx, project int64, now time.Time) (bo
 // are never offered again. It refuses when no
 // offer is open; an offer that already has a task is not open.
 func bindRetroOfferTx(tx *sql.Tx, project, retroTask int64, now time.Time) error {
-	var id int64
-	var raw string
-	err := tx.QueryRow(`SELECT id, tasks FROM retro_offers
-		WHERE project_id = ? AND retro_task_id IS NULL AND lapsed_at IS NULL`, project).Scan(&id, &raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("project %d has no open retro offer", project)
-	}
+	id, offered, err := openRetroOfferTx(tx, project)
 	if err != nil {
-		return fmt.Errorf("read the open retro offer of project %d: %w", project, err)
-	}
-	var offered []retroOfferTask
-	if err := json.Unmarshal([]byte(raw), &offered); err != nil || len(offered) == 0 {
-		return fmt.Errorf("retro offer %d names no tasks", id)
+		return err
 	}
 	if _, err := tx.Exec(`UPDATE retro_offers SET retro_task_id = ? WHERE id = ?`, retroTask, id); err != nil {
 		return fmt.Errorf("bind task %d to retro offer %d: %w", retroTask, id, err)
 	}
+	return moveRetroCursorTx(tx, project, id, offered, now)
+}
+
+// openRetroOfferTx reads the project's open offer: its id and its tasks
+// in the order they settled. With none open it says why, as
+// noOpenRetroOfferTx words it.
+func openRetroOfferTx(tx *sql.Tx, project int64) (int64, []retroOfferTask, error) {
+	var id int64
+	var raw string
+	err := tx.QueryRow(`SELECT id, tasks FROM retro_offers
+		WHERE project_id = ? AND `+retroOfferOpenSQL, project).Scan(&id, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil, noOpenRetroOfferTx(tx, project)
+	}
+	if err != nil {
+		return 0, nil, fmt.Errorf("read the open retro offer of project %d: %w", project, err)
+	}
+	var offered []retroOfferTask
+	if err := json.Unmarshal([]byte(raw), &offered); err != nil || len(offered) == 0 {
+		return 0, nil, fmt.Errorf("retro offer %d names no tasks", id)
+	}
+	return id, offered, nil
+}
+
+// noOpenRetroOfferTx is the refusal of an answer to an offer when none is
+// open (§14.1): it names the retro task when the newest offer already has
+// one, and otherwise says no offer is open.
+func noOpenRetroOfferTx(tx *sql.Tx, project int64) error {
+	var bound sql.NullInt64
+	err := tx.QueryRow(`SELECT retro_task_id FROM retro_offers WHERE project_id = ? ORDER BY id DESC LIMIT 1`, project).Scan(&bound)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read the last retro offer of project %d: %w", project, err)
+	}
+	if bound.Valid {
+		return fmt.Errorf("the retro offer already has task %d: a retro answers an open offer, and this one is taken (§14.1)", bound.Int64)
+	}
+	return fmt.Errorf("no retro offer is open: a retro task or a decline answers the open offer a retro_offered event made (§14.1)")
+}
+
+// moveRetroCursorTx moves the project's retro cursor to the last task of
+// the answered offer (§14.1), at the moment it settled.
+func moveRetroCursorTx(tx *sql.Tx, project, id int64, offered []retroOfferTask, now time.Time) error {
 	last := offered[len(offered)-1].TaskID
-	var at sql.NullString
-	if err := tx.QueryRow(`SELECT `+settledMomentSQL+` FROM tasks t
-		LEFT JOIN landings l ON l.task_id = t.id WHERE t.id = ?`, last).Scan(&at); err != nil {
-		return fmt.Errorf("read when task %d settled: %w", last, err)
+	at, err := settledMomentTx(tx, last)
+	if err != nil {
+		return err
 	}
 	if !at.Valid {
 		return fmt.Errorf("retro offer %d's last task %d has not settled", id, last)
@@ -340,6 +441,46 @@ func bindRetroOfferTx(tx *sql.Tx, project, retroTask int64, now time.Time) error
 		return fmt.Errorf("move the retro cursor of project %d: %w", project, err)
 	}
 	return nil
+}
+
+// DeclineRetroOffer is the foreman's retro_decline (§14.1): it ends the
+// project's open offer with the reason, records retro_declined with the
+// reason and the offer's tasks, and moves the cursor to the offer's last
+// task as a bound retro does, so the declined tasks, and the older ones
+// the offer left out, are never offered again and the next offer waits
+// for retro_min_tasks flagged tasks that settle after it. It refuses an
+// empty reason, no open offer, and an offer that already has a retro
+// task. It returns the declined offer's tasks in the order they settled.
+func (e *Engine) DeclineRetroOffer(ctx context.Context, project int64, reason string) ([]int64, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return nil, fmt.Errorf("reason is required: say why the retro offer is declined")
+	}
+	var ids []int64
+	err := e.store.Update(ctx, func(tx *sql.Tx) error {
+		now := e.cfg.Now()
+		id, offered, err := openRetroOfferTx(tx, project)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE retro_offers SET declined_at = ?, decline_reason = ? WHERE id = ?`,
+			fmtTime(now), reason, id); err != nil {
+			return fmt.Errorf("decline retro offer %d: %w", id, err)
+		}
+		if err := moveRetroCursorTx(tx, project, id, offered, now); err != nil {
+			return err
+		}
+		ids = make([]int64, 0, len(offered))
+		for _, t := range offered {
+			ids = append(ids, t.TaskID)
+		}
+		_, err = appendEventTx(tx, evRetroDeclined, project, 0, 0, eventPayload{Tasks: ids, Reason: reason}, now)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("decline the retro offer: %w", err)
+	}
+	return ids, nil
 }
 
 // refuseRetroPlanTx checks a plan that holds a retro task (§14.1): the
@@ -391,22 +532,13 @@ func refuseRetroPlanTx(tx *sql.Tx, project int64, tasks []PlanTask) error {
 	}
 	var open int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM retro_offers
-		WHERE project_id = ? AND retro_task_id IS NULL AND lapsed_at IS NULL`, project).Scan(&open); err != nil {
+		WHERE project_id = ? AND `+retroOfferOpenSQL, project).Scan(&open); err != nil {
 		return fmt.Errorf("read the open retro offer of project %d: %w", project, err)
 	}
 	if open > 0 {
 		return nil
 	}
-	// No open offer: say whether the last one was already answered.
-	var bound sql.NullInt64
-	err := tx.QueryRow(`SELECT retro_task_id FROM retro_offers WHERE project_id = ? ORDER BY id DESC LIMIT 1`, project).Scan(&bound)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("read the last retro offer of project %d: %w", project, err)
-	}
-	if bound.Valid {
-		return fmt.Errorf("the retro offer already has task %d: a retro answers an open offer, and this one is taken (§14.1)", bound.Int64)
-	}
-	return fmt.Errorf("no retro offer is open: a retro task answers the open offer a retro_offered event made (§14.1)")
+	return noOpenRetroOfferTx(tx, project)
 }
 
 // retroTaskTx reports whether the task is a retro (§14): its jobs are
@@ -470,7 +602,7 @@ type StatusRetroOfferTask struct {
 func statusRetroOffersTx(tx *sql.Tx, project int64) ([]StatusRetroOffer, error) {
 	query := `SELECT o.project_id, o.offered_at, o.tasks FROM retro_offers o
 		JOIN projects p ON p.id = o.project_id
-		WHERE p.archived_at IS NULL AND o.retro_task_id IS NULL AND o.lapsed_at IS NULL`
+		WHERE p.archived_at IS NULL AND o.retro_task_id IS NULL AND o.lapsed_at IS NULL AND o.declined_at IS NULL`
 	args := []any{}
 	if project != 0 {
 		query += " AND o.project_id = ?"
