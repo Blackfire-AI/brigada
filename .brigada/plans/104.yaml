@@ -36,6 +36,6 @@ tasks:
     effort: medium
     skills: ["docs-change"]
     refs: [329]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
