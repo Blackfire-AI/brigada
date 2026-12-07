@@ -151,7 +151,7 @@ tasks:
     skills: ["docs-change"]
     closes: [329]
     wait_landed: true
-    state: running
+    state: reviewing
     branch: "brigada/task-634"
     rounds: 1
   - id: 636
