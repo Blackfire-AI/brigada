@@ -147,7 +147,7 @@ func TestSessionWorktreeRunsWhereItsSessionStarted(t *testing.T) {
 	if fix.dir != path {
 		t.Errorf("the fix round runs at %s, want the work job's %s", fix.dir, path)
 	}
-	if out := git(t, fix.dir, "log", "--oneline", "-1"); !strings.Contains(out, "the work") {
+	if out := git(t, fix.dir, "log", "--oneline", "-2"); !strings.Contains(out, "the work") { // under the runner's Brigada-Run stamp
 		t.Errorf("the fix worktree starts at %q, want the pushed work", strings.TrimSpace(out))
 	}
 	entries, err := os.ReadDir(filepath.Join(cfg.StateDir, "worktrees"))
@@ -538,7 +538,7 @@ func TestFixJobContinuesTheBranch(t *testing.T) {
 	if fix.branch != "brigada/task-5" {
 		t.Errorf("fix branch = %q, want the task's brigada/task-5", fix.branch)
 	}
-	if out := git(t, fix.dir, "log", "--oneline", "-1"); !strings.Contains(out, "the work") {
+	if out := git(t, fix.dir, "log", "--oneline", "-2"); !strings.Contains(out, "the work") { // under the runner's Brigada-Run stamp
 		t.Errorf("the fix worktree starts at %q, want the pushed work", strings.TrimSpace(out))
 	}
 	git(t, fix.dir, "commit", "--allow-empty", "-m", "the fix")

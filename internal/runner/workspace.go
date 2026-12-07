@@ -98,13 +98,76 @@ type workspace struct {
 	// the worker to resolve (§7.1): the merge's own set, which the review
 	// after the round names. Empty for a clean merge or no conflict round.
 	conflictPaths []string
+	// run is the Brigada-Run stamp of a work job (runStampOf), put on the
+	// head of every push of its result and read back to recognise a remote
+	// head an earlier lease or job of the same task run pushed (§5.4); nil
+	// for any other job, which stamps and recognises nothing.
+	run *runStamp
+	// ownStart is whether the worktree started at such a head: the run's
+	// earlier work, which a stopped run still holds and reports (§5.6).
+	ownStart bool
+}
+
+// runTrailer is the trailer the runner's commit on a work job's task
+// branch carries (§5.4): Brigada-Run: <task id>/<run>/<job id>/<attempt>,
+// the run being the grant's session generation — the task's restarts so
+// far, kept by a re-lease of the job and by the publish retry of the
+// same run — and the job and attempt the lease that pushed it.
+const runTrailer = "Brigada-Run"
+
+// runStamp is one Brigada-Run value.
+type runStamp struct{ task, run, job, attempt int64 }
+
+func (s runStamp) String() string {
+	return fmt.Sprintf("%d/%d/%d/%d", s.task, s.run, s.job, s.attempt)
+}
+
+// parseRunStamp reads a Brigada-Run value; false for one that is not
+// four numbers.
+func parseRunStamp(v string) (runStamp, bool) {
+	var s runStamp
+	parts := strings.Split(strings.TrimSpace(v), "/")
+	if len(parts) != 4 {
+		return s, false
+	}
+	nums := []*int64{&s.task, &s.run, &s.job, &s.attempt}
+	for i, part := range parts {
+		n, err := strconv.ParseInt(part, 10, 64)
+		if err != nil {
+			return runStamp{}, false
+		}
+		*nums[i] = n
+	}
+	return s, true
+}
+
+// ownedBy reports whether a head stamped s is the work of stamp own's
+// task run from a lease no later than own's: the same task and run, and
+// an earlier job — the one a publish retry follows — or the same job at
+// an earlier or the same attempt. A later lease's or job's head is not
+// own: a stale attempt that outlived its lease never replaces what the
+// newer one published.
+func (s runStamp) ownedBy(own runStamp) bool {
+	if s.task != own.task || s.run != own.run {
+		return false
+	}
+	return s.job < own.job || (s.job == own.job && s.attempt <= own.attempt)
+}
+
+// runStampOf is a work job's Brigada-Run stamp; nil for any other kind.
+func runStampOf(grant *api.JobGrant) *runStamp {
+	if engine.Kind(grant.Kind) != engine.KindWork {
+		return nil
+	}
+	return &runStamp{task: grant.TaskID, run: grant.SessionGen, job: grant.JobID, attempt: grant.Attempt}
 }
 
 // prepareWorkspace materializes the workspace for a leased job (§5.1):
 // the repo's mirror is cloned or fetched, then the worktree is added on
-// the grant's branch — a work job's from the base ref, a fix round's
-// from the head of the task's branch as the remote holds it, so the
-// round builds on the work before it. A repo without a URL is refused
+// the grant's branch — a work job's from the base ref, or from the head
+// an earlier lease or job of its own task run pushed (§5.4), a fix
+// round's from the head of the task's branch as the remote holds it, so
+// the round builds on the work before it. A repo without a URL is refused
 // outright (product §5 rule 4: repos are addressed by URL): no clone,
 // no worktree, no worker. A review job takes the other worktree (§7):
 // the task's result branch, read-only.
@@ -124,6 +187,7 @@ func prepareWorkspace(ctx context.Context, cfg *Config, grant *api.JobGrant) (*w
 		branch:  grantBranch(grant),
 		repoURL: grant.RepoURL,
 		gitEnv:  cfg.GitEnv,
+		run:     runStampOf(grant),
 	}
 	// The mirror is shared by every job of the repo, and a concurrent
 	// runner has several in flight: its clone, fetches and worktree
@@ -152,7 +216,9 @@ func prepareWorkspace(ctx context.Context, cfg *Config, grant *api.JobGrant) (*w
 	// its own branch, which then is the lease; otherwise the worktree did
 	// not start from the remote's branch, and the lease stays empty: only
 	// a branch that does not exist yet is created, and one that exists is
-	// refused rather than overwritten.
+	// refused rather than overwritten. A work job whose remote branch tip its
+	// own task run pushed from an earlier lease (its Brigada-Run trailer)
+	// starts there instead.
 	leaseFromStart := false
 	if isFixJob(grant) && grant.Branch != "" {
 		// The round continues the task's branch (§3): the worktree
@@ -174,6 +240,20 @@ func prepareWorkspace(ctx context.Context, cfg *Config, grant *api.JobGrant) (*w
 			start = grant.Branch
 			leaseFromStart = true
 		}
+	} else if own, err := w.remoteBranchIsOwn(ctx, grant.Branch); err != nil {
+		return nil, err
+	} else if own {
+		// A work job re-leased after its earlier attempt pushed (issue
+		// #307), or the publish retry of the same task run: the remote's
+		// branch tip carries this task run's Brigada-Run trailer from an
+		// earlier lease or job (runStamp.ownedBy), so the head is the
+		// run's own. The worktree starts there, as a seeded attempt's
+		// does, and leases on it; a tip anyone else moved, or a later
+		// lease of the run pushed, is not own, and the job starts from
+		// the base with the empty lease.
+		start = grant.Branch
+		leaseFromStart = true
+		w.ownStart = true
 	} else if grant.SeedBranch != "" {
 		// A stop-running restart's fresh attempt (§5.6) carries on the
 		// stopped run's work: the worktree starts at the head of the
@@ -235,8 +315,8 @@ func prepareWorkspace(ctx context.Context, cfg *Config, grant *api.JobGrant) (*w
 		}
 	}
 	named := baseRef
-	if grant.SeedBranch != "" && start == grant.SeedBranch {
-		named = start // the seeded attempt is told the branch it carries on
+	if (grant.SeedBranch != "" && start == grant.SeedBranch) || w.ownStart {
+		named = start // the seeded or own-head attempt is told the branch it carries on
 	}
 	grant.Prompt = prompt.WithWorkerBase(grant.Prompt, named, w.base)
 	return w, nil
@@ -597,11 +677,74 @@ func (w *workspace) fetchBranch(ctx context.Context, branch string) error {
 	return nil
 }
 
+// remoteBranchIsOwn reports whether the remote holds branch with a tip
+// whose Brigada-Run trailer names this work job's task run from a lease
+// no later than its own (runStamp.ownedBy, §5.4),
+// fetching it into the mirror by name to read it. A job that stamps no
+// trailer, or no branch, recognises nothing; a remote that cannot be
+// asked fails the job, as for a fix round.
+func (w *workspace) remoteBranchIsOwn(ctx context.Context, branch string) (bool, error) {
+	if w.run == nil || branch == "" {
+		return false, nil
+	}
+	_, holds, err := w.remoteBranch(ctx, branch)
+	if err != nil || !holds {
+		return false, err
+	}
+	if err := w.fetchBranch(ctx, branch); err != nil {
+		return false, err
+	}
+	return w.carriesRun(ctx, "--git-dir", w.mirror, "refs/heads/"+branch, runStamp.ownedBy), nil
+}
+
+// carriesRun reports whether the commit rev, read in the repository the
+// git location arguments name, carries a Brigada-Run trailer that match
+// accepts against this job's stamp. A commit that cannot be read
+// carries none.
+func (w *workspace) carriesRun(ctx context.Context, where, repo, rev string, match func(s, own runStamp) bool) bool {
+	if w.run == nil {
+		return false
+	}
+	out, err := w.git(ctx, where, repo, "log", "-1", "--format=%(trailers:key="+runTrailer+",valueonly)", rev, "--")
+	if err != nil {
+		return false
+	}
+	for _, v := range strings.Split(string(out), "\n") {
+		if s, ok := parseRunStamp(v); ok && match(s, *w.run) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameStamp is the match of a head stamped by this very lease.
+func sameStamp(s, own runStamp) bool { return s == own }
+
+// stampRun makes sure the worktree's head carries this work job's
+// Brigada-Run trailer before its result is pushed (§5.4): the runner's
+// commit of the leftovers carries it, and a head without it gets an
+// empty commit that does. A job with no trailer stamps nothing.
+func (w *workspace) stampRun(ctx context.Context) error {
+	if w.run == nil || w.carriesRun(ctx, "-C", w.dir, "HEAD", sameStamp) {
+		return nil
+	}
+	msg := "brigada runner: publish the run's result\n\n" + runTrailer + ": " + w.run.String()
+	if out, err := w.git(ctx, "-C", w.dir, "commit", "--allow-empty", "-m", msg); err != nil {
+		return fmt.Errorf("commit the run's trailer: %w", trimCmdError(out, err))
+	}
+	return nil
+}
+
 // holdsWork reports whether the worktree holds anything beyond the base
 // it was built on: a commit the worker made, or edits it left behind. A
 // run the runner stopped early pushes only when it does (§5.6) — the
 // work is not lost, but an empty result branch is noise, not a result.
+// A worktree started at its own task run's pushed head holds that work
+// already, against the task's base.
 func (w *workspace) holdsWork(ctx context.Context) bool {
+	if w.ownStart {
+		return true
+	}
 	if out, err := w.git(ctx, "-C", w.dir, "status", "--porcelain"); err == nil && strings.TrimSpace(string(out)) != "" {
 		return true
 	}
@@ -731,9 +874,16 @@ func leaseRejected(out []byte) bool {
 // the branch still holds the commit the job started from (or still does
 // not exist, when it did not), so a worker that rewrote its own pushed
 // branch — an amend, a rebuild on a new base — publishes, and a branch
-// someone else moved meanwhile is refused with a *leaseRefusedError.
+// someone else moved meanwhile is refused with a *leaseRefusedError. A
+// work job's head is stamped with its Brigada-Run trailer first
+// (stampRun), and a remote head whose trailer names the same task run
+// from an earlier lease or job — the run's own push — is leased on
+// rather than refused (issue #307); a later lease's head is refused.
 func (w *workspace) ensurePushed(ctx context.Context) error {
 	if err := w.commitLeftovers(ctx, false); err != nil {
+		return err
+	}
+	if err := w.stampRun(ctx); err != nil {
 		return err
 	}
 	head, err := w.worktreeHead(ctx)
@@ -753,6 +903,12 @@ func (w *workspace) ensurePushed(ctx context.Context) error {
 		// worktree lacks is another writer's, and the job's start stays
 		// the lease.
 		if _, err := w.git(ctx, "-C", w.dir, "merge-base", "--is-ancestor", remote, head); err == nil {
+			lease = remote
+		} else if w.remoteHeadIsOwn(ctx, remote) {
+			// A head this job's own task run pushed — its Brigada-Run
+			// trailer names the same task and run, and an earlier lease
+			// of the job or the job a publish retry follows (issue
+			// #307) — is the run's own work, and the lease.
 			lease = remote
 		}
 	}
@@ -775,6 +931,21 @@ func (w *workspace) ensurePushed(ctx context.Context) error {
 	}
 	w.leaseSHA = head // a later push of this workspace leases on what this one published
 	return nil
+}
+
+// remoteHeadIsOwn reports whether the remote's head sha of the task
+// branch carries a Brigada-Run trailer of this job's task run from a
+// lease no later than its own (runStamp.ownedBy), fetching the branch
+// into the worktree's object store, without moving any ref, to read it.
+// A branch that moved again between the two asks is not recognised.
+func (w *workspace) remoteHeadIsOwn(ctx context.Context, sha string) bool {
+	if w.run == nil {
+		return false
+	}
+	if _, err := w.git(ctx, "-C", w.dir, "fetch", "--no-tags", "--no-write-fetch-head", w.repoURL, "refs/heads/"+w.branch); err != nil {
+		return false
+	}
+	return w.carriesRun(ctx, "-C", w.dir, sha, runStamp.ownedBy)
 }
 
 // branchGuardError is a worktree the branch guard refused (§5.2): the
@@ -959,6 +1130,9 @@ func (w *workspace) commitLeftovers(ctx context.Context, salvage bool) error {
 	msg := "brigada runner: the worker's uncommitted changes"
 	if aborted {
 		msg = "brigada runner: the worker's uncommitted changes (an unfinished merge was aborted)"
+	}
+	if !salvage && w.run != nil {
+		msg += "\n\n" + runTrailer + ": " + w.run.String() // the result's push carries it (§5.4)
 	}
 	if out, err := w.git(ctx, "-C", w.dir, "commit", "-m", msg); err != nil {
 		return fmt.Errorf("commit the worker's uncommitted changes: %w", trimCmdError(out, err))
