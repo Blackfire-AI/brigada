@@ -151,8 +151,8 @@ tasks:
     skills: ["docs-change"]
     closes: [329]
     wait_landed: true
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-634"
     rounds: 0
   - id: 636
     name: "design"
