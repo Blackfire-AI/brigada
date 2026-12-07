@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 106
-title: "v1.1.0 fix pass: changelog for plan 105"
+title: "retro_decline acts on the offer open now (no idempotency replay)"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-11-04T22:24:20.79879Z
-updated: 2026-11-04T22:39:03.035568Z
+state: reviewing
+created: 2026-12-07T14:24:06.049193155Z
+updated: 2026-12-07T14:24:06.049193155Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,17 +19,22 @@ updated: 2026-11-04T22:39:03.035568Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 352
-    name: "changelog-105"
-    title: "CHANGELOG entries for #172, #173, #180, #182"
+  - id: 654
+    name: "retro-decline-nokey"
+    title: "retro_decline sends no idempotency key, so it acts on the offer open now"
     class: "implement"
     deps: []
     base: ""
     tier: light
-    effort: low
-    skills: ["docs-change"]
-    state: done
-    branch: "brigada/task-352"
+    effort: medium
+    skills: ["bugfix"]
+    state: pending
+    branch: ""
     rounds: 0
