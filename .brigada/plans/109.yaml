@@ -49,9 +49,9 @@ tasks:
     tier: heavy
     effort: medium
     refs: [335]
-    state: reviewing
+    state: running
     branch: "brigada/task-661"
-    rounds: 0
+    rounds: 1
   - id: 662
     name: "outside-surfaces"
     title: "Outside findings surfaces: plan_done, wake, notification, brigada retro, API (Refs #335)"
