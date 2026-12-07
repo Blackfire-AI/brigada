@@ -111,8 +111,8 @@ tasks:
     effort: medium
     skills: ["surface-parity"]
     refs: [329]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-631"
     rounds: 0
   - id: 632
     name: "decline-defaults"
