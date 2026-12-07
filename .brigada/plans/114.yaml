@@ -35,6 +35,6 @@ tasks:
     tier: heavy
     effort: medium
     retro: true
-    state: reviewing
+    state: running
     branch: "brigada/task-682"
-    rounds: 0
+    rounds: 1
