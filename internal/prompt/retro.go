@@ -277,16 +277,16 @@ func retroEffectLines(e RetroEffect) []string {
 // retro's commit, the text, its state and both sides of the comparison
 // (§14.5), cut at RetroEffectBound bytes.
 func retroEffectLine(commit string, t RetroTextEffect) string {
-	before := "before it " + retroWindowText(t.Before)
+	before := "before it " + RetroWindowText(t.Before)
 	if t.Before.None {
 		before = "before it no tasks: the retro added the text"
 	}
 	return cutBytes(fmt.Sprintf("- retro %s changed %s, %s: with it %s; %s",
-		commit, oneLineData(t.Text), oneLineData(t.State), retroWindowText(t.With), before), RetroEffectBound)
+		commit, oneLineData(t.Text), oneLineData(t.State), RetroWindowText(t.With), before), RetroEffectBound)
 }
 
 // retroWindowText renders one side's counts, marked when too few.
-func retroWindowText(w RetroWindow) string {
+func RetroWindowText(w RetroWindow) string {
 	few := ""
 	if w.TooFew() {
 		few = " (too few to compare)"

@@ -317,3 +317,16 @@ func TestRetroPromptsCarryTheBases(t *testing.T) {
 		t.Errorf("retroBaseRole = %q, want the plain word kept", got)
 	}
 }
+
+// TestRetroWindowText: one side of the comparison reads the same in the
+// effect lines and in brigada retro (§14.5): marked below the minimum,
+// unmarked from it on.
+func TestRetroWindowText(t *testing.T) {
+	few := RetroWindowText(RetroWindow{Tasks: RetroCompareMin - 1, Flagged: 2})
+	if want := "9 tasks (too few to compare), 2 flagged, 0 fix rounds, 0 needs_help, 0 failed landings"; few != want {
+		t.Errorf("RetroWindowText = %q, want %q", few, want)
+	}
+	if got := RetroWindowText(RetroWindow{Tasks: RetroCompareMin}); strings.Contains(got, "too few") {
+		t.Errorf("RetroWindowText = %q, want no mark", got)
+	}
+}

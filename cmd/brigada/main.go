@@ -115,6 +115,9 @@ Commands:
 	                readable lines (--check, --tail N, --follow, --task N).
 	stats           Show attempts, successes, rate and confidence per
 	                agent, class and repo.
+	retro [<task-id>]
+	                Show a project's retro offers and how each ended, or
+	                one retro whole (--repo URL, --json; experimental).
 	capacity        Show the agents' caps, quota and queues, and each
 	                cap layer's use (--project URL).
 	top             Watch the engine full-screen: agents, jobs, queue,
@@ -201,6 +204,7 @@ var commands = map[string]command{
 	"project":      {name: "project", run: runProject, subcommands: projectCommands},
 	"history":      {name: "history", run: runHistory},
 	"stats":        {name: "stats", run: runStats},
+	"retro":        {name: "retro", run: runRetro},
 	"capacity":     {name: "capacity", run: runCapacity},
 	"top":          {name: "top", run: runTop},
 	"cancel":       {name: "cancel", run: runCancel},

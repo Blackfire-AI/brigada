@@ -53,6 +53,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/health", s.handleHealth)
 	mux.HandleFunc("/v1/status", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleStatus))
 	mux.HandleFunc("/v1/stats", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleStats))
+	// The retros group (§12.1, §14.5): read-only, behind `brigada retro`.
+	mux.HandleFunc("/v1/retros", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleRetroList))
+	mux.HandleFunc("/v1/retros/{id}", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleRetroGet))
 	mux.HandleFunc("/v1/agents/reset", s.authed([]string{roleClient, roleAdmin}, s.handleAgentReset))
 	mux.HandleFunc("/v1/capacity", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.handleCapacity))
 	mux.HandleFunc("/v1/runner/register", s.authed([]string{roleRunner}, s.handleRegister))

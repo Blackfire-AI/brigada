@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -113,6 +114,133 @@ func TestStatusAndHistoryShowTheRetro(t *testing.T) {
 			if !strings.Contains(got, want) {
 				t.Errorf("%v lacks %q:\n%s", tc.args, want, got)
 			}
+		}
+	}
+}
+
+// TestRetroCommand: `brigada retro` and `brigada retro <id>` over a real
+// engine and its API (§14.5): an empty project, then a lapsed, a
+// declined, a bound and applied, and an open offer, the comparison's
+// sides marked too few to compare; --json on both; the usage errors.
+func TestRetroCommand(t *testing.T) {
+	ctx := context.Background()
+	state := testsupport.ShortStateDir(t)
+	paths := lifecycle.PathsOf(state)
+	st := openFreshStore(t, paths.Store)
+	t.Cleanup(func() { st.Close() })
+	if err := lifecycle.EnsureTokenFile(paths.Tokens); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := api.New(ctx, st, engine.New(st, engine.Config{}), nil, paths.Tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldConnect := connectClient
+	connectClient = func(_ context.Context, rt *runtime, role string, _ bool, stderr io.Writer) (*api.Client, int) {
+		_, token, err := lifecycle.TokenForRole(lifecycle.PathsOf(rt.stateDir).Tokens, role)
+		if err != nil {
+			return nil, fail(stderr, err)
+		}
+		return api.NewClientWithHTTPClient(&http.Client{Transport: historyTransport{handler: srv.Handler()}}, token), 0
+	}
+	t.Cleanup(func() { connectClient = oldConnect })
+	const repo = "example.invalid/org/app"
+	seed := func(query string, args ...any) {
+		t.Helper()
+		if err := st.Update(ctx, func(tx *sql.Tx) error {
+			_, err := tx.Exec(query, args...)
+			return err
+		}); err != nil {
+			t.Fatalf("seed %q: %v", query, err)
+		}
+	}
+	retro := func(args ...string) (string, string, int) {
+		var out, errb bytes.Buffer
+		full := append([]string{"retro", "--state-dir", state, "--no-start"}, args...)
+		code := run(ctx, full, &out, &errb)
+		return out.String(), errb.String(), code
+	}
+	golden := func(want string, args ...string) {
+		t.Helper()
+		got, errs, code := retro(args...)
+		if code != 0 || got != want {
+			t.Errorf("retro %v: exit %d, stderr %q\ngot:\n%s\nwant:\n%s", args, code, errs, got, want)
+		}
+	}
+
+	const ts = "2026-11-01T09:00:00.000000000Z"
+	seed(`INSERT INTO projects (id, repo_url, default_branch, settings, foreman_harness, foreman_model, created_at, updated_at)
+		VALUES (1, ?, 'main', '{}', 'claude', 'sonnet', ?, ?)`, repo, ts, ts)
+	golden("no retro offers: example.invalid/org/app (project #1)\n", "--repo", repo)
+	golden(`{"project_id":1,"repo_url":"example.invalid/org/app","offers":[]}`+"\n", "--repo", repo, "--json")
+
+	seed(`INSERT INTO plans (id, project_id, title, state, created_at, updated_at) VALUES (1, 1, 'flaky work', 'done', ?, ?)`, ts, ts)
+	seed(`INSERT INTO tasks (id, plan_id, title, spec, class, state, base_ref, caps, skills, settled_at, created_at, updated_at)
+		VALUES (1, 1, 'fix the parser', 'the spec', 'implement', 'retired', 'main', '{}', '[{"name":"go"}]', ?, ?, ?)`, ts, ts, ts)
+	const offered = `[{"task_id":1,"flags":["needs_help","restarted"]}]`
+	seed(`INSERT INTO retro_offers (project_id, tasks, offered_at, lapsed_at) VALUES (1, ?, '2026-11-01T10:00:00Z', '2026-11-02T10:00:00Z')`, offered)
+	const task = "  task #1 fix the parser skills:go flags:needs_help,restarted\n"
+	const head = "retro offers: example.invalid/org/app (project #1)\n"
+	lapsed := "\noffered 2026-11-01T10:00:00Z — lapsed 2026-11-02T10:00:00Z\n" + task
+	golden(head+lapsed, "--repo", repo)
+
+	seed(`INSERT INTO retro_offers (project_id, tasks, offered_at, declined_at, decline_reason)
+		VALUES (1, ?, '2026-11-03T10:00:00Z', '2026-11-04T10:00:00Z', ?)`, offered, "the runner was\nat fault")
+	declined := "\noffered 2026-11-03T10:00:00Z — declined 2026-11-04T10:00:00Z: the runner was at fault\n" + task
+	golden(head+declined+lapsed, "--repo", repo)
+
+	seed(`INSERT INTO tasks (id, plan_id, title, spec, class, state, base_ref, caps, retro, created_at, updated_at)
+		VALUES (2, 1, 'retro', 'look at the questions', 'implement', 'done', 'main', '{}', 1, ?, ?)`, ts, ts)
+	seed(`INSERT INTO retro_offers (project_id, tasks, offered_at, retro_task_id) VALUES (1, ?, '2026-11-05T10:00:00Z', 2)`, offered)
+	seed(`INSERT INTO jobs (id, project_id, task_id, kind, key, mode, prompt, status, result, created_at, updated_at)
+		VALUES (7, 1, 2, 'work', 'task:2', 'fresh', '', 'done', ?, ?, ?)`,
+		`{"result":"{\"status\":\"done\",\"commit_message\":\"retro: ask early\\n\\nAdded: ask early (task 1).\"}"}`, ts, ts)
+	seed(`INSERT INTO jobs (id, project_id, task_id, kind, key, mode, prompt, status, result, created_at, updated_at)
+		VALUES (8, 1, 2, 'review', 'task:2', 'fresh', '', 'done', ?, ?, ?)`,
+		`{"result":"{\"verdict\":\"approve\",\"findings\":\"\\u001b[2Jthe rule answers task 1\"}"}`, ts, ts)
+	seed(`INSERT INTO events (kind, project_id, task_id, payload, created_at) VALUES ('retro_applied', 1, 2, ?, '2026-11-06T09:00:00.000000000Z')`,
+		`{"commit":"c0ffee1234567890","retro_texts":[{"key":"instructions.worker","old":"aaaaaaaaaaaaaaaa","new":"bbbbbbbbbbbbbbbb"},{"key":"skill.go","new":"cccccccccccccccc"}]}`)
+	const applied = "  applied c0ffee1234567890\n" +
+		"    instructions.worker: removed\n" +
+		"      with it: 0 tasks (too few to compare), 0 flagged, 0 fix rounds, 0 needs_help, 0 failed landings\n" +
+		"      before it: 1 tasks (too few to compare), 0 flagged, 0 fix rounds, 0 needs_help, 0 failed landings\n" +
+		"    skill.go: removed\n" +
+		"      with it: 0 tasks (too few to compare), 0 flagged, 0 fix rounds, 0 needs_help, 0 failed landings\n" +
+		"      before it: no tasks: the retro added the text\n"
+	bound := "\noffered 2026-11-05T10:00:00Z — retro task #2 done\n" + task + applied
+	seed(`INSERT INTO retro_offers (project_id, tasks, offered_at) VALUES (1, ?, '2026-11-07T10:00:00Z')`, offered)
+	open := "\noffered 2026-11-07T10:00:00Z — open\n" + task
+	golden(head+open+bound+declined+lapsed, "--repo", repo)
+
+	golden("retro task #2 done (project #1): retro\n"+
+		"\noffered 2026-11-05T10:00:00Z\n"+task+
+		"\nspec:\n  look at the questions\n"+
+		"\ncommit: c0ffee1234567890\n"+
+		"\ncommit message:\n  retro: ask early\n\n  Added: ask early (task 1).\n"+
+		"\nreview job 8, approve:\n  [2Jthe rule answers task 1\n"+
+		"\n"+applied, "2")
+	// A flag after the id is read too.
+	got, errs, code := retro("2", "--json")
+	var detail engine.RetroDetail
+	if code != 0 || json.Unmarshal([]byte(got), &detail) != nil || detail.TaskID != 2 ||
+		detail.Applied == nil || !detail.Applied.Texts[0].With.TooFewToCompare {
+		t.Errorf("retro 2 --json: exit %d, stderr %q, got %s", code, errs, got)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"1"}, 1, "task 1 is not a retro task"},
+		{[]string{"--repo", "example.invalid/org/other"}, 1, "no project for repo"},
+		{[]string{"two"}, 2, "task id must be a positive integer"},
+		{[]string{"2", "3"}, 2, "retro takes at most one task id"},
+		{[]string{"--repo", repo, "2"}, 2, "--repo cannot be combined with a task id"},
+		{[]string{"--jsn"}, 2, "flag provided but not defined: -jsn"},
+	} {
+		if _, errs, code := retro(tc.args...); code != tc.code || !strings.Contains(errs, tc.want) {
+			t.Errorf("retro %v: exit %d, stderr %q; want %d and %q", tc.args, code, errs, tc.code, tc.want)
 		}
 	}
 }
