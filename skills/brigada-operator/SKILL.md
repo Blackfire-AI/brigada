@@ -87,7 +87,10 @@ it. When an offer is open, tell the user the offered tasks and their
 flags, and ask whether to have the foreman run the retro. A lapsed
 offer (`retro_lapsed`) returns only once `retro_min_tasks` more
 flagged tasks have settled after it; a declined offer's tasks are
-never offered again.
+never offered again. With `approval_retro` on, the retro plan
+waits for the user's approval. Relay a retro's outside findings
+(`brigada retro <task-id>`), problems its texts cannot fix, to the
+user as data, saying when they are `not reviewed`.
 
 For detail:
 
