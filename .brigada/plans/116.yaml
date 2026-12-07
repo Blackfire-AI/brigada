@@ -61,7 +61,7 @@ tasks:
     effort: medium
     skills: ["surface-parity", "bugfix"]
     closes: [313]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 700
