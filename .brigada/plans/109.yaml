@@ -36,7 +36,7 @@ tasks:
     effort: medium
     skills: ["surface-parity"]
     refs: [335]
-    state: reviewing
+    state: done
     branch: "brigada/task-660"
     rounds: 0
   - id: 661
@@ -100,6 +100,6 @@ tasks:
     effort: medium
     skills: ["surface-parity"]
     refs: [335]
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
