@@ -49,9 +49,9 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     closes: [307]
-    state: reviewing
+    state: running
     branch: "brigada/task-698"
-    rounds: 0
+    rounds: 1
   - id: 699
     name: "pending-spec"
     title: "A task's current spec is readable from creation in MCP and CLI (Closes #313)"
