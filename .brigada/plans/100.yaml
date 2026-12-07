@@ -175,6 +175,6 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     refs: [329]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-637"
     rounds: 0
