@@ -48,8 +48,8 @@ tasks:
     effort: medium
     skills: ["schema-migration", "surface-parity"]
     refs: [329]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-624"
     rounds: 0
   - id: 625
     name: "comparison"
