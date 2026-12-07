@@ -521,11 +521,13 @@ func retroLeftOutNote(p eventPayload) string {
 }
 
 // retroAnswerNote tells the foreman how to answer a retro_offered line
-// (#303): one plan holding one retro task, or nothing at all.
+// (#303): a plan_create holding one retro task, a retro_decline with a
+// reason, or nothing at all.
 func retroAnswerNote() string {
 	return "\nTo answer: plan_create a plan holding exactly one task with retro set and only a spec" +
 		" (no check, deps, skills, extra repositories or tool grants, and no other task in that plan);" +
-		" or do nothing: an unanswered offer lapses at the next plan's close and its tasks are offered again."
+		" retro_decline with a reason: its tasks, and the older flagged ones the offer left out, are never offered again;" +
+		" or do nothing: the offer lapses at the next plan's close and returns only on new flagged tasks."
 }
 
 // stoppedWorkNote names a stopped run's pushed work on its task_failed

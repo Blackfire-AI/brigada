@@ -629,12 +629,15 @@ func TestRetroOfferedWakeLineSaysHowToAnswer(t *testing.T) {
 	if !strings.HasPrefix(got, "t1 first task\nt2 second task") {
 		t.Errorf("retro_offered line = %q, want the task lines first", got)
 	}
-	for _, w := range []string{"plan_create", "exactly one task with retro set", "only a spec", "lapses at the next plan's close"} {
+	for _, w := range []string{"plan_create", "retro_decline", "exactly one task with retro set", "only a spec", "lapses at the next plan's close"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("retro_offered line = %q, missing %q", got, w)
 		}
 	}
-	if strings.Contains(got, "left out") {
+	if strings.Contains(got, "are offered again") {
+		t.Errorf("retro_offered line = %q, must not say its tasks are offered again", got)
+	}
+	if strings.Contains(got, "are left out of this offer") {
 		t.Errorf("retro_offered line = %q, want no left-out count for an offer holding every flagged task", got)
 	}
 	one := wakeEventText(evRetroOffered, `{"tasks":[2],"count":2,"reason":"t2 second task"}`)
