@@ -35,6 +35,6 @@ tasks:
     tier: heavy
     effort: medium
     retro: true
-    state: ready
+    state: running
     branch: ""
     rounds: 0
