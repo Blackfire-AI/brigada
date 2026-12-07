@@ -49,7 +49,7 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     closes: [307]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 699
