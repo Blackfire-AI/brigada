@@ -36,7 +36,7 @@ tasks:
     effort: medium
     skills: ["surface-parity"]
     refs: [335]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 661
@@ -74,7 +74,7 @@ tasks:
     effort: medium
     skills: ["config-setting"]
     refs: [335]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 664
