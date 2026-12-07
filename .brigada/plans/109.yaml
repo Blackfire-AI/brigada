@@ -87,7 +87,7 @@ tasks:
     skills: ["docs-change"]
     closes: [335]
     wait_landed: true
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 665
