@@ -48,7 +48,7 @@ tasks:
     effort: medium
     skills: ["schema-migration", "surface-parity"]
     refs: [329]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 625
