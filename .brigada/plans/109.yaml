@@ -36,8 +36,8 @@ tasks:
     effort: medium
     skills: ["surface-parity"]
     refs: [335]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-660"
     rounds: 0
   - id: 661
     name: "outside-engine"
