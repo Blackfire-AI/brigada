@@ -5,9 +5,9 @@
 plan: 109
 title: "#335: retro_mark, outside findings, approval_retro"
 repo: "github.com/Blackfire-AI/brigada"
-state: reviewing
+state: needs_foreman
 created: 2026-12-07T15:38:50.417602399Z
-updated: 2026-12-07T15:38:50.417602399Z
+updated: 2026-12-07T15:39:50.930191078Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
