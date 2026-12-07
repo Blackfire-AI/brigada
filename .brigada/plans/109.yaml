@@ -7,7 +7,7 @@ title: "#335: retro_mark, outside findings, approval_retro"
 repo: "github.com/Blackfire-AI/brigada"
 state: active
 created: 2026-12-07T15:38:50.417602399Z
-updated: 2026-12-07T15:41:18.549732391Z
+updated: 2026-12-07T15:41:44.684914634Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -81,7 +81,7 @@ tasks:
     name: "closeout"
     title: "#335 close-out: foreman default, defaults version, docs, not-built marks (Closes #335)"
     class: "implement"
-    deps: ["outside-surfaces", "approval-retro"]
+    deps: ["outside-surfaces", "approval-retro", "mark-surfaces"]
     base: ""
     effort: medium
     skills: ["docs-change"]
