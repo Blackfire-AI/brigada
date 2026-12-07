@@ -49,8 +49,8 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     closes: [307]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-698"
     rounds: 0
   - id: 699
     name: "pending-spec"
