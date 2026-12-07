@@ -137,8 +137,8 @@ tasks:
     skills: ["surface-parity", "cli-flag"]
     refs: [329]
     wait_landed: true
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-633"
     rounds: 0
   - id: 634
     name: "docs-landed"
