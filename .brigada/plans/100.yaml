@@ -5,9 +5,9 @@
 plan: 100
 title: "#329: retro offers, decline, comparison, contract lines, brigada retro"
 repo: "github.com/Blackfire-AI/brigada"
-state: reviewing
+state: active
 created: 2026-12-07T09:56:02.395249833Z
-updated: 2026-12-07T10:14:32.981690367Z
+updated: 2026-12-07T10:15:39.687123571Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -35,7 +35,7 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     refs: [329]
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 624
