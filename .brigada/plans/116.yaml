@@ -36,8 +36,8 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     closes: [332]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-697"
     rounds: 0
   - id: 698
     name: "relese-push"
