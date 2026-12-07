@@ -61,8 +61,8 @@ tasks:
     effort: medium
     skills: ["surface-parity", "bugfix"]
     closes: [313]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-699"
     rounds: 0
   - id: 700
     name: "retro-digest"
