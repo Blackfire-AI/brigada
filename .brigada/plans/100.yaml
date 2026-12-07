@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 100
-title: "top: plan-less jobs get labelled FOREMAN and JOBS blocks (follow-up to #162)"
+title: "#329: retro offers, decline, comparison, contract lines, brigada retro"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-11-04T06:24:53.578122Z
-updated: 2026-11-04T06:39:26.902907Z
+state: reviewing
+created: 2026-12-07T09:56:02.395249833Z
+updated: 2026-12-07T09:56:02.395249833Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,16 +19,84 @@ updated: 2026-11-04T06:39:26.902907Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 329
-    name: "loose-blocks"
-    title: "top: plan-less jobs under FOREMAN and JOBS heads, not a bare block (Refs #162)"
+  - id: 623
+    name: "flags-offer"
+    title: "Retro flags and the offer: discoveries flag nothing, newest 12, left-out count (Refs #329)"
     class: "implement"
     deps: []
     base: ""
     effort: medium
     skills: ["bugfix"]
-    state: done
-    branch: "brigada/task-329"
+    refs: [329]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 624
+    name: "decline"
+    title: "retro_decline, retro_declined, the decline columns and the lapse rule (Refs #329)"
+    class: "implement"
+    deps: ["flags-offer"]
+    base: "flags-offer"
+    tier: heavy
+    effort: medium
+    skills: ["schema-migration", "surface-parity"]
+    refs: [329]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 625
+    name: "comparison"
+    title: "Retro comparison and effect lines: retro's tasks vs the last 30 before it (Refs #329)"
+    class: "implement"
+    deps: ["flags-offer"]
+    base: "flags-offer"
+    tier: heavy
+    effort: medium
+    refs: [329]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 626
+    name: "contract"
+    title: "Retro contract lines: already-covered and still-hit rules (Refs #329)"
+    class: "implement"
+    deps: ["comparison"]
+    base: "comparison"
+    tier: light
+    effort: low
+    refs: [329]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 627
+    name: "cli"
+    title: "brigada retro: list, one-retro view, --json, retros API group (Refs #329)"
+    class: "implement"
+    deps: ["decline", "comparison"]
+    base: ""
+    effort: medium
+    skills: ["surface-parity", "cli-flag"]
+    refs: [329]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 628
+    name: "docs"
+    title: "Retro docs close-out: Not built paragraph, GUIDE, CHANGELOG (Closes #329)"
+    class: "implement"
+    deps: ["contract", "cli"]
+    base: ""
+    tier: light
+    effort: low
+    skills: ["docs-change"]
+    closes: [329]
+    state: pending
+    branch: ""
     rounds: 0
