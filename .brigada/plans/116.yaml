@@ -61,7 +61,7 @@ tasks:
     effort: medium
     skills: ["surface-parity", "bugfix"]
     closes: [313]
-    state: reviewing
+    state: done
     branch: "brigada/task-699"
     rounds: 0
   - id: 700
