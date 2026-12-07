@@ -5,9 +5,9 @@
 plan: 109
 title: "#335: retro_mark, outside findings, approval_retro"
 repo: "github.com/Blackfire-AI/brigada"
-state: needs_foreman
+state: reviewing
 created: 2026-12-07T15:38:50.417602399Z
-updated: 2026-12-07T15:39:50.930191078Z
+updated: 2026-12-07T15:40:46.851570017Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -32,6 +32,7 @@ tasks:
     class: "implement"
     deps: []
     base: ""
+    tier: heavy
     effort: medium
     skills: ["surface-parity"]
     refs: [335]
@@ -42,9 +43,9 @@ tasks:
     name: "outside-engine"
     title: "Outside findings: retro result, engine record, contract lines (Refs #335)"
     class: "implement"
-    deps: ["mark"]
-    base: "mark"
-    continue: "mark"
+    deps: ["mark-surfaces"]
+    base: "mark-surfaces"
+    continue: "mark-surfaces"
     tier: heavy
     effort: medium
     refs: [335]
@@ -86,6 +87,19 @@ tasks:
     skills: ["docs-change"]
     closes: [335]
     wait_landed: true
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 665
+    name: "mark-surfaces"
+    title: "retro_mark surfaces: API route, client, MCP tool, status, brigada retro (Refs #335)"
+    class: "implement"
+    deps: ["mark"]
+    base: "mark"
+    continue: "mark"
+    effort: medium
+    skills: ["surface-parity"]
+    refs: [335]
     state: pending
     branch: ""
     rounds: 0
