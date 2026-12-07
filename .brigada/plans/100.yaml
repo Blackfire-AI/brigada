@@ -124,7 +124,7 @@ tasks:
     effort: low
     skills: ["docs-change"]
     refs: [329]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 633
