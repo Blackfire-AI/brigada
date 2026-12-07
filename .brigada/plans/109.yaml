@@ -74,8 +74,8 @@ tasks:
     effort: medium
     skills: ["config-setting"]
     refs: [335]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-663"
     rounds: 0
   - id: 664
     name: "closeout"
