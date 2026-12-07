@@ -36,9 +36,9 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     closes: [332]
-    state: reviewing
+    state: running
     branch: "brigada/task-697"
-    rounds: 0
+    rounds: 1
   - id: 698
     name: "relese-push"
     title: "A re-leased work job or publish retry accepts the branch its own earlier attempt pushed (Closes #307)"
