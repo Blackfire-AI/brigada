@@ -16,6 +16,7 @@ Groups:
 - history,
 - issues (read an issue or pull request of the foreman token's own project, GET requests alone to the forge, §12.2),
 - stats,
+- retros (a project's offers and retros with each changed text's state and comparison, read-only, behind `brigada retro`, §14.5),
 - budget,
 - agents and runners,
 - artifacts.
@@ -51,6 +52,7 @@ Task jobs are keyed `task:<id>`: one live job per key makes duplicate job creati
 - `ask_user`
 - `events` (long-poll, for the attached session)
 - `status` (it also shows the project's open retro offer with its tasks, their skills and flags, §14.5)
+- `retro_decline` (a required `reason`; declines the project's open retro offer, whose tasks are never offered again, §14.1; refused when no offer is open or the offer already has a task)
 - `stats`
 - `history`
 - `issue_read`
