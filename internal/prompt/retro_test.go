@@ -165,6 +165,12 @@ func TestRetroEffectLineBound(t *testing.T) {
 		t.Errorf("effect lines =\n%s\nwant\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
 	}
 
+	unsure := e.Texts[0]
+	unsure.Uncertain = true
+	if got, marked := retroEffectLine("abc123", unsure), "0 failed landings"+RetroUncertain+"; before it"; !strings.Contains(got, marked) {
+		t.Errorf("uncertain effect line = %q, want %q", got, marked)
+	}
+
 	many := RetroEffect{Commit: "abc123"}
 	for i := 0; i < RetroEffectTexts+3; i++ {
 		many.Texts = append(many.Texts, RetroTextEffect{Text: "skill." + strings.Repeat("n", 600), State: RetroInEffect})

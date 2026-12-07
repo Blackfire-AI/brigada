@@ -340,8 +340,9 @@ func retroEffectTx(tx *sql.Tx, project, retroTask int64) (prompt.RetroEffect, bo
 		}
 		recorded := role == RoleWorker || role == RoleReviewer || skill != ""
 		var spans []retroInterval
+		uncertain := false
 		if !recorded {
-			if spans, err = retroStoredIntervalsTx(tx, project, role, d.New, evID, at); err != nil {
+			if spans, uncertain, err = retroStoredIntervalsTx(tx, project, role, d.New, evID, at); err != nil {
 				return out, false, err
 			}
 		}
@@ -369,7 +370,7 @@ func retroEffectTx(tx *sql.Tx, project, retroTask int64) (prompt.RetroEffect, bo
 		if len(before) > retroBeforeTasks {
 			before = before[len(before)-retroBeforeTasks:]
 		}
-		te := prompt.RetroTextEffect{Text: d.Key, State: state}
+		te := prompt.RetroTextEffect{Text: d.Key, State: state, Uncertain: uncertain}
 		if te.With, err = retroWindowCountsTx(tx, with, counts); err != nil {
 			return out, false, err
 		}
@@ -451,28 +452,39 @@ type retroInterval struct{ from, until string }
 // the retro's digest, such as the undo of a later retro. The events are a
 // later retro's application naming the role, whose new digest it gives,
 // and role_instruction_set, whose TextDigest names the text stored: a set
-// or import of the same text keeps the window open, and a removal, or an
-// event older than the field, ends it.
-func retroStoredIntervalsTx(tx *sql.Tx, project int64, role, digest string, after int64, at string) ([]retroInterval, error) {
+// or import of the same text keeps the window open, and a removal ends it.
+// A set or import by an engine older than the field is read by the text it
+// carries; one that carries none leaves the window as it was, and uncertain
+// reports that the role has such an event.
+func retroStoredIntervalsTx(tx *sql.Tx, project int64, role, digest string, after int64, at string) (out []retroInterval, uncertain bool, err error) {
 	rows, err := tx.Query(`SELECT kind, payload, created_at FROM events WHERE project_id = ? AND id > ? AND kind IN (?, ?) ORDER BY id`,
 		project, after, evRetroApplied, evRoleInstructionSet)
 	if err != nil {
-		return nil, fmt.Errorf("read the text changes of project %d: %w", project, err)
+		return nil, false, fmt.Errorf("read the text changes of project %d: %w", project, err)
 	}
 	defer rows.Close()
-	out := []retroInterval{{from: at}}
+	out = []retroInterval{{from: at}}
 	open := true
 	key := configKeyInstructions + "." + role
 	for rows.Next() {
 		var kind, raw, when string
 		if err := rows.Scan(&kind, &raw, &when); err != nil {
-			return nil, fmt.Errorf("read a text change of project %d: %w", project, err)
+			return nil, false, fmt.Errorf("read a text change of project %d: %w", project, err)
 		}
 		var p eventPayload
 		_ = json.Unmarshal([]byte(raw), &p)
 		stored, names := "", false
 		if kind == evRoleInstructionSet {
 			stored, names = p.TextDigest, strings.HasPrefix(p.Reason, role+" instructions ")
+			// A removal has no digest by design; any other event
+			// without one is older than the field.
+			if names && stored == "" && !strings.HasPrefix(p.Reason, role+" instructions removed") {
+				if p.Text != "" {
+					stored = instructionsDigest(p.Text)
+				} else {
+					names, uncertain = false, true
+				}
+			}
 		}
 		for _, d := range p.RetroTexts {
 			if d.Key == key {
@@ -488,9 +500,9 @@ func retroStoredIntervalsTx(tx *sql.Tx, project int64, role, digest string, afte
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read the text changes of project %d: %w", project, err)
+		return nil, false, fmt.Errorf("read the text changes of project %d: %w", project, err)
 	}
-	return out, nil
+	return out, uncertain, nil
 }
 
 // inRetroIntervals reports whether a creation time falls in a span.

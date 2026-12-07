@@ -200,7 +200,11 @@ func renderRetroApplied(w io.Writer, a *engine.RetroViewApplied) {
 	}
 	for _, t := range a.Texts {
 		fmt.Fprintf(w, "    %s: %s\n", retroLine(t.Text), retroLine(t.State))
-		fmt.Fprintf(w, "      with it: %s\n", prompt.RetroWindowText(t.With.RetroWindow))
+		with := prompt.RetroWindowText(t.With.RetroWindow)
+		if t.Uncertain {
+			with += prompt.RetroUncertain
+		}
+		fmt.Fprintf(w, "      with it: %s\n", with)
 		before := prompt.RetroWindowText(t.Before.RetroWindow)
 		if t.Before.None {
 			before = "no tasks: the retro added the text"

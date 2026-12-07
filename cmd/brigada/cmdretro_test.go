@@ -267,3 +267,19 @@ func TestRetroCommand(t *testing.T) {
 		}
 	}
 }
+
+// TestRetroAppliedMarksAnUncertainComparison: the view marks the with
+// side of an uncertain comparison, and no other line (§14.5).
+func TestRetroAppliedMarksAnUncertainComparison(t *testing.T) {
+	var b bytes.Buffer
+	renderRetroApplied(&b, &engine.RetroViewApplied{Commit: "abc123", Texts: []engine.RetroViewText{
+		{Text: "instructions.foreman", State: "in effect", Uncertain: true},
+	}})
+	const counts = "0 tasks (too few to compare), 0 flagged, 0 fix rounds, 0 needs_help, 0 failed landings"
+	want := "  applied abc123\n    instructions.foreman: in effect\n" +
+		"      with it: " + counts + " (uncertain: an older event does not say which text it stored)\n" +
+		"      before it: " + counts + "\n"
+	if b.String() != want {
+		t.Errorf("rendered\n%s\nwant\n%s", b.String(), want)
+	}
+}
