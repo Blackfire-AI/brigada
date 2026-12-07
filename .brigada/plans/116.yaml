@@ -36,7 +36,7 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     closes: [332]
-    state: running
+    state: reviewing
     branch: "brigada/task-697"
     rounds: 1
   - id: 698
