@@ -151,9 +151,9 @@ tasks:
     skills: ["docs-change"]
     closes: [329]
     wait_landed: true
-    state: reviewing
+    state: running
     branch: "brigada/task-634"
-    rounds: 0
+    rounds: 1
   - id: 636
     name: "design"
     title: "Retro design text for #329: decline, newest offer, comparison, contract lines, brigada retro (Refs #329)"
