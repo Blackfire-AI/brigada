@@ -73,6 +73,6 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     closes: [333]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
