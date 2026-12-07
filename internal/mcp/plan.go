@@ -473,10 +473,9 @@ type retroDeclineArgs struct {
 // callRetroDecline runs the retro_decline tool (§12.2, §14.1): the
 // project's open retro offer is declined through
 // /v1/foreman/retro-decline, rendered as text naming the declined tasks.
-// The idempotency key is minted from the arguments, as plan_accept's is
-// (§12.1). So a call that repeats a reason under the same credential
-// within the API's replay window gets the first decline's answer, and an
-// offer made since stays open.
+// It sends no idempotency key: the call must act on the offer open now,
+// not replay an earlier decline over a newer offer, and the engine's own
+// refusal ("no retro offer is open") covers a repeat.
 func callRetroDecline(ctx context.Context, c *api.Client, args json.RawMessage) (string, error) {
 	var a retroDeclineArgs
 	if len(args) > 0 {
@@ -487,7 +486,7 @@ func callRetroDecline(ctx context.Context, c *api.Client, args json.RawMessage) 
 	if strings.TrimSpace(a.Reason) == "" {
 		return "", fmt.Errorf("reason is required: say why the retro offer is declined")
 	}
-	tasks, err := c.DeclineRetroOffer(ctx, a.Reason, idemKey("retro_decline", a))
+	tasks, err := c.DeclineRetroOffer(ctx, a.Reason)
 	if err != nil {
 		return "", err
 	}

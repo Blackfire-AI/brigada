@@ -35,6 +35,7 @@ Adds the instructions base: with `instructions_base: default` a role's text buil
 
 ### Fixed
 
+- `retro_decline` sends no idempotency key (§12.1): it declines the offer open now instead of replaying an earlier decline over a newer one, and the engine's own refusal ("no retro offer is open") covers a repeat.
 - A retro's texts are validated at the landing: the land job runs the work job's text checks (byte bounds, UTF-8, no NUL, skill frontmatter) on the squashed commit as well as the path check, so a retro whose texts fit on its base can no longer land over a bound on a moved target; the member parks with the file and the reason named (#309).
 
 ## [1.7.0] - 2026-12-04
