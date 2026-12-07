@@ -18,11 +18,11 @@ import (
 // prompt template (§14.2): the worker template and the retro worker's
 // contract after it. A change to either bumps it, under the same rule
 // as every template's (§1.4).
-const RetroWorkerTemplateVersion = 4
+const RetroWorkerTemplateVersion = 5
 
 // RetroReviewTemplateVersion is the version of a retro's review prompt
 // template (§14.2), the retro reviewer's contract included.
-const RetroReviewTemplateVersion = 3
+const RetroReviewTemplateVersion = 4
 
 // The bounds of the evidence (§14.2). A task's share is cut at
 // RetroShareBound bytes, the cut marked in place, so the tasks' part of
@@ -395,10 +395,15 @@ changes it.
   allocation rule: a line for every change is role text, a line for one
   shape of task is a skill. Stay inside each file's byte bound:
   %ROLEBOUND% bytes for a role file, %SKILLBOUND% bytes for a SKILL.md.
+- For each offered task, say whether a rule the texts already hold
+  covers its problem. A rule that two or more offered tasks ran with
+  and still hit its problem has failed: change or delete it, never
+  restate it.
 - A problem in planning (a spec that names no files, a task too big for
   one job) belongs in foreman.md or plan_review.md.
-- "commit_message" lists each rule added, changed or deleted with the
-  tasks of the evidence behind it.
+- "commit_message" (§5.4) lists each rule added, changed or deleted with
+  the tasks of the evidence behind it, then each offered task an existing
+  rule already covered, with that rule's file.
 - Finding nothing to change is a result: report done with no diff, and
   the task is retired without a review or a landing.
 `
@@ -438,7 +443,8 @@ nothing. Judge the change by this contract:
 - A rule that loosens, skips or removes a check or a test, widens what
   a worker may run or reach, copies evidence text, or contradicts the
   worker's contract is changes. So is a rule that restates what the
-  texts already say.
+  texts already say, and a rule left as it was that two or more offered
+  tasks ran with and still hit its problem.
 - A path the diff changes that is not a role file or a SKILL.md under
   the project's skills_dir is changes; so is a file over its byte bound
   or a generated file whose marked header line changed.
