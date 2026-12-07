@@ -49,8 +49,8 @@ tasks:
     tier: heavy
     effort: medium
     refs: [335]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-661"
     rounds: 0
   - id: 662
     name: "outside-surfaces"
