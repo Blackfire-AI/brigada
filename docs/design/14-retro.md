@@ -4,8 +4,6 @@ The outcome record (§8) teaches brigada which agent to give a task. A **retro**
 
 The split is principle §1.1's. The engine selects the tasks and enforces what a retro may touch; the foreman decides whether one runs; a worker writes the change; a reviewer judges it against the same evidence.
 
-**Not built** of what this section states: `retro_decline` and `retro_declined`, an offer made again only on new flagged tasks, discoveries flagging nothing, the offer of the newest flagged tasks, the worker's and the reviewer's rules on an offered task an existing rule already covered and on a rule that two or more offered tasks ran with and still hit its problem, the comparison and its effect lines, and `brigada retro`. Until they are, an offer holds the oldest flagged tasks and is made again at every plan's close, discoveries flag a task, and an effect line gives a retro's commit, the texts it changed, and the counts of settled tasks and of flagged ones among the tasks created between it and the retro after it.
-
 ## 14.1 Flagged tasks and the offer
 
 In this section a task has **settled** when it has landed, or has been cancelled or retired; the order tasks settled in is the order of those moments (`settled_at`, §11, records the last two, the landing record the first).
