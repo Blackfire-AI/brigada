@@ -136,21 +136,43 @@ func TestRetroEvidenceShareBound(t *testing.T) {
 	}
 }
 
-// TestRetroEffectLineBound: an effect line names the commit, the texts
-// and the counts, and a long list of texts is cut with a marker within
-// the line's bound (§14.2).
+// TestRetroEffectLineBound: an effect line names the commit, the text,
+// its state and both sides of the comparison, a side under
+// RetroCompareMin tasks marked too few with its counts still shown and a
+// skill the retro added marked with no tasks before it; every line stays
+// within its bound, and a retro's lines stop at RetroEffectTexts, the
+// rest named by count (§14.2, §14.5).
 func TestRetroEffectLineBound(t *testing.T) {
-	line := retroEffectLine(RetroEffect{Commit: "abc123", Texts: []string{"worker", "go"}, Settled: 9, Flagged: 2})
-	if want := "- retro abc123 changed worker, go; of the tasks created since: 9 settled, 2 flagged"; line != want {
-		t.Errorf("effect line = %q, want %q", line, want)
+	e := RetroEffect{Commit: "abc123", Texts: []RetroTextEffect{
+		{Text: "instructions.worker", State: RetroInEffect,
+			With:   RetroWindow{Tasks: 12, Flagged: 3, FixRounds: 5, NeedsHelp: 1, FailedLandings: 0},
+			Before: RetroWindow{Tasks: 9, Flagged: 4, FixRounds: 7, NeedsHelp: 2, FailedLandings: 1}},
+		{Text: "skill.docs", State: RetroRemoved, With: RetroWindow{Tasks: 2, Flagged: 1}, Before: RetroWindow{None: true}},
+	}}
+	lines := retroEffectLines(e)
+	want := []string{
+		"- retro abc123 changed instructions.worker, in effect: with it 12 tasks, 3 flagged, 5 fix rounds, 1 needs_help, 0 failed landings; " +
+			"before it 9 tasks (too few to compare), 4 flagged, 7 fix rounds, 2 needs_help, 1 failed landings",
+		"- retro abc123 changed skill.docs, removed: with it 2 tasks (too few to compare), 1 flagged, 0 fix rounds, 0 needs_help, 0 failed landings; " +
+			"before it no tasks: the retro added the text",
 	}
-	texts := make([]string, 100)
-	for i := range texts {
-		texts[i] = "skill-with-a-long-name-" + strings.Repeat("n", 10)
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Errorf("effect lines =\n%s\nwant\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
 	}
-	line = retroEffectLine(RetroEffect{Commit: "abc123", Texts: texts, Settled: 1})
-	if len(line) > RetroEffectBound || !strings.Contains(line, "more]") || !strings.HasSuffix(line, "1 settled, 0 flagged") {
-		t.Errorf("long effect line (%d bytes) = %q, want it cut with a marker within %d", len(line), line, RetroEffectBound)
+
+	many := RetroEffect{Commit: "abc123"}
+	for i := 0; i < RetroEffectTexts+3; i++ {
+		many.Texts = append(many.Texts, RetroTextEffect{Text: "skill." + strings.Repeat("n", 600), State: RetroInEffect})
+	}
+	lines = retroEffectLines(many)
+	if len(lines) != RetroEffectTexts+1 || lines[RetroEffectTexts] != "- retro abc123: 3 more texts not shown" {
+		t.Errorf("a retro of %d texts gave %d lines ending %q, want %d and the rest named by count",
+			len(many.Texts), len(lines), lines[len(lines)-1], RetroEffectTexts+1)
+	}
+	for _, l := range lines {
+		if len(l) > RetroEffectBound || !utf8.ValidString(l) {
+			t.Errorf("effect line of %d bytes, want at most %d: %.80q", len(l), RetroEffectBound, l)
+		}
 	}
 	ev := ComposeRetroEvidence(nil, []RetroEffect{{Commit: "abc123"}})
 	if !strings.Contains(ev, "- retro abc123 changed no text") {
@@ -173,7 +195,7 @@ func TestRetroEvidenceNeutralized(t *testing.T) {
 		Discoveries: []string{"d " + lookAlike},
 		Reasons:     []RetroReason{{Kind: RetroReasonRestart, Text: "r " + lookAlike}},
 	}
-	ev := ComposeRetroEvidence([]RetroTask{task}, []RetroEffect{{Commit: "c" + lookAlike, Texts: []string{"t" + lookAlike}}})
+	ev := ComposeRetroEvidence([]RetroTask{task}, []RetroEffect{{Commit: "c" + lookAlike, Texts: []RetroTextEffect{{Text: "t" + lookAlike, State: "s" + lookAlike}}}})
 	for name, p := range map[string]string{
 		"work":   ComposeWorkerPrompt("spec", "", "", WithRetroEvidence(ev)),
 		"review": ComposeReviewPrompt("spec", "", "", "main", "b", WithRetroEvidence(ev)),

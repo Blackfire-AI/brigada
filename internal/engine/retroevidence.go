@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/Blackfire-AI/brigada/internal/prompt"
 )
@@ -228,111 +229,336 @@ func retroShareTx(tx *sql.Tx, o retroOfferTask) (prompt.RetroTask, bool, error) 
 	return t, true, nil
 }
 
-// appliedRetro is an applied retro as its effect line reads it: the
-// landed commit, its retro task and the moment it landed.
-type appliedRetro struct {
-	commit string
-	task   int64
-	at     string
-}
+// retroBeforeTasks is how many tasks the before side of the comparison
+// counts (§14.5): the last 30 that resolved the text before the retro's
+// application.
+const retroBeforeTasks = 30
 
 // retroEffectsTx composes the effect lines (§14.2) of the project's last
-// three applied retros, oldest first: each one's commit, the texts the
-// store holds from it, and the counts of settled tasks and of flagged
-// ones among the tasks created between its landing and the next applied
-// retro's (or now).
+// three applied retros, oldest first: each one's commit and, per text it
+// changed, the text's state and its comparison (retroEffectTx).
 func retroEffectsTx(tx *sql.Tx, project int64) ([]prompt.RetroEffect, error) {
-	rows, err := tx.Query(`SELECT o.applied_commit, o.retro_task_id, COALESCE(l.created_at, o.offered_at)
-		FROM retro_offers o LEFT JOIN landings l ON l.task_id = o.retro_task_id
+	rows, err := tx.Query(`SELECT o.retro_task_id FROM retro_offers o
+		JOIN events ev ON ev.task_id = o.retro_task_id AND ev.kind = ?
 		WHERE o.project_id = ? AND o.applied_commit IS NOT NULL AND o.applied_commit <> ''
-		ORDER BY o.id DESC LIMIT ?`, project, retroEffectRetros)
+		GROUP BY o.retro_task_id ORDER BY MAX(ev.id) DESC LIMIT ?`, evRetroApplied, project, retroEffectRetros)
 	if err != nil {
 		return nil, fmt.Errorf("read the applied retros of project %d: %w", project, err)
 	}
-	var applied []appliedRetro
+	var retros []int64
 	for rows.Next() {
-		var a appliedRetro
-		var task sql.NullInt64
-		if err := rows.Scan(&a.commit, &task, &a.at); err != nil {
+		var task int64
+		if err := rows.Scan(&task); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("read an applied retro of project %d: %w", project, err)
 		}
-		a.task = task.Int64
-		applied = append([]appliedRetro{a}, applied...)
+		retros = append([]int64{task}, retros...)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("read the applied retros of project %d: %w", project, err)
 	}
 	var out []prompt.RetroEffect
-	for i, a := range applied {
-		e := prompt.RetroEffect{Commit: a.commit}
-		texts, err := tx.Query(`SELECT role FROM role_instructions WHERE project_id = ? AND retro_commit = ?
-			UNION ALL SELECT name FROM skills WHERE project_id = ? AND retro_commit = ?`, project, a.commit, project, a.commit)
+	for _, task := range retros {
+		e, ok, err := retroEffectTx(tx, project, task)
 		if err != nil {
-			return nil, fmt.Errorf("read the texts of retro %s: %w", a.commit, err)
-		}
-		for texts.Next() {
-			var name string
-			if err := texts.Scan(&name); err != nil {
-				texts.Close()
-				return nil, fmt.Errorf("read a text of retro %s: %w", a.commit, err)
-			}
-			e.Texts = append(e.Texts, name)
-		}
-		if err := texts.Close(); err != nil {
-			return nil, fmt.Errorf("read the texts of retro %s: %w", a.commit, err)
-		}
-		end := "9999"
-		if i+1 < len(applied) {
-			end = applied[i+1].at
-		}
-		if e.Settled, e.Flagged, err = retroWindowCountsTx(tx, project, a.at, end); err != nil {
 			return nil, err
 		}
-		out = append(out, e)
+		if ok {
+			out = append(out, e)
+		}
 	}
 	return out, nil
 }
 
-// retroWindowCountsTx counts the project's tasks created in [from, to)
-// that settled, and the flagged ones among them (§14.1): a flag counts
-// only on a settled implement task that is no retro.
-func retroWindowCountsTx(tx *sql.Tx, project int64, from, to string) (settled, flagged int, err error) {
-	rows, err := tx.Query(`SELECT t.id, t.class = 'implement' AND t.retro = 0 FROM tasks t
-		JOIN plans p ON p.id = t.plan_id LEFT JOIN landings l ON l.task_id = t.id
-		WHERE p.project_id = ? AND t.created_at >= ? AND t.created_at < ?
-			AND `+settledMomentSQL+` IS NOT NULL`, project, from, to)
+// comparedTask is a settled implement task, no retro, as the comparison
+// reads it (§14.5): when it was created and the texts it recorded.
+type comparedTask struct {
+	id       int64
+	created  string
+	worker   string // digest of the recorded worker text
+	reviewer string // digest of the recorded reviewer text
+	skills   map[string]string
+}
+
+// retroEffectTx is the comparison of one applied retro (§14.5), the
+// reusable piece the effect lines and the brigada retro view read: per
+// text its retro_applied event names, in that order, the text's state
+// and the tasks that ran with the retro's text against the last
+// retroBeforeTasks that resolved the text before the application, each
+// side counted by retroWindowCountsTx. ok is false for a task with no
+// retro_applied event.
+//
+// A task resolved a role text whatever it is, and a skill when it names
+// it. The tasks with the retro's text are those whose recorded text has
+// the digest the retro stored; the foreman's and the plan reviewer's
+// text, which no task records, count the tasks created from the
+// created while the retro's text was the stored one
+// (retroStoredIntervalsTx). A skill
+// the retro added has no tasks before it.
+func retroEffectTx(tx *sql.Tx, project, retroTask int64) (prompt.RetroEffect, bool, error) {
+	var evID int64
+	var raw, at string
+	err := tx.QueryRow(`SELECT id, payload, created_at FROM events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1`,
+		retroTask, evRetroApplied).Scan(&evID, &raw, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return prompt.RetroEffect{}, false, nil
+	}
 	if err != nil {
-		return 0, 0, fmt.Errorf("read the tasks of project %d since a retro: %w", project, err)
+		return prompt.RetroEffect{}, false, fmt.Errorf("read the application of retro task %d: %w", retroTask, err)
 	}
-	type row struct {
-		id        int64
-		flaggable bool
+	var p eventPayload
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return prompt.RetroEffect{}, false, fmt.Errorf("read the application of retro task %d: %w", retroTask, err)
 	}
-	var tasks []row
-	for rows.Next() {
-		var r row
-		if err := rows.Scan(&r.id, &r.flaggable); err != nil {
-			rows.Close()
-			return 0, 0, fmt.Errorf("read a task of project %d since a retro: %w", project, err)
-		}
-		tasks = append(tasks, r)
+	out := prompt.RetroEffect{Commit: p.Commit}
+	if len(p.RetroTexts) == 0 {
+		return out, true, nil
 	}
-	if err := rows.Close(); err != nil {
-		return 0, 0, fmt.Errorf("read the tasks of project %d since a retro: %w", project, err)
+	tasks, err := comparedTasksTx(tx, project)
+	if err != nil {
+		return out, false, err
 	}
-	for _, r := range tasks {
-		settled++
-		if !r.flaggable {
+	counts := map[int64]prompt.RetroWindow{} // per task, shared by every text
+	for _, d := range p.RetroTexts {
+		role, skill := "", ""
+		switch {
+		case strings.HasPrefix(d.Key, configKeyInstructions+"."):
+			role = strings.TrimPrefix(d.Key, configKeyInstructions+".")
+		case strings.HasPrefix(d.Key, "skill."):
+			skill = strings.TrimPrefix(d.Key, "skill.")
+		default:
 			continue
 		}
-		flags, err := taskFlagsTx(tx, r.id)
+		state, err := retroTextStateTx(tx, project, role, skill, d.New)
 		if err != nil {
-			return 0, 0, err
+			return out, false, err
 		}
-		if len(flags) > 0 {
-			flagged++
+		recorded := role == RoleWorker || role == RoleReviewer || skill != ""
+		var spans []retroInterval
+		if !recorded {
+			if spans, err = retroStoredIntervalsTx(tx, project, role, d.New, evID, at); err != nil {
+				return out, false, err
+			}
+		}
+		var with, before []int64
+		for _, t := range tasks {
+			digest, resolved := "", true
+			switch {
+			case role == RoleWorker:
+				digest = t.worker
+			case role == RoleReviewer:
+				digest = t.reviewer
+			case skill != "":
+				digest, resolved = t.skills[skill]
+			}
+			if !resolved {
+				continue
+			}
+			if recorded && digest == d.New || !recorded && inRetroIntervals(t.created, spans) {
+				with = append(with, t.id)
+			}
+			if t.created < at {
+				before = append(before, t.id)
+			}
+		}
+		if len(before) > retroBeforeTasks {
+			before = before[len(before)-retroBeforeTasks:]
+		}
+		te := prompt.RetroTextEffect{Text: d.Key, State: state}
+		if te.With, err = retroWindowCountsTx(tx, with, counts); err != nil {
+			return out, false, err
+		}
+		if skill != "" && d.Old == "" {
+			te.Before = prompt.RetroWindow{None: true}
+		} else if te.Before, err = retroWindowCountsTx(tx, before, counts); err != nil {
+			return out, false, err
+		}
+		out.Texts = append(out.Texts, te)
+	}
+	return out, true, nil
+}
+
+// comparedTasksTx lists the project's settled implement tasks, retros
+// excluded, oldest created first, with the digests of the texts each
+// recorded (§5.9, §5.10).
+func comparedTasksTx(tx *sql.Tx, project int64) ([]comparedTask, error) {
+	rows, err := tx.Query(`SELECT t.id, t.created_at, COALESCE(t.instructions, ''), COALESCE(t.reviewer_instructions, ''), COALESCE(t.skills, '')
+		FROM tasks t JOIN plans p ON p.id = t.plan_id LEFT JOIN landings l ON l.task_id = t.id
+		WHERE p.project_id = ? AND t.class = 'implement' AND t.retro = 0 AND `+settledMomentSQL+` IS NOT NULL
+		ORDER BY t.created_at, t.id`, project)
+	if err != nil {
+		return nil, fmt.Errorf("read the settled tasks of project %d: %w", project, err)
+	}
+	defer rows.Close()
+	var out []comparedTask
+	for rows.Next() {
+		var t comparedTask
+		var worker, reviewer, skills string
+		if err := rows.Scan(&t.id, &t.created, &worker, &reviewer, &skills); err != nil {
+			return nil, fmt.Errorf("read a settled task of project %d: %w", project, err)
+		}
+		t.worker, t.reviewer = instructionsDigest(worker), instructionsDigest(reviewer)
+		t.skills = map[string]string{}
+		for _, s := range taskSkills(skills) {
+			t.skills[s.Name] = s.Digest
+		}
+		out = append(out, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the settled tasks of project %d: %w", project, err)
+	}
+	return out, nil
+}
+
+// retroTextStateTx is whether the text a retro stored, of digest digest,
+// is still the stored one (§14.5): in effect while the store holds that
+// text, replaced by the retro whose text it holds now, replaced by an
+// import for any other text, and removed when the store holds none.
+func retroTextStateTx(tx *sql.Tx, project int64, role, skill, digest string) (string, error) {
+	q := "SELECT digest, source, retro_commit FROM role_instructions WHERE project_id = ? AND role = ?"
+	name := role
+	if skill != "" {
+		q, name = "SELECT digest, source, retro_commit FROM skills WHERE project_id = ? AND name = ?", skill
+	}
+	var cur, source, commit string
+	err := tx.QueryRow(q, project, name).Scan(&cur, &source, &commit)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return prompt.RetroRemoved, nil
+	case err != nil:
+		return "", fmt.Errorf("read the stored %s of project %d: %w", name, project, err)
+	case cur == digest:
+		return prompt.RetroInEffect, nil
+	case source == SourceRetro && commit != "":
+		return prompt.RetroReplacedByRetro + " " + commit, nil
+	}
+	return prompt.RetroReplacedImport, nil
+}
+
+// retroInterval is a span of creation times, [from, until); until ""
+// is open to now.
+type retroInterval struct{ from, until string }
+
+// retroStoredIntervalsTx is when the retro's text of a role no task
+// records (the foreman's, the plan reviewer's) was the stored one (§14.5):
+// from the application (event id after, at at) until an event set the
+// role to another text, and again from each event that set it back to
+// the retro's digest, such as the undo of a later retro. The events are a
+// later retro's application naming the role, whose new digest it gives,
+// and role_instruction_set, whose TextDigest names the text stored: a set
+// or import of the same text keeps the window open, and a removal, or an
+// event older than the field, ends it.
+func retroStoredIntervalsTx(tx *sql.Tx, project int64, role, digest string, after int64, at string) ([]retroInterval, error) {
+	rows, err := tx.Query(`SELECT kind, payload, created_at FROM events WHERE project_id = ? AND id > ? AND kind IN (?, ?) ORDER BY id`,
+		project, after, evRetroApplied, evRoleInstructionSet)
+	if err != nil {
+		return nil, fmt.Errorf("read the text changes of project %d: %w", project, err)
+	}
+	defer rows.Close()
+	out := []retroInterval{{from: at}}
+	open := true
+	key := configKeyInstructions + "." + role
+	for rows.Next() {
+		var kind, raw, when string
+		if err := rows.Scan(&kind, &raw, &when); err != nil {
+			return nil, fmt.Errorf("read a text change of project %d: %w", project, err)
+		}
+		var p eventPayload
+		_ = json.Unmarshal([]byte(raw), &p)
+		stored, names := "", false
+		if kind == evRoleInstructionSet {
+			stored, names = p.TextDigest, strings.HasPrefix(p.Reason, role+" instructions ")
+		}
+		for _, d := range p.RetroTexts {
+			if d.Key == key {
+				stored, names = d.New, true
+			}
+		}
+		switch {
+		case !names:
+		case open && stored != digest:
+			out[len(out)-1].until, open = when, false
+		case !open && stored == digest:
+			out, open = append(out, retroInterval{from: when}), true
 		}
 	}
-	return settled, flagged, nil
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the text changes of project %d: %w", project, err)
+	}
+	return out, nil
+}
+
+// inRetroIntervals reports whether a creation time falls in a span.
+func inRetroIntervals(created string, spans []retroInterval) bool {
+	for _, s := range spans {
+		if created >= s.from && (s.until == "" || created < s.until) {
+			return true
+		}
+	}
+	return false
+}
+
+// retroWindowCountsTx counts one side of the comparison (§14.5) over the
+// tasks given: how many, the flagged ones among them (§14.1), and the
+// fix rounds, needs_help questions and failed landings the work caused —
+// a landing the environment failed is not the work's. cache keeps each
+// task's own counts across the texts of one retro.
+func retroWindowCountsTx(tx *sql.Tx, tasks []int64, cache map[int64]prompt.RetroWindow) (prompt.RetroWindow, error) {
+	var w prompt.RetroWindow
+	for _, id := range tasks {
+		c, ok := cache[id]
+		if !ok {
+			var err error
+			if c, err = taskWindowCountsTx(tx, id); err != nil {
+				return w, err
+			}
+			cache[id] = c
+		}
+		w.Tasks += c.Tasks
+		w.Flagged += c.Flagged
+		w.FixRounds += c.FixRounds
+		w.NeedsHelp += c.NeedsHelp
+		w.FailedLandings += c.FailedLandings
+	}
+	return w, nil
+}
+
+// taskWindowCountsTx is one task's share of a side of the comparison.
+func taskWindowCountsTx(tx *sql.Tx, task int64) (prompt.RetroWindow, error) {
+	c := prompt.RetroWindow{Tasks: 1}
+	flags, err := taskFlagsTx(tx, task)
+	if err != nil {
+		return c, err
+	}
+	if len(flags) > 0 {
+		c.Flagged = 1
+	}
+	rows, err := tx.Query(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?, ?)`,
+		task, evTaskFixRound, evTaskNeedsHelp, evTaskLandFailed)
+	if err != nil {
+		return c, fmt.Errorf("read the events of task %d: %w", task, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, raw string
+		if err := rows.Scan(&kind, &raw); err != nil {
+			return c, fmt.Errorf("read an event of task %d: %w", task, err)
+		}
+		switch kind {
+		case evTaskFixRound:
+			c.FixRounds++
+		case evTaskNeedsHelp:
+			c.NeedsHelp++
+		case evTaskLandFailed:
+			var p eventPayload
+			_ = json.Unmarshal([]byte(raw), &p)
+			if p.Cause == "" {
+				c.FailedLandings++
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return c, fmt.Errorf("read the events of task %d: %w", task, err)
+	}
+	return c, nil
 }

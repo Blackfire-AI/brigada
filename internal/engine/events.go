@@ -15,7 +15,7 @@ import (
 const (
 	evProjectArchived         = "project_archived"           // removal retains history but closes the work gate
 	evProjectSettingSet       = "project_setting_set"        // a project setting changed — `brigada project set` or an approve that stops asking (§6.3); Reason lists key=value
-	evRoleInstructionSet      = "role_instruction_set"       // a role's instruction text was set (§5.9); Reason names the role and the size
+	evRoleInstructionSet      = "role_instruction_set"       // a role's instruction text was set (§5.9); Reason names the role and the size; TextDigest the digest of the text stored, absent on a removal
 	evPlanCancelled           = "plan_cancelled"             // removal cancelled an unfinished plan
 	evPlanCreated             = "plan_created"               // CreatePlan: a plan now exists (§6.2)
 	evPlanDone                = "plan_done"                  // the plan's last open task finished (§6.2); a retro plan's sets Retro and names in RetroChanged the texts its retro changed (§14.5)
@@ -222,6 +222,10 @@ type eventPayload struct {
 	// RetroTexts are the texts a retro_applied event's application
 	// changed, each with its old and new digest (§14.4, §14.5).
 	RetroTexts []retroTextDigest `json:"retro_texts,omitempty"`
+	// TextDigest is, on role_instruction_set, the digest of the text the
+	// set or import stored; absent on a removal. It tells a change from a
+	// re-set of the same text, which the comparison's windows need (§14.5).
+	TextDigest string `json:"text_digest,omitempty"`
 	// Retro marks a plan_done of a retro plan, and RetroChanged names
 	// the paths of the texts its landed commit changed (§14.5, §10).
 	Retro        bool     `json:"retro,omitempty"`
