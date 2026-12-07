@@ -109,6 +109,9 @@ func (s *Server) Handler() http.Handler {
 	// The foreman's retro_decline (§12.2, §14.1): the answer to its own
 	// project's open offer, so the foreman token alone.
 	mux.HandleFunc("/v1/foreman/retro-decline", s.authed([]string{roleForeman}, s.idempotent(s.handleRetroDecline)))
+	// The foreman's retro_mark (§12.2, §14.1): a mark on a task of its
+	// own project, so the foreman token alone.
+	mux.HandleFunc("/v1/foreman/retro-mark", s.authed([]string{roleForeman}, s.idempotent(s.handleRetroMark)))
 	// The user's yes or no on a plan over the approval limit (§6.3): no
 	// foreman role, the foreman never confirms its own plans.
 	mux.HandleFunc("/v1/plans/{id}/approve", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handlePlanDecision(true))))

@@ -3,6 +3,7 @@ package api
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -683,5 +684,98 @@ func TestRetroDeclineRoute(t *testing.T) {
 	code, _, data := e.do(http.MethodPost, "/v1/foreman/retro-decline", "foreman1", "k2", body)
 	if code != http.StatusBadRequest || !strings.Contains(string(data), "no retro offer is open") {
 		t.Errorf("decline with no offer = %d %s, want 400 naming it", code, data)
+	}
+}
+
+// TestRetroMarkRoute: retro_mark is the foreman's alone (§12.2) — a
+// client token is a 403 — it marks a task of the token's project, status
+// shows the mark on the task, a repeated key records one mark, and each
+// of the engine's refusals (§14.1) is a 400 with its words.
+func TestRetroMarkRoute(t *testing.T) {
+	e := newEnv(t)
+	const ts = "2026-11-01T09:00:00.000000000Z"
+	if err := e.st.Update(t.Context(), func(tx *sql.Tx) error {
+		for _, q := range []string{
+			`INSERT INTO plans (id, project_id, title, state, created_at, updated_at) VALUES (90, 1, 'work', 'active', '` + ts + `', '` + ts + `')`,
+			`INSERT INTO tasks (id, plan_id, title, spec, class, state, base_ref, caps, created_at, updated_at)
+				VALUES (901, 90, 'parser', 's', 'implement', 'pending', 'main', '{}', '` + ts + `', '` + ts + `')`,
+			`INSERT INTO tasks (id, plan_id, title, spec, class, state, base_ref, caps, created_at, updated_at)
+				VALUES (902, 90, 'look', 's', 'review', 'pending', 'main', '{}', '` + ts + `', '` + ts + `')`,
+			`INSERT INTO tasks (id, plan_id, title, spec, class, state, base_ref, caps, retro, created_at, updated_at)
+				VALUES (903, 90, 'retro', 's', 'implement', 'pending', 'main', '{}', 1, '` + ts + `', '` + ts + `')`,
+			`INSERT INTO tasks (id, plan_id, title, spec, class, state, base_ref, caps, settled_at, created_at, updated_at)
+				VALUES (904, 90, 'old', 's', 'implement', 'retired', 'main', '{}', '` + ts + `', '` + ts + `', '` + ts + `')`,
+			`INSERT INTO retro_cursors (project_id, task_id, settled_at, updated_at) VALUES (1, 904, '` + ts + `', '` + ts + `')`,
+		} {
+			if _, err := tx.Exec(q); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	post := func(token, key string, task int64, reason string) (int, string) {
+		body, err := json.Marshal(retroMarkRequest{Task: task, Reason: reason})
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, _, data := e.do(http.MethodPost, "/v1/foreman/retro-mark", token, key, body)
+		return code, string(data)
+	}
+	if code, data := post("alice", "m0", 901, "misled"); code != http.StatusForbidden {
+		t.Errorf("client mark = %d %s, want 403", code, data)
+	}
+	for i := range 2 {
+		if code, data := post("foreman1", "m1", 901, "the texts misled"); code != http.StatusOK || !strings.Contains(data, `"task":901`) {
+			t.Fatalf("mark %d = %d %s, want 200 naming task 901", i, code, data)
+		}
+	}
+	var marks int
+	if err := e.st.View(t.Context(), func(tx *sql.Tx) error {
+		return tx.QueryRow(`SELECT COUNT(*) FROM events WHERE kind = 'retro_marked' AND task_id = 901`).Scan(&marks)
+	}); err != nil || marks != 1 {
+		t.Errorf("marks after a repeated key = %d (%v), want 1", marks, err)
+	}
+	code, _, data := e.do(http.MethodGet, "/v1/status", "foreman1", "", nil)
+	var st Status
+	if code != http.StatusOK || json.Unmarshal(data, &st) != nil {
+		t.Fatalf("status = %d %s", code, data)
+	}
+	marked := map[int64]bool{}
+	for _, p := range st.Plans {
+		for _, task := range p.Tasks {
+			marked[task.ID] = task.Marked
+		}
+	}
+	if !marked[901] || marked[902] {
+		t.Errorf("status marks = %v, want task 901 alone", marked)
+	}
+	if text := StatusSections(st); !strings.Contains(text, "task #901 pending parser  marked\n") {
+		t.Errorf("status text lacks the mark:\n%s", text)
+	}
+
+	for _, key := range []string{"m2", "m3"} {
+		if code, data := post("foreman1", key, 901, "again"); code != http.StatusOK {
+			t.Fatalf("mark %s = %d %s, want 200", key, code, data)
+		}
+	}
+	for i, tc := range []struct {
+		task   int64
+		reason string
+		want   string
+	}{
+		{901, "  ", "reason is required"},
+		{901, strings.Repeat("a", 513), "512-byte bound"},
+		{901, "a fourth", "marks already"},
+		{999, "r", "task 999 not found"},
+		{902, "r", "is a review task"},
+		{903, "r", "is a retro"},
+		{904, "r", "at or before the retro cursor"},
+	} {
+		code, data := post("foreman1", fmt.Sprintf("r%d", i), tc.task, tc.reason)
+		if code != http.StatusBadRequest || !strings.Contains(data, tc.want) {
+			t.Errorf("mark task %d = %d %s, want 400 with %q", tc.task, code, data, tc.want)
+		}
 	}
 }

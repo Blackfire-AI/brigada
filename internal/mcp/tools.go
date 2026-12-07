@@ -458,6 +458,19 @@ var tools = []Tool{
 		Call: callAskUser,
 	},
 	{
+		Name:        "retro_mark",
+		Description: "Mark one task of this project for a retro, with the reason: it counts as flagged once it settles, and its evidence carries your reason. Use it for what should change the role texts or skills and the run's own flags miss — a discovery that says the texts misled the worker, or a pattern across tasks that each went well; for a fact the next job needs, leave a plan_amend note instead. A task may be marked before it settles. The mark wakes nobody and starts no retro. Refused for an empty reason or one over 512 bytes, a task of another project, one that is no implement task, a retro task, a settled task at or before the retro cursor, and a fourth mark.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"task":   map[string]any{"type": "integer", "description": "the task's id"},
+				"reason": map[string]any{"type": "string", "description": "what the retro should read in the task, at most 512 bytes; joins the task's evidence"},
+			},
+			"required": []string{"task", "reason"},
+		},
+		Call: callRetroMark,
+	},
+	{
 		Name:        "retro_decline",
 		Description: "Decline this project's open retro offer, the one a retro_offered event made and status shows, when you will run no retro on it. The offered tasks, and the older flagged ones the offer left out, are never offered again, and the next offer waits for new flagged tasks. The reason is required and reaches the project's history. To take the offer instead, call plan_create with one task with retro set. Refused when no offer is open or the offer already has a task.",
 		InputSchema: map[string]any{

@@ -208,8 +208,9 @@ func TestRetroCommand(t *testing.T) {
 		"      with it: 0 tasks (too few to compare), 0 flagged, 0 fix rounds, 0 needs_help, 0 failed landings\n" +
 		"      before it: no tasks: the retro added the text\n"
 	bound := "\noffered 2026-11-05T10:00:00Z — retro task #2 done\n" + task + applied
-	seed(`INSERT INTO retro_offers (project_id, tasks, offered_at) VALUES (1, ?, '2026-11-07T10:00:00Z')`, offered)
-	open := "\noffered 2026-11-07T10:00:00Z — open\n" + task
+	seed(`INSERT INTO retro_offers (project_id, tasks, offered_at) VALUES (1, ?, '2026-11-07T10:00:00Z')`,
+		`[{"task_id":1,"flags":["needs_help","marked"]}]`)
+	open := "\noffered 2026-11-07T10:00:00Z — open\n  task #1 fix the parser skills:go flags:needs_help,marked\n"
 	golden(head+open+bound+declined+lapsed, "--repo", repo)
 
 	golden("retro task #2 done (project #1): retro\n"+
