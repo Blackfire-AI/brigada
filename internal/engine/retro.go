@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Blackfire-AI/brigada/internal/prompt"
 )
 
 // The retro's selection (§14.1): which settled tasks are flagged, the
@@ -38,11 +41,12 @@ const (
 	flagRestarted    = "restarted"     // a restart the foreman asked for
 	flagNeedsHelp    = "needs_help"    // task_needs_help
 	flagLandFailed   = "land_failed"   // a spent conflict round or a failed landing
+	flagMarked       = "marked"        // a mark the foreman set (retro_marked)
 )
 
 var flagOrder = []string{
 	flagFixRounds, flagOutOfRounds, flagTierBumped, flagEffortBumped,
-	flagRestarted, flagNeedsHelp, flagLandFailed,
+	flagRestarted, flagNeedsHelp, flagLandFailed, flagMarked,
 }
 
 // retroOfferOpenSQL is the condition of an open offer (§14.1, §11): one
@@ -111,11 +115,12 @@ func settledAfterCursorTx(tx *sql.Tx, project int64) ([]settledTask, error) {
 // the retries they cause, an escalation step a failed run or a missing
 // result caused, an automatic or the user's restart, and a landing the
 // environment failed. Discoveries flag nothing: tasks that went well
-// report them too.
+// report them too. A mark the foreman set (retro_marked) flags the task
+// marked, whatever its run did.
 func taskFlagsTx(tx *sql.Tx, taskID int64) ([]string, error) {
-	rows, err := tx.Query(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?, ?, ?, ?, ?, ?) ORDER BY id`,
+	rows, err := tx.Query(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?, ?, ?, ?, ?, ?, ?) ORDER BY id`,
 		taskID, evTaskFixRound, evTaskRestarted, evTaskOutOfRounds, evTaskTierBumped,
-		evTaskEffortBumped, evTaskNeedsHelp, evTaskLandFailed)
+		evTaskEffortBumped, evTaskNeedsHelp, evTaskLandFailed, evRetroMarked)
 	if err != nil {
 		return nil, fmt.Errorf("read the events of task %d: %w", taskID, err)
 	}
@@ -158,6 +163,8 @@ func taskFlagsTx(tx *sql.Tx, taskID int64) ([]string, error) {
 			if p.Cause == "" {
 				has[flagLandFailed] = true
 			}
+		case evRetroMarked:
+			has[flagMarked] = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -483,6 +490,92 @@ func (e *Engine) DeclineRetroOffer(ctx context.Context, project int64, reason st
 	return ids, nil
 }
 
+// The bounds of the foreman's mark (§14.1): its reason in bytes, and
+// the marks one task holds.
+const (
+	retroMarkReasonMax = 512
+	retroMarksMax      = 3
+)
+
+// RetroMark is the foreman's retro_mark (§14.1): it records
+// retro_marked on the task with the reason, a plain log record that
+// wakes nobody, so the task counts as flagged (marked) once it settles
+// and the reason joins its evidence (§14.2). A task may be marked before
+// it settles. It refuses an empty reason or one over 512 bytes, a fourth
+// mark, a task of another project, one that is no implement task, a
+// retro task, and a settled task at or before the cursor, which no offer
+// would hold.
+func (e *Engine) RetroMark(ctx context.Context, project, task int64, reason string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return fmt.Errorf("reason is required: say what the retro should read in task %d", task)
+	}
+	if len(reason) > retroMarkReasonMax {
+		return fmt.Errorf("the reason is %d bytes, over the %d-byte bound of a mark (§14.1)", len(reason), retroMarkReasonMax)
+	}
+	err := e.store.Update(ctx, func(tx *sql.Tx) error {
+		if err := refuseRetroMarkTx(tx, project, task); err != nil {
+			return err
+		}
+		_, err := appendEventTx(tx, evRetroMarked, project, task, 0, eventPayload{Reason: reason}, e.cfg.Now())
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("mark task %d for a retro: %w", task, err)
+	}
+	return nil
+}
+
+// refuseRetroMarkTx checks a mark's task (§14.1): one of the project's
+// implement tasks, no retro, holding fewer than three marks, and not
+// settled at or before the project's retro cursor.
+func refuseRetroMarkTx(tx *sql.Tx, project, task int64) error {
+	var owner int64
+	var class string
+	var retro bool
+	err := tx.QueryRow(`SELECT p.project_id, t.class, t.retro FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE t.id = ?`, task).
+		Scan(&owner, &class, &retro)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("task %d not found", task)
+	}
+	if err != nil {
+		return fmt.Errorf("read task %d: %w", task, err)
+	}
+	if owner != project {
+		return fmt.Errorf("task %d belongs to another project: a mark is for the project's own tasks (§14.1)", task)
+	}
+	if retro {
+		return fmt.Errorf("task %d is a retro: a retro task is never flagged, so it takes no mark (§14.1)", task)
+	}
+	if class != "implement" {
+		return fmt.Errorf("task %d is a %s task: only an implement task is flagged for a retro (§14.1)", task, class)
+	}
+	var marks int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM events WHERE task_id = ? AND kind = ?`, task, evRetroMarked).Scan(&marks); err != nil {
+		return fmt.Errorf("count the marks of task %d: %w", task, err)
+	}
+	if marks >= retroMarksMax {
+		return fmt.Errorf("task %d holds %d marks already, the most a task holds (§14.1)", task, retroMarksMax)
+	}
+	at, err := settledMomentTx(tx, task)
+	if err != nil || !at.Valid {
+		return err
+	}
+	var curTask int64
+	var curAt string
+	err = tx.QueryRow(`SELECT task_id, settled_at FROM retro_cursors WHERE project_id = ?`, project).Scan(&curTask, &curAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the retro cursor of project %d: %w", project, err)
+	}
+	if at.String < curAt || (at.String == curAt && task <= curTask) {
+		return fmt.Errorf("task %d settled at or before the retro cursor: a retro has read, passed or declined it, and no offer would hold it (§14.1)", task)
+	}
+	return nil
+}
+
 // refuseRetroPlanTx checks a plan that holds a retro task (§14.1): the
 // task is the plan's only one, an implement task naming no check, deps,
 // skills, extra repositories or tool grants, and the project has an open
@@ -688,4 +781,283 @@ func RetroChangedText(paths []string) string {
 		return "retro changed no texts"
 	}
 	return "retro changed: " + strings.Join(paths, ", ")
+}
+
+// retroPlanOutsideTx is the outside findings that stand for the retro
+// tasks of a plan (§14.2, §14.5), as its plan_done carries them: the
+// kept entries, how many were dropped, and whether no reviewer read
+// them. A withdrawn record gives none.
+func retroPlanOutsideTx(tx *sql.Tx, plan int64) (kept []prompt.RetroOutside, dropped int64, notReviewed bool, err error) {
+	rows, err := tx.Query(`SELECT id FROM tasks WHERE plan_id = ? AND retro = 1 ORDER BY id`, plan)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("read the retro of plan %d: %w", plan, err)
+	}
+	var tasks []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, 0, false, fmt.Errorf("read the retro of plan %d: %w", plan, err)
+		}
+		tasks = append(tasks, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, false, fmt.Errorf("read the retro of plan %d: %w", plan, err)
+	}
+	for _, id := range tasks {
+		p, _, ok, err := standingRetroOutsideTx(tx, id)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if ok && !p.Withdrawn {
+			kept = append(kept, p.Outside...)
+			dropped += p.Count
+			notReviewed = notReviewed || p.NotReviewed
+		}
+	}
+	return kept, dropped, notReviewed, nil
+}
+
+// retroOutsideCut marks an outside finding's text the engine cut at its
+// bound (§14.2); the cut text and the marker fit the bound together.
+const retroOutsideCut = " [cut]"
+
+// keepRetroOutside keeps what fits of a retro result's outside findings
+// (§14.2): an entry with an unknown about, or naming no offered task, is
+// dropped; a text over its bound is cut with the cut marked; entries
+// past the fifth of the list are dropped, by their place in the list
+// whether or not an earlier one was kept. dropped counts every entry not kept,
+// and an outside that is no list counts as one. A task id the entry
+// names that the offer does not hold is left out of the kept entry, so
+// the record names only offered tasks.
+func keepRetroOutside(raw json.RawMessage, offered map[int64]bool) (kept []prompt.RetroOutside, dropped int) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, 0
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil {
+		return nil, 1
+	}
+	for i, item := range items {
+		if i >= prompt.RetroOutsideMax {
+			dropped += len(items) - i
+			break
+		}
+		var in struct {
+			About string            `json:"about"`
+			Tasks []json.RawMessage `json:"tasks"`
+			Text  string            `json:"text"`
+		}
+		if json.Unmarshal(item, &in) != nil {
+			dropped++
+			continue
+		}
+		about := strings.TrimSpace(in.About)
+		switch about {
+		case prompt.RetroOutsideBrigada, prompt.RetroOutsideProject, prompt.RetroOutsideAgent:
+		default:
+			dropped++
+			continue
+		}
+		var tasks []int64
+		seen := map[int64]bool{}
+		for _, t := range in.Tasks {
+			id, ok := outsideTaskID(t)
+			if ok && offered[id] && !seen[id] {
+				seen[id] = true
+				tasks = append(tasks, id)
+			}
+		}
+		if len(tasks) == 0 {
+			dropped++
+			continue
+		}
+		text := in.Text
+		if len(text) > prompt.RetroOutsideTextBound {
+			text = cutRune(text, prompt.RetroOutsideTextBound-len(retroOutsideCut)) + retroOutsideCut
+		}
+		kept = append(kept, prompt.RetroOutside{About: about, Tasks: tasks, Text: text})
+	}
+	return kept, dropped
+}
+
+// outsideTaskID reads one id of an outside finding's tasks: a number,
+// or a string holding one, a leading # allowed.
+func outsideTaskID(raw json.RawMessage) (int64, bool) {
+	var n int64
+	if json.Unmarshal(raw, &n) == nil {
+		return n, true
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(s), "#"), 10, 64)
+	return n, err == nil
+}
+
+// retroOfferedTx reads the tasks of the offer bound to a retro task
+// (§14.1), as a set: the tasks an outside finding may name.
+func retroOfferedTx(tx *sql.Tx, retroTask int64) (map[int64]bool, error) {
+	var raw string
+	err := tx.QueryRow(`SELECT tasks FROM retro_offers WHERE retro_task_id = ?`, retroTask).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return map[int64]bool{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read the retro offer of task %d: %w", retroTask, err)
+	}
+	var offered []retroOfferTask
+	_ = json.Unmarshal([]byte(raw), &offered)
+	set := make(map[int64]bool, len(offered))
+	for _, t := range offered {
+		set[t.TaskID] = true
+	}
+	return set, nil
+}
+
+// retroOutsideTx keeps what fits of the outside findings a retro's
+// result block carries (§14.2), against the offer bound to the retro.
+func retroOutsideTx(tx *sql.Tx, retroTask int64, result string) ([]prompt.RetroOutside, int, error) {
+	wr, ok := parseWorkerResult(result)
+	if !ok {
+		return nil, 0, nil
+	}
+	return keptRetroOutsideTx(tx, retroTask, wr.Outside)
+}
+
+// keptRetroOutsideTx keeps what fits of a parsed result's outside field.
+func keptRetroOutsideTx(tx *sql.Tx, retroTask int64, raw json.RawMessage) ([]prompt.RetroOutside, int, error) {
+	if len(raw) == 0 {
+		return nil, 0, nil
+	}
+	offered, err := retroOfferedTx(tx, retroTask)
+	if err != nil {
+		return nil, 0, err
+	}
+	kept, dropped := keepRetroOutside(raw, offered)
+	return kept, dropped, nil
+}
+
+// lastAuthorResultTx reads the result block of the task's last done work
+// or fix job and that job's id: the result behind the head its review
+// judges and its landing squashes (approvedHeadTx). 0 and "" for none.
+func lastAuthorResultTx(tx *sql.Tx, taskID int64) (int64, string, error) {
+	var id int64
+	var stored string
+	err := tx.QueryRow(`SELECT id, COALESCE(result, '') FROM jobs
+		WHERE task_id = ? AND kind IN ('work', 'fix') AND status = 'done' ORDER BY id DESC LIMIT 1`, taskID).Scan(&id, &stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", nil
+	}
+	if err != nil {
+		return 0, "", fmt.Errorf("read the last author job of task %d: %w", taskID, err)
+	}
+	return id, jobResultText(stored), nil
+}
+
+// retroReviewOutsideTx is the outside findings a retro's review judges
+// (§14.2): those of the result behind the head under review. ok is false
+// for a task that is no retro.
+func retroReviewOutsideTx(tx *sql.Tx, taskID int64) (opt prompt.Option, ok bool, err error) {
+	retro, err := retroTaskTx(tx, taskID)
+	if err != nil || !retro {
+		return nil, false, err
+	}
+	_, result, err := lastAuthorResultTx(tx, taskID)
+	if err != nil {
+		return nil, false, err
+	}
+	kept, dropped, err := retroOutsideTx(tx, taskID, result)
+	if err != nil {
+		return nil, false, err
+	}
+	return prompt.WithRetroOutside(kept, dropped), true, nil
+}
+
+// recordRetroOutsideTx records retro_outside on a retro task that settled
+// by landing or by retro_no_change (§14.2), from the result that settled
+// it: job is the author job whose result it is, notReviewed marks the
+// findings of a retro that changed nothing, which no reviewer read. A
+// task that is no retro, or a result with no outside findings kept or
+// dropped, records nothing, and so does a repeat of the record that
+// stands: the same job's result, which a landing written again after it
+// was forgotten settles once more.
+//
+// The latest retro_outside of a task is the one that stands (§14.2, §9):
+// a landing that is undone withdraws its record (withdrawRetroOutsideTx),
+// and the settlement that follows records anew.
+func recordRetroOutsideTx(tx *sql.Tx, project, taskID, job int64, result string, notReviewed bool, now time.Time) error {
+	retro, err := retroTaskTx(tx, taskID)
+	if err != nil || !retro {
+		return err
+	}
+	kept, dropped, err := retroOutsideTx(tx, taskID, result)
+	if err != nil {
+		return err
+	}
+	if len(kept) == 0 && dropped == 0 {
+		return nil
+	}
+	standing, standingJob, ok, err := standingRetroOutsideTx(tx, taskID)
+	if err != nil {
+		return err
+	}
+	if ok && !standing.Withdrawn && standingJob == job && standing.NotReviewed == notReviewed {
+		return nil
+	}
+	_, err = appendEventTx(tx, evRetroOutside, project, taskID, job,
+		eventPayload{Outside: kept, Count: int64(dropped), NotReviewed: notReviewed}, now)
+	return err
+}
+
+// recordLandedRetroOutsideTx records the outside findings of a retro that
+// landed (§14.2): those of the result behind its approved head, the last
+// done author job's.
+func recordLandedRetroOutsideTx(tx *sql.Tx, project, taskID int64, now time.Time) error {
+	retro, err := retroTaskTx(tx, taskID)
+	if err != nil || !retro {
+		return err
+	}
+	job, result, err := lastAuthorResultTx(tx, taskID)
+	if err != nil {
+		return err
+	}
+	return recordRetroOutsideTx(tx, project, taskID, job, result, false, now)
+}
+
+// standingRetroOutsideTx reads the retro_outside that stands for a task
+// (§14.2, §9): its latest, with the author job whose result it recorded.
+// ok is false when the task has none; a standing record that is
+// Withdrawn means the findings it followed no longer stand.
+func standingRetroOutsideTx(tx *sql.Tx, taskID int64) (p eventPayload, job int64, ok bool, err error) {
+	var raw string
+	err = tx.QueryRow(`SELECT COALESCE(job_id, 0), payload FROM events WHERE kind = ? AND task_id = ? ORDER BY id DESC LIMIT 1`,
+		evRetroOutside, taskID).Scan(&job, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return eventPayload{}, 0, false, nil
+	}
+	if err != nil {
+		return eventPayload{}, 0, false, fmt.Errorf("read the outside findings of task %d: %w", taskID, err)
+	}
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return eventPayload{}, 0, false, fmt.Errorf("read the outside findings of task %d: %w", taskID, err)
+	}
+	return p, job, true, nil
+}
+
+// withdrawRetroOutsideTx withdraws the outside findings a task's landing
+// recorded when that landing is forgotten (§14.2, §9): a waiting or local
+// landing dropped for a restart or a stale waiting ref, or a false
+// trailer landing the repair drops. It records a retro_outside marked
+// withdrawn with no findings, which supersedes the one it follows; a
+// landing written again records its findings anew. A task with no
+// standing findings records nothing.
+func withdrawRetroOutsideTx(tx *sql.Tx, project, taskID int64, now time.Time) error {
+	standing, _, ok, err := standingRetroOutsideTx(tx, taskID)
+	if err != nil || !ok || standing.Withdrawn {
+		return err
+	}
+	_, err = appendEventTx(tx, evRetroOutside, project, taskID, 0, eventPayload{Withdrawn: true}, now)
+	return err
 }

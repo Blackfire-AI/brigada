@@ -1145,12 +1145,21 @@ func (e *Engine) planReviewAppliedTx(tx *sql.Tx, project, plan int64, batch []in
 			return "", err
 		}
 		var tasks []PlanTask
+		var retroTask int64
 		for _, n := range nodes {
 			if n.state != taskCancelled {
-				tasks = append(tasks, PlanTask{Spec: n.spec, Check: n.check, Class: n.class, ExtraRepos: n.extra, ToolGrants: n.grants})
+				tasks = append(tasks, PlanTask{Spec: n.spec, Check: n.check, Class: n.class, ExtraRepos: n.extra, ToolGrants: n.grants, Retro: n.retro})
+				if n.retro {
+					retroTask = n.id
+				}
 			}
 		}
 		verdict := settings.evaluate(tasks)
+		if verdict.Retro {
+			if verdict.RetroOffered, err = retroOfferedCountTx(tx, retroTask); err != nil {
+				return "", err
+			}
+		}
 		if verdict.Needed {
 			reasons := verdict.reasons(settings.Classes, settings.DefaultCheck)
 			if _, err := tx.Exec(`UPDATE plans SET state = ?, updated_at = ? WHERE id = ?`,

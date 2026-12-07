@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -391,5 +392,88 @@ func TestAwaitingPlanInNeedsYouWithReasons(t *testing.T) {
 		if !strings.Contains(payload, want) {
 			t.Errorf("payload %s lacks %s", payload, want)
 		}
+	}
+}
+
+// TestApprovalRetroHoldsARetroPlan (§14.3): under approval_retro a retro
+// plan waits with its needs-you line and no job; approval releases it,
+// rejection cancels it with the offer's cursor left moved, and
+// stop-asking turns the rule off.
+func TestApprovalRetroHoldsARetroPlan(t *testing.T) {
+	const why = "held by rule approval_retro: a retro of 3 offered tasks"
+	held := func(t *testing.T) (*env, []int64, CreatePlanResult) {
+		e := newEnv(t)
+		ids := e.offerOpen(3)
+		e.setSettings(`{"retro_min_tasks": 1, "approval_retro": true}`)
+		res := e.createPlan([]PlanTask{retroTask()})
+		// assertAwaits counts every work job, the seeded tasks' included.
+		if res.State != planAwaitingApproval || !slices.Equal(res.Reasons, []string{why}) {
+			t.Fatalf("plan = %s %v, want %s for %q", res.State, res.Reasons, planAwaitingApproval, why)
+		}
+		if got := e.int("SELECT COUNT(*) FROM jobs WHERE task_id = ?", res.Tasks[0].TaskID); got != 0 {
+			t.Fatalf("retro task jobs = %d, want none", got)
+		}
+		st, err := e.eng.Status(e.ctx, e.project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.NeedsYou) != 1 || st.NeedsYou[0].Reason != why {
+			t.Fatalf("needs you = %+v, want the plan held with %q", st.NeedsYou, why)
+		}
+		return e, ids, res
+	}
+
+	for _, stop := range []bool{false, true} {
+		e, _, res := held(t)
+		dec, err := e.eng.ApprovePlanVersion(e.ctx, 0, res.PlanID, 0, stop)
+		if err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		if dec.State != "active" || len(dec.Tasks) != 1 || dec.Tasks[0].JobID == 0 {
+			t.Errorf("decision = %+v, want active with the retro queued", dec)
+		}
+		var want []string
+		if stop {
+			want = []string{"approval_retro=false"}
+		}
+		if !slices.Equal(dec.Settings, want) {
+			t.Errorf("stop-asking %t changed %v, want %v", stop, dec.Settings, want)
+		}
+	}
+
+	e, ids, res := held(t)
+	if _, err := e.eng.RejectPlan(e.ctx, 0, res.PlanID); err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	if got := e.str("SELECT state FROM tasks WHERE id = ?", res.Tasks[0].TaskID); got != taskCancelled {
+		t.Errorf("retro task = %s, want cancelled", got)
+	}
+	if got := e.int("SELECT task_id FROM retro_cursors WHERE project_id = ?", e.project); got != ids[2] {
+		t.Errorf("cursor at %d, want the offer's last task %d", got, ids[2])
+	}
+	if _, ok := e.openOffer(); ok {
+		t.Error("the rejected retro's offer is open again")
+	}
+}
+
+// TestApprovalRetroAfterPlanReview (§14.3, §6.2): a reviewed retro plan
+// meets the rule at the verdict, and its work waits for the user.
+func TestApprovalRetroAfterPlanReview(t *testing.T) {
+	e := newPlanReviewEnv(t)
+	e.offerForeman(e.runner1)
+	e.offerReviewer()
+	e.offerOpen(2)
+	e.setSettings(`{"retro_min_tasks": 1, "approval_retro": true}`)
+	res := e.createPlan([]PlanTask{retroTask()})
+	e.reviewVerdict(e.lease(e.runner2, nil, nil), verdictApprove, theFindings)
+	if got := e.str("SELECT state FROM plans WHERE id = ?", res.PlanID); got != planAwaitingApproval {
+		t.Fatalf("plan state after approve = %q, want %s", got, planAwaitingApproval)
+	}
+	if got := e.int("SELECT COUNT(*) FROM jobs WHERE task_id = ?", res.Tasks[0].TaskID); got != 0 {
+		t.Errorf("retro task jobs = %d, want none", got)
+	}
+	want := "held by rule approval_retro: a retro of 2 offered tasks"
+	if p, ok := e.eventPayloadOf(evPlanAwaitingApproval); !ok || p.Reason != want {
+		t.Errorf("awaiting event = %+v (%t), want reason %q", p, ok, want)
 	}
 }

@@ -47,11 +47,14 @@ const (
 	SettingPlanReviewEffort  = "plan_review.effort"
 	SettingApprovalTiers     = "approval_tiers"
 	SettingApprovalRestarted = "approval_restarted"
-	SettingLandTarget        = "land_target"
-	SettingAfterLand         = "after_land"
-	SettingLandReady         = "land_ready"
-	SettingDefaultCheck      = "default_check"
-	SettingWorkerTools       = "worker_tools"
+	// The retro rule (§6.3, §14.3): true holds a plan with a retro task
+	// at the plan gate. Absent = false.
+	SettingApprovalRetro = "approval_retro"
+	SettingLandTarget    = "land_target"
+	SettingAfterLand     = "after_land"
+	SettingLandReady     = "land_ready"
+	SettingDefaultCheck  = "default_check"
+	SettingWorkerTools   = "worker_tools"
 	// The environment step (§5.7): the command, the repo-relative files
 	// whose contents key its cache, and its time bound in minutes. Schema
 	// 1 of the shared file is flat, so the three are sibling keys.
@@ -126,7 +129,7 @@ const (
 // SettingKeys are the editable keys, in the order show prints them.
 var SettingKeys = []string{SettingApprovalMaxTasks, SettingApprovalBudget, SettingApprovalClasses, SettingApprovalProtectedPaths,
 	SettingApprovalToolGrants, SettingGatePlan, SettingGateLand, SettingGatePush, SettingPlanReview, SettingPlanReviewTier, SettingPlanReviewEffort,
-	SettingApprovalTiers, SettingApprovalRestarted, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
+	SettingApprovalTiers, SettingApprovalRestarted, SettingApprovalRetro, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
 	SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools, SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingCheckTimeout,
 	SettingExtraRepos, SettingForemanRotateTokens, SettingForemanWakesPerDay, SettingPlanFiles, SettingPlanFileBranch,
 	SettingBranchRetentionDays, SettingTracker, SettingTrackerURL, SettingInstructions}
@@ -239,7 +242,7 @@ func parseSettingValue(key, value string) (json.RawMessage, error) {
 	switch key {
 	case SettingApprovalMaxTasks, SettingApprovalBudget, SettingApprovalClasses, SettingApprovalProtectedPaths, SettingApprovalToolGrants,
 		SettingGatePlan, SettingGateLand, SettingGatePush, SettingPlanReview, SettingPlanReviewTier, SettingPlanReviewEffort,
-		SettingApprovalTiers, SettingApprovalRestarted, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
+		SettingApprovalTiers, SettingApprovalRestarted, SettingApprovalRetro, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
 		SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools,
 		SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingCheckTimeout, SettingExtraRepos, SettingForemanRotateTokens, SettingForemanWakesPerDay, SettingPlanFiles, SettingPlanFileBranch,
 		SettingBranchRetentionDays, SettingTracker, SettingTrackerURL, SettingInstructions:
@@ -285,7 +288,7 @@ func parseKnownValue(key, value string) (json.RawMessage, error) {
 		}
 		return json.Marshal(v)
 	}
-	if key == SettingApprovalRestarted {
+	if key == SettingApprovalRestarted || key == SettingApprovalRetro {
 		v := strings.TrimSpace(value)
 		if v != "true" && v != "false" {
 			return nil, fmt.Errorf("%w: %s takes true or false, got %q", ErrInvalidSetting, key, value)
@@ -595,6 +598,8 @@ func settingsViewTx(tx *sql.Tx, project int64, repo string, wakeBudgetDefault in
 			sv.Value = list(eff.ApprovalTiers)
 		case SettingApprovalRestarted:
 			sv.Value = strconv.FormatBool(eff.ApprovalRestarted)
+		case SettingApprovalRetro:
+			sv.Value = strconv.FormatBool(eff.ApprovalRetro)
 		case SettingLandTarget:
 			sv.Value = defaultBranch
 			if s, ok := rawString(cur); ok && s != "" {

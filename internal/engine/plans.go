@@ -378,6 +378,14 @@ func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []P
 		return CreatePlanResult{}, err
 	}
 	verdict := settings.evaluate(tasks)
+	if verdict.Retro {
+		// The offer is still open here: the bind comes with the task.
+		_, offered, err := openRetroOfferTx(tx, project)
+		if err != nil {
+			return CreatePlanResult{}, err
+		}
+		verdict.RetroOffered = len(offered)
+	}
 	planState := "active"
 	switch {
 	case reviewWanted:

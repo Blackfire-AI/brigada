@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"github.com/Blackfire-AI/brigada/internal/prompt"
 )
 
 // The event kinds the engine writes to the append-only log (design §9):
@@ -18,7 +20,7 @@ const (
 	evRoleInstructionSet      = "role_instruction_set"       // a role's instruction text was set (§5.9); Reason names the role and the size; TextDigest the digest of the text stored, absent on a removal
 	evPlanCancelled           = "plan_cancelled"             // removal cancelled an unfinished plan
 	evPlanCreated             = "plan_created"               // CreatePlan: a plan now exists (§6.2)
-	evPlanDone                = "plan_done"                  // the plan's last open task finished (§6.2); a retro plan's sets Retro and names in RetroChanged the texts its retro changed (§14.5)
+	evPlanDone                = "plan_done"                  // the plan's last open task finished (§6.2); a retro plan's sets Retro, names in RetroChanged the texts its retro changed (§14.5) and carries in Outside, Count and NotReviewed the outside findings that stand (§14.2)
 	evPlanBlocked             = "plan_blocked"               // a blocked plan (§6.2): done work that can never land — a dependency cancelled or failed — keeps the plan active; Reason names each stranded task and the dead dependency. One wake per blockage
 	evPlanUnblocked           = "plan_unblocked"             // a blocked plan's last stranded task was freed (§6.2); the plan can close again, and a later blockage wakes anew
 	evPlanReopened            = "plan_reopened"              // the start-up reopen pass (#137) returned a done plan that still held live work (#133) to active; Tasks names the ids that kept it open, and no foreman is woken
@@ -122,6 +124,8 @@ const (
 	evRetroOffered            = "retro_offered"              // a closing plan found enough flagged tasks no retro has taken (§14.1): Plan the closing plan, Tasks the offered ids in the order they settled, Count the flagged tasks after the cursor, those the offer leaves out included, Reason one line per task — id, title, skills and flags. A judgment event: it lands in the inbox and wakes the foreman
 	evRetroLapsed             = "retro_lapsed"               // an offer no retro task was bound to lapsed at the next plan's close (§14.1): Plan the closing plan, Tasks the lapsed offer's; the cursor stays. A plain log record, waking no turn
 	evRetroDeclined           = "retro_declined"             // the foreman declined the open offer with retro_decline (§14.1): Tasks the declined offer's in the order they settled, Reason the foreman's; the cursor moved to the offer's last task. A plain log record, waking no turn
+	evRetroMarked             = "retro_marked"               // the foreman marked a task for a retro with retro_mark (§14.1): on the marked task, Reason the foreman's; the task counts as flagged (marked) once it settles, and the reason joins its evidence (§14.2). A plain log record, waking no turn
+	evRetroOutside            = "retro_outside"              // a retro settled by landing or by retro_no_change with outside findings in the result that settled it (§14.2): on the retro task, Job the author job whose result it was, Outside the entries the engine kept, Count how many it dropped, NotReviewed set for a retro that changed nothing, whose findings no reviewer read; the latest of a task stands, and one with Withdrawn and no findings withdraws the record of a landing that was forgotten. A plain log record, waking no turn
 	evRetroApplied            = "retro_applied"              // a landed retro's texts were stored once its commit was published (§14.4): Commit the landed commit, RetroTexts each text changed with its old and new digest, Reason the keys. A plain log record, waking no turn
 	evRetroApplyFailed        = "retro_apply_failed"         // a landed retro's texts were not applied at its publication (§14.4) — one failed validation, or the landing carried none — and the store kept every text it had: Commit the landed commit, Reason why. A judgment event: it lands in the inbox and wakes the foreman
 )
@@ -222,6 +226,16 @@ type eventPayload struct {
 	// RetroTexts are the texts a retro_applied event's application
 	// changed, each with its old and new digest (§14.4, §14.5).
 	RetroTexts []retroTextDigest `json:"retro_texts,omitempty"`
+	// Outside are a retro_outside event's findings, and those a retro
+	// plan's plan_done repeats (§14.5), as the engine kept
+	// them from the result that settled the retro (§14.2); Count names
+	// how many it dropped, and NotReviewed marks the findings of a retro
+	// that changed nothing, which no reviewer read.
+	Outside     []prompt.RetroOutside `json:"outside,omitempty"`
+	NotReviewed bool                  `json:"not_reviewed,omitempty"`
+	// Withdrawn marks a retro_outside that withdraws the findings before
+	// it: the landing they followed was forgotten (§14.2, §9).
+	Withdrawn bool `json:"withdrawn,omitempty"`
 	// TextDigest is, on role_instruction_set, the digest of the text the
 	// set or import stored; absent on a removal. It tells a change from a
 	// re-set of the same text, which the comparison's windows need (§14.5).
@@ -377,6 +391,10 @@ type workerResultFields struct {
 	// job (§5.4), subject and body in the repo's own style; it stays with
 	// the result message like the rest of the block.
 	CommitMessage string `json:"commit_message,omitempty"`
+	// Outside is a retro's outside findings as its result block carried
+	// them (§14.2), verbatim: the engine keeps what fits when it records
+	// them (keepRetroOutside).
+	Outside json.RawMessage `json:"outside,omitempty"`
 }
 
 // workerResultMessage renders a completion's result as the message the

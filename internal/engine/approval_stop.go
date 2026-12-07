@@ -33,6 +33,8 @@ const (
 	// it asking: moving default_check to one task's command would change
 	// the check of every task after it, so stop-asking leaves it alone.
 	holdCheck = "check_command"
+	// holdRetro: a retro plan under approval_retro (§14.3).
+	holdRetro = "retro"
 )
 
 // holdSettingOf maps every hold reason to the one setting whose change
@@ -48,6 +50,7 @@ var holdSettingOf = map[string]string{
 	holdRestart:  SettingApprovalRestarted,
 	holdExtras:   SettingExtraRepos,
 	holdCheck:    SettingDefaultCheck,
+	holdRetro:    SettingApprovalRetro,
 	// A tool-grant hold is answered by pre-approving its pattern.
 	holdToolGrants: SettingApprovalToolGrants,
 }
@@ -118,6 +121,8 @@ func stopAskingValues(s approvalSettings, asks []holdAsk) map[string]string {
 			out[SettingGateLand] = GateAuto
 		case holdRestart:
 			out[SettingApprovalRestarted] = "false"
+		case holdRetro:
+			out[SettingApprovalRetro] = "false"
 		case holdClass:
 			if !slices.Contains(classes, a.item) {
 				classes = append(classes, a.item)
@@ -284,7 +289,7 @@ func holdAsksTx(tx *sql.Tx, project int64, where string, args []any, wholePlan b
 	if err != nil {
 		return approvalSettings{}, nil, err
 	}
-	rows, err := tx.Query("SELECT spec, COALESCE(check_cmd, ''), COALESCE(class, ''), COALESCE(extra_repos, ''), tool_grants FROM tasks WHERE "+where, args...)
+	rows, err := tx.Query("SELECT spec, COALESCE(check_cmd, ''), COALESCE(class, ''), COALESCE(extra_repos, ''), tool_grants, retro FROM tasks WHERE "+where, args...)
 	if err != nil {
 		return approvalSettings{}, nil, fmt.Errorf("read the held tasks: %w", err)
 	}
@@ -292,10 +297,11 @@ func holdAsksTx(tx *sql.Tx, project int64, where string, args []any, wholePlan b
 	var tasks []PlanTask
 	for rows.Next() {
 		var spec, check, class, extra, grants string
-		if err := rows.Scan(&spec, &check, &class, &extra, &grants); err != nil {
+		var retro bool
+		if err := rows.Scan(&spec, &check, &class, &extra, &grants, &retro); err != nil {
 			return approvalSettings{}, nil, fmt.Errorf("read the held tasks: %w", err)
 		}
-		t := PlanTask{Spec: spec, Check: check, Class: class, ToolGrants: parseTaskToolGrants(grants)}
+		t := PlanTask{Spec: spec, Check: check, Class: class, ToolGrants: parseTaskToolGrants(grants), Retro: retro}
 		if spec2 := parseExtraReposRecord(extra); spec2 != nil {
 			t.ExtraRepos = spec2.Repos
 		}
@@ -311,6 +317,10 @@ func holdAsksTx(tx *sql.Tx, project int64, where string, args []any, wholePlan b
 	}
 	if wholePlan && v.Limit > 0 && v.Tasks > v.Limit {
 		asks = append(asks, holdAsk{kind: holdMaxTasks, count: v.Tasks})
+	}
+	// approval_retro holds a whole plan, never one task alone.
+	if wholePlan && v.Retro {
+		asks = append(asks, holdAsk{kind: holdRetro})
 	}
 	for _, c := range v.Classes {
 		asks = append(asks, holdAsk{kind: holdClass, item: c})

@@ -196,6 +196,7 @@ func TestEventColumns(t *testing.T) {
 		{readableEvent("retro_apply_failed", 0, 0, `{}`), EventCols{Kind: "retro", What: "apply failed"}},
 		{readableEvent("retro_declined", 0, 0, `{"tasks":[12]}`), EventCols{Kind: "retro", What: "declined", Subject: "#12"}},
 		{readableEvent("retro_declined", 0, 0, `{"reason":"not now"}`), EventCols{Kind: "retro", What: "declined", Subject: "not now"}},
+		{readableEvent("retro_marked", 12, 0, `{"reason":"the texts\nmisled"}`), EventCols{Kind: "retro", Number: 12, What: "marked", Subject: "the texts misled"}},
 		{readableEvent("foreman_turn_moved", 0, 41, `{"harness":"codex","model":"default","from_harness":"claude","from_model":"opus"}`),
 			EventCols{Kind: "foreman", What: "turn moved", Subject: "claude/opus to codex/default"}},
 	}
@@ -208,7 +209,7 @@ func TestEventColumns(t *testing.T) {
 	for _, kind := range []string{"plan_done", "plan_approved", "plan_awaiting_approval", "task_done", "task_landed",
 		"task_pushed", "task_failed", "task_land_failed", "review_verdict", "agent_broken", "agent_recovered",
 		"agent_cooling", "foreman_report", "foreman_turn_moved", "retro_offered", "retro_lapsed", "retro_applied",
-		"retro_declined", "retro_apply_failed", "job_created", "job_leased", "task_running", "review_changes", "nonsense", ""} {
+		"retro_declined", "retro_marked", "retro_apply_failed", "retro_outside", "job_created", "job_leased", "task_running", "review_changes", "nonsense", ""} {
 		for _, typ := range []string{TypeEvent, TypeMessage} {
 			it := Item{Type: typ, Kind: kind, CreatedAt: readableStamp}
 			_, wordsOK := EventWords(it, testClock)
@@ -258,12 +259,21 @@ func TestRenderReadablePinsEveryKind(t *testing.T) {
 		{readableEvent("retro_declined", 0, 0, `{"tasks":[12,14],"reason":"a flaky runner,\nnow fixed"}`),
 			"10-20 15:02  retro  declined  #12, #14: a flaky runner, now fixed",
 			"10-20 15:02 retro declined #12, #14: a flaky runner, now fixed: tasks=12,14 reason=a flaky runner,\n  now fixed"},
+		{readableEvent("retro_marked", 12, 0, `{"reason":"the texts misled\nthe worker"}`),
+			"10-20 15:02  retro  #12  marked  the texts misled the worker",
+			"10-20 15:02 retro marked #12: the texts misled the worker: reason=the texts misled\n  the worker"},
 		{readableEvent("retro_applied", 20, 0, `{"commit":"c0ffee1234567890","reason":"applied instructions.worker, skill.triage","retro_texts":[{"key":"instructions.worker","old":"aaaaaaaaaaaaaaaa","new":"bbbbbbbbbbbbbbbb"},{"key":"skill.triage","new":"cccccccccccccccc"}]}`),
 			"10-20 15:02  retro  applied  c0ffee1 instructions.worker, skill.triage",
 			"10-20 15:02 retro applied c0ffee1 instructions.worker, skill.triage: commit=c0ffee1234567890 texts=instructions.worker:aaaaaaaaaaaa->bbbbbbbbbbbb,skill.triage:(new)->cccccccccccc reason=applied instructions.worker, skill.triage"},
 		{readableEvent("retro_apply_failed", 20, 0, `{"commit":"c0ffee1234567890","reason":"the retro's texts were not applied: the landing carried no texts for the retro"}`),
 			"10-20 15:02  retro  apply failed  c0ffee1",
 			"10-20 15:02 retro apply failed c0ffee1: commit=c0ffee1234567890 reason=the retro's texts were not applied: the landing carried no texts for the retro"},
+		{readableEvent("retro_outside", 20, 0, `{"outside":[{"about":"agent","tasks":[12],"text":"drops\nlines"},{"about":"project","tasks":[12,14],"text":"slow check"}],"count":1,"not_reviewed":true}`),
+			"10-20 15:02  retro  #20  outside, not reviewed  agent #12: drops lines; project #12, #14: slow check; 1 dropped",
+			"10-20 15:02 retro outside, not reviewed #20: agent #12: drops lines; project #12, #14: slow check; 1 dropped: outside=agent #12: drops lines; project #12, #14: slow check dropped=1 not_reviewed=true"},
+		{readableEvent("retro_outside", 20, 0, `{"withdrawn":true}`),
+			"10-20 15:02  retro  #20  outside withdrawn",
+			"10-20 15:02 retro outside withdrawn #20: withdrawn=true"},
 	}
 	for _, tt := range tests {
 		var b bytes.Buffer

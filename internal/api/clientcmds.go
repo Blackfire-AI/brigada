@@ -479,6 +479,14 @@ func (c *Client) DeclineRetroOffer(ctx context.Context, reason string) ([]int64,
 	return out.Tasks, nil
 }
 
+// RetroMark marks a task of the foreman token's project for a retro
+// with a reason (§12.2, §14.1). A repeat under the same idempotency key
+// returns the first call's result and records no second mark.
+func (c *Client) RetroMark(ctx context.Context, task int64, reason, key string) error {
+	var out retroMarkResponse
+	return c.callKeyed(ctx, http.MethodPost, "/v1/foreman/retro-mark", key, retroMarkRequest{Task: task, Reason: reason}, &out)
+}
+
 // PlanAmend is a plan_amend call as the bridge sends it (§12.2): tasks to
 // add, tasks to cancel, and waiting tasks whose dependencies are
 // re-pointed, tier or effort changes for waiting or parked tasks, and spec

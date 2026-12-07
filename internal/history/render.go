@@ -100,6 +100,9 @@ func summaryOf(it Item, withWork bool) string {
 			Old string `json:"old"`
 			New string `json:"new"`
 		} `json:"retro_texts"`
+		Outside     []outsideFinding `json:"outside"`
+		NotReviewed bool             `json:"not_reviewed"`
+		Withdrawn   bool             `json:"withdrawn"`
 	}
 	if json.Unmarshal(it.Payload, &p) != nil {
 		return string(it.Payload)
@@ -153,7 +156,19 @@ func summaryOf(it Item, withWork bool) string {
 			}
 			add("tasks", strings.Join(ids, ","))
 		}
-		addInt("count", p.Count)
+		// A retro_outside's count is the entries the engine dropped.
+		if it.Kind == "retro_outside" {
+			add("outside", outsideText(p.Outside))
+			addInt("dropped", p.Count)
+			if p.NotReviewed {
+				add("not_reviewed", "true")
+			}
+			if p.Withdrawn {
+				add("withdrawn", "true")
+			}
+		} else {
+			addInt("count", p.Count)
+		}
 		add("commit", p.Commit)
 		if len(p.RetroTexts) > 0 {
 			texts := make([]string, len(p.RetroTexts))

@@ -111,6 +111,9 @@ func renderRetroList(w io.Writer, l engine.RetroList) {
 		}
 		fmt.Fprintf(w, "\noffered %s — %s\n", o.OfferedAt, ended)
 		renderRetroTasks(w, o.Tasks)
+		if o.Outcome == engine.RetroOfferBound {
+			renderRetroOutsideCount(w, o.Outside)
+		}
 		renderRetroApplied(w, o.Applied)
 	}
 }
@@ -130,12 +133,48 @@ func renderRetro(w io.Writer, d engine.RetroDetail) {
 	for _, r := range d.Reviews {
 		retroBlock(w, fmt.Sprintf("review job %d, %s", r.JobID, retroLine(r.Verdict)), r.Findings)
 	}
+	renderRetroOutside(w, d.Outside)
 	if d.Applied == nil {
 		fmt.Fprintln(w, "\nnot applied")
 		return
 	}
 	fmt.Fprintln(w)
 	renderRetroApplied(w, d.Applied)
+}
+
+// renderRetroOutsideCount prints a retro's count of outside findings.
+func renderRetroOutsideCount(w io.Writer, o *engine.RetroViewOutside) {
+	count, mark := 0, ""
+	if o != nil {
+		count = len(o.Findings)
+		if o.NotReviewed {
+			mark = " (not reviewed)"
+		}
+	}
+	fmt.Fprintf(w, "  outside findings: %d%s\n", count, mark)
+}
+
+// renderRetroOutside prints a retro's outside findings with the tasks
+// each names. Nil prints nothing.
+func renderRetroOutside(w io.Writer, o *engine.RetroViewOutside) {
+	if o == nil {
+		return
+	}
+	mark := ""
+	if o.NotReviewed {
+		mark = " (not reviewed)"
+	}
+	fmt.Fprintf(w, "\noutside findings%s:\n", mark)
+	for _, f := range o.Findings {
+		ids := make([]string, len(f.Tasks))
+		for i, id := range f.Tasks {
+			ids[i] = fmt.Sprintf("#%d", id)
+		}
+		fmt.Fprintf(w, "  about %s; tasks %s: %s\n", retroLine(f.About), strings.Join(ids, ", "), retroLine(f.Text))
+	}
+	if o.Dropped > 0 {
+		fmt.Fprintf(w, "  dropped by the engine: %d\n", o.Dropped)
+	}
 }
 
 // renderRetroTasks prints an offer's tasks with their flags.

@@ -198,3 +198,46 @@ func TestServeCallRetroDecline(t *testing.T) {
 		t.Errorf("further repeat with no offer = %q (error %v), want the refusal", text, isError)
 	}
 }
+
+// TestServeCallRetroMark: retro_mark records the mark on the task (§12.2,
+// §14.1): status shows it on the task, history carries the reason, a
+// repeated call records one mark, and the refusals reach the caller.
+func TestServeCallRetroMark(t *testing.T) {
+	e := newEnvToken(t, foremanTokenFile, "foreman-secret-9")
+	_, task := seedRetroRecord(t, e)
+	s := start(t, e)
+	id := 0
+	call := func(name string, args map[string]any) (string, bool) {
+		id++
+		return toolText(t, s.call(id, "tools/call", map[string]any{"name": name, "arguments": args}))
+	}
+
+	for _, tc := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"reason": "r"}, "task is required"},
+		{map[string]any{"task": task, "reason": "  "}, "reason is required"},
+		{map[string]any{"task": task, "reason": strings.Repeat("a", 513)}, "512-byte bound"},
+		{map[string]any{"task": task + 99, "reason": "r"}, "not found"},
+	} {
+		if text, isError := call("retro_mark", tc.args); !isError || !strings.Contains(text, tc.want) {
+			t.Errorf("retro_mark %v = %q (error %v), want %q", tc.args, text, isError, tc.want)
+		}
+	}
+	args := map[string]any{"task": task, "reason": "the texts misled"}
+	want := fmt.Sprintf("task #%d marked for a retro: it counts as flagged once it settles", task)
+	for range 2 {
+		if text, isError := call("retro_mark", args); isError || text != want {
+			t.Fatalf("retro_mark = %q (error %v), want %q", text, isError, want)
+		}
+	}
+	text, isError := call("status", map[string]any{})
+	if isError || !strings.Contains(text, fmt.Sprintf("task #%d retired fix the parser skills:go  marked\n", task)) {
+		t.Errorf("status lacks the mark (error %v):\n%s", isError, text)
+	}
+	line := fmt.Sprintf("retro_marked task %d: reason=the texts misled", task)
+	if text, isError = call("history", map[string]any{}); isError || strings.Count(text, line) != 1 {
+		t.Errorf("history holds %q %d times (error %v), want once:\n%s", line, strings.Count(text, line), isError, text)
+	}
+}

@@ -88,6 +88,9 @@ var defaultApprovalClasses = []string{"implement", "review", "answer"}
 //	approval_restarted          bool; a task that spent a restart or a
 //	                            tier bump waits at the land gate
 //	                            (§6.3). Absent = false.
+//	approval_retro              bool; a plan holding a retro task waits
+//	                            at the plan gate (§6.3, §14.3).
+//	                            Absent = false.
 //	land_target, after_land     the landing target branch and the command
 //	                            the runner runs after a successful land
 //	                            (§7.1). Absent: the default branch, none.
@@ -105,6 +108,7 @@ type approvalSettings struct {
 	PlanReviewEffort  string     `json:"plan_review.effort"`
 	ApprovalTiers     stringList `json:"approval_tiers"`
 	ApprovalRestarted bool       `json:"approval_restarted"`
+	ApprovalRetro     bool       `json:"approval_retro"`
 	LandTarget        string     `json:"land_target"`
 	AfterLand         string     `json:"after_land"`
 	LandReady         string     `json:"land_ready"`
@@ -179,6 +183,11 @@ type approvalVerdict struct {
 	// Grants are the tool-grant patterns a task names outside
 	// approval_tool_grants (§6.3), each once.
 	Grants []string
+	// Retro marks a plan holding a retro task under approval_retro
+	// (§14.3); RetroOffered is the count of tasks its offer held, which
+	// evaluate cannot know: the caller reads it from the offer.
+	Retro        bool
+	RetroOffered int
 }
 
 // reasons renders the verdict as short phrases, one per reason.
@@ -205,7 +214,27 @@ func (v approvalVerdict) reasons(allowed []string, defaultCheck string) []string
 	if len(v.Grants) > 0 {
 		out = append(out, toolGrantsHoldReason(v.Grants))
 	}
+	if v.Retro {
+		out = append(out, retroHoldReason(v.RetroOffered))
+	}
 	return out
+}
+
+// retroHoldReason words the retro rule's hold (§14.3): the rule's name
+// and the count of tasks the retro was offered.
+func retroHoldReason(offered int) string {
+	return fmt.Sprintf("held by rule %s: a retro of %d offered tasks", SettingApprovalRetro, offered)
+}
+
+// retroOfferedCountTx counts the tasks of the offer the retro task is
+// bound to (§14.1); 0 when no offer names it.
+func retroOfferedCountTx(tx *sql.Tx, retroTask int64) (int, error) {
+	var n int
+	err := tx.QueryRow("SELECT json_array_length(tasks) FROM retro_offers WHERE retro_task_id = ?", retroTask).Scan(&n)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("read the retro offer of task %d: %w", retroTask, err)
+	}
+	return n, nil
 }
 
 // toolGrantsHoldReason words the tool-grant rule's hold (§6.3): the
@@ -310,6 +339,10 @@ func (s approvalSettings) evaluate(tasks []PlanTask) approvalVerdict {
 		inDefault[x.Repo] = true
 	}
 	for _, t := range tasks {
+		// The user's say over each retro before it runs (§14.3).
+		if t.Retro && s.ApprovalRetro {
+			v.Needed, v.Retro = true, true
+		}
 		// A task that names a repository (§5.8) outside the project's
 		// default widens what the runner reads with the user's git
 		// credentials; one that inherits the default never does.

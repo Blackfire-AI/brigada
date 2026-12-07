@@ -104,3 +104,41 @@ func TestSharedHostRules(t *testing.T) {
 		}
 	}
 }
+
+// TestRetroMarkRules pins the defaults 1.9.0 foreman rules (design §14.1,
+// §14.5): when to mark a task for a retro, and what to do with a retro's
+// outside findings. The 1.8.0 text carries neither.
+func TestRetroMarkRules(t *testing.T) {
+	live, err := LiveRoleText("foreman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := ArchiveRoleText("1.8.0", "foreman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived, err := ArchiveRoleText(Version, "foreman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if archived != live {
+		t.Errorf("archived %s foreman.md differs from the live text", Version)
+	}
+	flat := strings.Join(strings.Fields(live), " ")
+	oldFlat := strings.Join(strings.Fields(old), " ")
+	for _, p := range []string{
+		"Mark a task with `retro_mark` and a reason for a discovery or pattern that shows the texts",
+		"Never mark for a one-off fact",
+		"stays the within-plan path",
+		"outside findings",
+		"Report them to the user",
+		"Plan work only for what the project's repository can fix",
+	} {
+		if !strings.Contains(flat, p) {
+			t.Errorf("foreman.md does not carry %q", p)
+		}
+		if strings.Contains(oldFlat, p) {
+			t.Errorf("archived 1.8.0 foreman.md carries %q", p)
+		}
+	}
+}

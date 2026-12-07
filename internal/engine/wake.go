@@ -503,7 +503,34 @@ func wakeEventText(kind, payload string) string {
 	if kind == evRetroOffered {
 		text += retroLeftOutNote(p) + retroAnswerNote()
 	}
+	if kind == evPlanDone {
+		text += retroOutsideNote(p)
+	}
 	return text
+}
+
+// retroOutsideNote gives the foreman each outside finding of a retro
+// plan's plan_done (§14.5) as data of the event line (§1.4), one line per
+// finding, its text folded so it cannot start a line of its own.
+func retroOutsideNote(p eventPayload) string {
+	if len(p.Outside) == 0 {
+		return ""
+	}
+	mark := ""
+	if p.NotReviewed {
+		mark = " (not reviewed)"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\nOutside findings of the retro%s, problems its texts cannot fix. Report each to the user;"+
+		" plan work only for what the project's own repository can fix.", mark)
+	for _, f := range p.Outside {
+		ids := make([]string, len(f.Tasks))
+		for i, id := range f.Tasks {
+			ids[i] = fmt.Sprintf("#%d", id)
+		}
+		fmt.Fprintf(&b, "\n- about %s; tasks %s: %s", f.About, strings.Join(ids, ", "), strings.Join(strings.Fields(f.Text), " "))
+	}
+	return b.String()
 }
 
 // retroLeftOutNote names how many older flagged tasks a retro_offered

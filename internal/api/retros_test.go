@@ -54,6 +54,8 @@ func TestRetroEndpoints(t *testing.T) {
 		e.project1, `{"commit":"c0ffee1234567890","retro_texts":[{"key":"skill.go","new":"bbbbbbbbbbbbbbbb"}]}`, seedTS)
 	e.exec(`INSERT INTO retro_offers (project_id, tasks, offered_at)
 		VALUES (?, ?, '2026-11-06T10:00:00Z')`, e.project1, offered)
+	e.exec(`INSERT INTO events (kind, project_id, task_id, payload, created_at) VALUES ('retro_outside', ?, 900, ?, ?)`,
+		e.project1, `{"outside":[{"about":"project","tasks":[1],"text":"the check is slow"}],"count":1}`, seedTS)
 
 	code, _, data = e.do(http.MethodGet, "/v1/retros"+one, "alice", "", nil)
 	if code != http.StatusOK {
@@ -94,6 +96,17 @@ func TestRetroEndpoints(t *testing.T) {
 		len(d.Tasks) != 1 || len(d.Reviews) != 1 || d.Reviews[0].Findings != "the rule answers task 1" ||
 		d.Applied == nil || len(d.Applied.Texts) != 1 {
 		t.Errorf("detail = %+v", d)
+	}
+	for name, o := range map[string]*engine.RetroViewOutside{"list": bound.Outside, "detail": d.Outside} {
+		if o == nil || len(o.Findings) != 1 || o.Findings[0].Text != "the check is slow" || o.Dropped != 1 || o.NotReviewed {
+			t.Errorf("%s outside = %+v, want the recorded finding", name, o)
+		}
+	}
+	// A withdrawal leaves no findings standing.
+	e.exec(`INSERT INTO events (kind, project_id, task_id, payload, created_at) VALUES ('retro_outside', ?, 900, '{"withdrawn":true}', ?)`,
+		e.project1, seedTS)
+	if _, _, data = e.do(http.MethodGet, "/v1/retros/900", "alice", "", nil); strings.Contains(string(data), `"outside"`) {
+		t.Errorf("withdrawn findings still shown: %s", data)
 	}
 	// A task that is no retro, and a missing one, read as not found.
 	for _, id := range []int64{e.task, 999} {

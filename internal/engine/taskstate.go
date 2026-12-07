@@ -293,6 +293,11 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 	}
 	switch {
 	case noChangeRetro:
+		// Its outside findings are kept from this result, read by no
+		// reviewer (§14.2).
+		if err := recordRetroOutsideTx(tx, job.ProjectID, job.TaskID, job.ID, c.Result, true, now); err != nil {
+			return err
+		}
 		_, err := e.retireTx(tx, job.ProjectID, []int64{job.TaskID}, RetroNoChange, RetireByEngine, now)
 		return err
 	case !haveResult || (wr.Status != workerDone && wr.Status != workerCheckFailed && wr.Status != workerNeedsHelp):
@@ -1311,6 +1316,17 @@ func (e *Engine) queueReviewTx(tx *sql.Tx, job *jobRow, wr workerResultFields, c
 		// diff it read: the prompt says what changed since (§7).
 		params.Mode = ModeSession
 		params.Prompt = reReviewPrompt(wr, checkJSON, base, branch, resumed)
+		// A retro's re-review judges the fix round's outside findings
+		// too (§14.2): the round may have changed them.
+		if retro, err := retroTaskTx(tx, job.TaskID); err != nil {
+			return err
+		} else if retro {
+			kept, dropped, err := keptRetroOutsideTx(tx, job.TaskID, wr.Outside)
+			if err != nil {
+				return err
+			}
+			params.Prompt += prompt.RetroOutsideSection(kept, dropped)
+		}
 		params.PromptMeta = marshalPromptMeta(promptMeta{Template: prompt.ReReviewTemplateVersion})
 		params.Harness, params.RequireAgent = resumed.harness, resumed.agent
 	}

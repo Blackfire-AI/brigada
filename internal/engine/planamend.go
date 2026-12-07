@@ -212,6 +212,8 @@ type amendNode struct {
 	// grants are the task's tool grants (§6.1), which the approval rules
 	// judge (§6.3).
 	grants []string
+	// retro marks a retro task, which approval_retro holds (§14.3).
+	retro bool
 	// closes and refs are the task's issue numbers (§6.1).
 	closes, refs []int64
 }
@@ -726,9 +728,13 @@ func (e *Engine) amendPlanTx(tx *sql.Tx, project, plan int64, am PlanAmendment, 
 	review := e.planReview(settings)
 	amendReview := review.On && state == "active" && (len(am.Add) > 0 || len(respecced) > 0)
 	var kept []PlanTask
+	var keptRetro int64 // the kept retro task's id; plan_amend adds none
 	for _, n := range nodes {
 		if n.state != taskCancelled {
-			kept = append(kept, PlanTask{Spec: n.spec, Check: n.check, Class: n.class, ExtraRepos: n.extra, ToolGrants: n.grants})
+			kept = append(kept, PlanTask{Spec: n.spec, Check: n.check, Class: n.class, ExtraRepos: n.extra, ToolGrants: n.grants, Retro: n.retro})
+			if n.retro {
+				keptRetro = n.id
+			}
 		}
 	}
 	newState := state
@@ -778,6 +784,11 @@ func (e *Engine) amendPlanTx(tx *sql.Tx, project, plan int64, am PlanAmendment, 
 	default:
 		if state == planAwaitingApproval {
 			verdict = settings.evaluate(kept)
+			if verdict.Retro {
+				if verdict.RetroOffered, err = retroOfferedCountTx(tx, keptRetro); err != nil {
+					return AmendPlanResult{}, err
+				}
+			}
 		}
 	}
 
@@ -1119,7 +1130,7 @@ func joinIDs(ids []int64) string {
 // loadAmendNodesTx reads a plan's tasks, by id, with their dependencies
 // as indexes into the same list.
 func loadAmendNodesTx(tx *sql.Tx, plan int64) ([]amendNode, error) {
-	rows, err := tx.Query(`SELECT id, name, state, title, spec, COALESCE(check_cmd, ''), class, skip_approved, COALESCE(extra_repos, ''), wait_landed, tool_grants, closes, refs
+	rows, err := tx.Query(`SELECT id, name, state, title, spec, COALESCE(check_cmd, ''), class, skip_approved, COALESCE(extra_repos, ''), wait_landed, tool_grants, closes, refs, retro
 		FROM tasks WHERE plan_id = ? ORDER BY id`, plan)
 	if err != nil {
 		return nil, fmt.Errorf("read the tasks of plan %d: %w", plan, err)
@@ -1128,7 +1139,7 @@ func loadAmendNodesTx(tx *sql.Tx, plan int64) ([]amendNode, error) {
 	for rows.Next() {
 		n := amendNode{base: -1, cont: -1}
 		var extraRec, grants, closes, refs string
-		if err := rows.Scan(&n.id, &n.name, &n.state, &n.title, &n.spec, &n.check, &n.class, &n.skipApproved, &extraRec, &n.waitLanded, &grants, &closes, &refs); err != nil {
+		if err := rows.Scan(&n.id, &n.name, &n.state, &n.title, &n.spec, &n.check, &n.class, &n.skipApproved, &extraRec, &n.waitLanded, &grants, &closes, &refs, &n.retro); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("read the tasks of plan %d: %w", plan, err)
 		}
@@ -1635,9 +1646,16 @@ func (e *Engine) finishPlanIfClosedTx(tx *sql.Tx, project, plan, task, job int64
 	if retro {
 		report = append(report, RetroChangedText(retroChanged))
 	}
+	// Its outside findings ride the event too, for the wake line and the
+	// notification (§14.5).
+	outside, outsideDropped, notReviewed, err := retroPlanOutsideTx(tx, plan)
+	if err != nil {
+		return false, err
+	}
 	if err := inboxEventTx(tx, evPlanDone, project, task, job,
 		eventPayload{Status: planDone, Plan: plan, Reason: strings.Join(report, "; "),
-			Retro: retro, RetroChanged: retroChanged}, now); err != nil {
+			Retro: retro, RetroChanged: retroChanged,
+			Outside: outside, Count: outsideDropped, NotReviewed: notReviewed}, now); err != nil {
 		return false, err
 	}
 	// The retro offer (§14.1): the close lapses an unanswered offer and

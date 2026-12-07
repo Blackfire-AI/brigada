@@ -46,6 +46,16 @@ type RetroViewOffer struct {
 	RetroTask  int64                  `json:"retro_task,omitempty"`
 	TaskState  string                 `json:"task_state,omitempty"`
 	Applied    *RetroViewApplied      `json:"applied,omitempty"`
+	Outside    *RetroViewOutside      `json:"outside,omitempty"`
+}
+
+// RetroViewOutside is the outside findings that stand for a retro
+// (§14.2): the entries the engine kept, how many it dropped, and whether
+// no reviewer read them.
+type RetroViewOutside struct {
+	Findings    []prompt.RetroOutside `json:"findings"`
+	Dropped     int64                 `json:"dropped,omitempty"`
+	NotReviewed bool                  `json:"not_reviewed,omitempty"`
 }
 
 // RetroViewApplied is a retro's application: its commit and, per text it
@@ -74,7 +84,8 @@ type RetroViewSide struct {
 // RetroDetail is one retro whole (§14.5): its offer's tasks with their
 // flags, its spec, its commit message — which names the tasks behind
 // each rule and the tasks an existing rule already covered — the
-// reviewer's findings, and each changed text's state and comparison.
+// reviewer's findings, the outside findings that stand, and each changed
+// text's state and comparison.
 // Commit is the landed commit, empty before the landing; Applied is nil
 // until the texts were stored.
 type RetroDetail struct {
@@ -89,6 +100,7 @@ type RetroDetail struct {
 	CommitMessage string                 `json:"commit_message,omitempty"`
 	Reviews       []RetroViewReview      `json:"reviews"`
 	Applied       *RetroViewApplied      `json:"applied,omitempty"`
+	Outside       *RetroViewOutside      `json:"outside,omitempty"`
 }
 
 // RetroViewReview is one finished review of a retro: its verdict and
@@ -161,6 +173,9 @@ func retroViewOffersTx(tx *sql.Tx, project int64) ([]RetroViewOffer, error) {
 			if o.Applied, err = retroViewAppliedTx(tx, project, o.RetroTask); err != nil {
 				return nil, err
 			}
+			if o.Outside, err = retroViewOutsideTx(tx, o.RetroTask); err != nil {
+				return nil, err
+			}
 		case o.LapsedAt != "":
 			o.Outcome = RetroOfferLapsed
 		case o.DeclinedAt != "":
@@ -192,6 +207,20 @@ func retroViewTasksTx(tx *sql.Tx, raw string) ([]StatusRetroOfferTask, error) {
 		out = append(out, v)
 	}
 	return out, nil
+}
+
+// retroViewOutsideTx is the outside findings that stand for a retro
+// (§14.2); nil when none were recorded or they were withdrawn.
+func retroViewOutsideTx(tx *sql.Tx, retroTask int64) (*RetroViewOutside, error) {
+	p, _, ok, err := standingRetroOutsideTx(tx, retroTask)
+	if err != nil || !ok || p.Withdrawn {
+		return nil, err
+	}
+	findings := p.Outside
+	if findings == nil {
+		findings = []prompt.RetroOutside{}
+	}
+	return &RetroViewOutside{Findings: findings, Dropped: p.Count, NotReviewed: p.NotReviewed}, nil
 }
 
 // retroViewAppliedTx is a retro's application with its comparison
@@ -249,6 +278,9 @@ func (e *Engine) Retro(ctx context.Context, project, task int64) (RetroDetail, e
 			out.CommitMessage = wr.CommitMessage
 		}
 		if out.Reviews, err = retroViewReviewsTx(tx, task); err != nil {
+			return err
+		}
+		if out.Outside, err = retroViewOutsideTx(tx, task); err != nil {
 			return err
 		}
 		if out.Applied, err = retroViewAppliedTx(tx, out.ProjectID, task); err != nil {

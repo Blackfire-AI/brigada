@@ -464,6 +464,35 @@ func callPlanAccept(ctx context.Context, c *api.Client, args json.RawMessage) (s
 	return text, nil
 }
 
+// retroMarkArgs is the retro_mark tool's arguments (§12.2): the task and
+// the required reason.
+type retroMarkArgs struct {
+	Task   int64  `json:"task"`
+	Reason string `json:"reason"`
+}
+
+// callRetroMark runs the retro_mark tool (§12.2, §14.1): the task is
+// marked for a retro through /v1/foreman/retro-mark. The idempotency
+// key is derived from the arguments, so a repeated call records one mark.
+func callRetroMark(ctx context.Context, c *api.Client, args json.RawMessage) (string, error) {
+	var a retroMarkArgs
+	if len(args) > 0 {
+		if err := json.Unmarshal(args, &a); err != nil {
+			return "", fmt.Errorf("arguments: %w", err)
+		}
+	}
+	if a.Task == 0 {
+		return "", fmt.Errorf("task is required: the id of the task to mark")
+	}
+	if strings.TrimSpace(a.Reason) == "" {
+		return "", fmt.Errorf("reason is required: say what the retro should read in task %d", a.Task)
+	}
+	if err := c.RetroMark(ctx, a.Task, a.Reason, idemKey("retro_mark", a)); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("task #%d marked for a retro: it counts as flagged once it settles", a.Task), nil
+}
+
 // retroDeclineArgs is the retro_decline tool's arguments (§12.2): the
 // required reason.
 type retroDeclineArgs struct {

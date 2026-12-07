@@ -156,6 +156,10 @@ func StatusSections(st Status) string {
 				if t.WaitLanded {
 					detail = append(detail, "wait-landed")
 				}
+				// The foreman's mark for a retro (§14.1, §14.5).
+				if t.Marked {
+					detail = append(detail, "marked")
+				}
 				// A task's own review tier and effort (§7, §8); the engine
 				// default is left unsaid.
 				if t.ReviewTier != "" {

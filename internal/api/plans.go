@@ -218,6 +218,38 @@ type retroDeclineResponse struct {
 	Tasks []int64 `json:"tasks"`
 }
 
+// handleRetroMark is the foreman's retro_mark behind the API (§12.2,
+// §14.1): a task of the token's own project is marked for a retro with
+// the reason. The engine's refusals — an empty or over-long reason, a
+// fourth mark, a task that is unknown, of another project, no implement
+// task, a retro, or settled at or before the cursor — are a 400 with
+// their words.
+func (s *Server) handleRetroMark(w http.ResponseWriter, r *http.Request, id identity) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req retroMarkRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if err := s.eng.RetroMark(r.Context(), id.project, req.Task, req.Reason); err != nil {
+		writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, retroMarkResponse{Task: req.Task})
+}
+
+// retroMarkRequest is the retro_mark body, and retroMarkResponse names
+// the marked task.
+type retroMarkRequest struct {
+	Task   int64  `json:"task"`
+	Reason string `json:"reason"`
+}
+
+type retroMarkResponse struct {
+	Task int64 `json:"task"`
+}
+
 // handlePlanDecision is the user's yes or no on a plan awaiting approval
 // (§6.3): approve queues its first wave, reject cancels its tasks.
 // Client and admin tokens only — the foreman never confirms its own

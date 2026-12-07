@@ -13,7 +13,7 @@ import (
 func TestEveryHoldReasonHasASetting(t *testing.T) {
 	for _, kind := range []string{
 		holdGatePlan, holdGateLand, holdMaxTasks, holdBudget,
-		holdClass, holdPath, holdTier, holdRestart, holdExtras, holdCheck, holdToolGrants,
+		holdClass, holdPath, holdTier, holdRestart, holdExtras, holdCheck, holdToolGrants, holdRetro,
 	} {
 		key, ok := holdSettingOf[kind]
 		if !ok {
@@ -44,6 +44,7 @@ func TestStopAskingValues(t *testing.T) {
 		{kind: holdPath, item: "go.mod"},
 		{kind: holdTier, item: "heavy"},
 		{kind: holdRestart},
+		{kind: holdRetro},
 		{kind: holdMaxTasks, count: 4},
 		{kind: holdBudget, toks: 2_000_000, usd: 5},
 		// A multi-pattern grant repeats the ask, one per pattern.
@@ -56,6 +57,7 @@ func TestStopAskingValues(t *testing.T) {
 		SettingApprovalProtectedPaths: "infra/**",
 		SettingApprovalTiers:          "light",
 		SettingApprovalRestarted:      "false",
+		SettingApprovalRetro:          "false",
 		SettingApprovalMaxTasks:       "4",
 		SettingApprovalBudget:         "2000000+$5",
 		SettingApprovalToolGrants:     "Bash(git add:*)+Bash(git merge --no-commit:*)+Bash(git restore:*)",

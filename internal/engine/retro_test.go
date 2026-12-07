@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // The retro's selection (§14.1): flagged tasks, the offer a closing plan
@@ -164,8 +165,9 @@ func TestRetroFlags(t *testing.T) {
 		{"a failed landing", []seedEvent{ev(evTaskLandFailed)}, []string{flagLandFailed}},
 		{"the environment's failed landing", []seedEvent{{evTaskLandFailed, eventPayload{Cause: "fetch:origin"}}}, nil},
 		{"retries that are not the work's", []seedEvent{ev(evTaskFixRetry), ev(evTaskInfraRetry), ev(evTaskPublishRetry), ev(evTaskCheckFailed)}, nil},
+		{"a mark the foreman set", []seedEvent{{evRetroMarked, eventPayload{Reason: "the texts misled"}}}, []string{flagMarked}},
 		{"every flag, in order", []seedEvent{
-			ev(evTaskLandFailed), ev(evTaskDiscoveries), ev(evTaskNeedsHelp), restart(RestartByForeman),
+			ev(evRetroMarked), ev(evTaskLandFailed), ev(evTaskDiscoveries), ev(evTaskNeedsHelp), restart(RestartByForeman),
 			bump(evTaskEffortBumped, "fix_rounds spent"), bump(evTaskTierBumped, "conflict_rounds spent"),
 			ev(evTaskOutOfRounds), ev(evTaskFixRound), ev(evTaskFixRound),
 		}, flagOrder},
@@ -797,5 +799,422 @@ func TestStatusShowsTheOpenRetroOffer(t *testing.T) {
 	e.createPlan([]PlanTask{retroTask()})
 	if st, err := e.eng.Status(e.ctx, e.project); err != nil || len(st.RetroOffers) != 0 {
 		t.Errorf("status after the bind = %+v, %v; want no open offer", st.RetroOffers, err)
+	}
+}
+
+// TestRetroMarkCountsOnceSettled: retro_mark records retro_marked on the
+// task with the trimmed reason, a plain log record that wakes nobody; a
+// task marked before it settles is not counted until it has, and then
+// it is offered with the flag marked, as a settled task marked after its
+// close is (§14.1).
+func TestRetroMarkCountsOnceSettled(t *testing.T) {
+	e := newEnv(t)
+	e.setSettings(`{"retro_min_tasks": 2}`)
+	e.clock.Advance(time.Minute)
+	early := e.seedSettled(taskRunning, e.clock.Now())
+	e.exec("UPDATE tasks SET settled_at = NULL WHERE id = ?", early)
+	if err := e.eng.RetroMark(e.ctx, e.project, early, "  the spec named no files,\nand the worker guessed  "); err != nil {
+		t.Fatalf("mark an unsettled task: %v", err)
+	}
+	evs := e.retroEvents(evRetroMarked)
+	if len(evs) != 1 || evs[0].Reason != "the spec named no files,\nand the worker guessed" {
+		t.Fatalf("retro_marked = %+v, want the trimmed reason", evs)
+	}
+	if n := e.int("SELECT COUNT(*) FROM events WHERE kind = ? AND task_id = ? AND project_id = ?", evRetroMarked, early, e.project); n != 1 {
+		t.Errorf("retro_marked on task %d = %d events, want one on the task", early, n)
+	}
+	if n := e.int("SELECT COUNT(*) FROM foreman_inbox i JOIN events v ON v.id = i.event_id WHERE v.kind = ?", evRetroMarked); n != 0 {
+		t.Errorf("retro_marked inbox rows = %d, want none: a mark wakes nobody", n)
+	}
+
+	e.clock.Advance(time.Minute)
+	settled := e.seedSettled(taskDone, e.clock.Now())
+	if err := e.eng.RetroMark(e.ctx, e.project, settled, "a pattern across tasks that went well"); err != nil {
+		t.Fatalf("mark a settled task after the cursor: %v", err)
+	}
+	e.retroClose()
+	if offer, ok := e.openOffer(); ok {
+		t.Fatalf("offer with the marked task unsettled = %v, want none: one flagged task is below the threshold", offeredIDs(offer))
+	}
+
+	e.clock.Advance(time.Minute)
+	e.exec("UPDATE tasks SET state = ?, settled_at = ? WHERE id = ?", taskRetired, fmtTime(e.clock.Now()), early)
+	e.retroClose()
+	offer, ok := e.openOffer()
+	if !ok || !equalIDs(offeredIDs(offer), []int64{settled, early}) {
+		t.Fatalf("offer = %v, want both marked tasks once settled", offeredIDs(offer))
+	}
+	for _, o := range offer {
+		if strings.Join(o.Flags, ",") != flagMarked {
+			t.Errorf("task %d offered with flags %v, want marked", o.TaskID, o.Flags)
+		}
+	}
+}
+
+// TestRetroMarkRefusals: retro_mark refuses an empty reason or one over
+// 512 bytes, a fourth mark, a task of another project, one that is no
+// implement task, a retro task, and a settled task at or before the
+// cursor, recording nothing for any of them (§14.1).
+func TestRetroMarkRefusals(t *testing.T) {
+	e := newEnv(t)
+	refused := func(name string, task int64, reason, want string) {
+		t.Helper()
+		before := len(e.retroEvents(evRetroMarked))
+		err := e.eng.RetroMark(e.ctx, e.project, task, reason)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: mark = %v, want a refusal naming %q", name, err, want)
+		}
+		if after := len(e.retroEvents(evRetroMarked)); after != before {
+			t.Errorf("%s: a refused mark recorded %d events", name, after-before)
+		}
+	}
+
+	refused("empty reason", e.task, "", "reason is required")
+	refused("blank reason", e.task, " \n\t ", "reason is required")
+	refused("long reason", e.task, strings.Repeat("x", 513), "over the 512-byte bound")
+	if err := e.eng.RetroMark(e.ctx, e.project, e.task, strings.Repeat("y", 512)); err != nil {
+		t.Errorf("a 512-byte reason was refused: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := e.eng.RetroMark(e.ctx, e.project, e.task, "again"); err != nil {
+			t.Fatalf("mark %d: %v", i+2, err)
+		}
+	}
+	refused("fourth mark", e.task, "once more", "holds 3 marks")
+	refused("unknown task", 9999, "why", "not found")
+
+	answer := e.addTask("{}")
+	e.exec("UPDATE tasks SET class = 'answer' WHERE id = ?", answer)
+	refused("no implement task", answer, "why", "only an implement task")
+
+	retro := e.addTask("{}")
+	e.exec("UPDATE tasks SET retro = 1 WHERE id = ?", retro)
+	refused("retro task", retro, "why", "is a retro")
+	// An open retro task holds the offer back; settle it.
+	e.exec("UPDATE tasks SET state = ?, settled_at = ? WHERE id = ?", taskRetired, seedTS, retro)
+
+	other := e.int(`INSERT INTO projects (repo_url, default_branch, settings, foreman_harness, foreman_model, created_at, updated_at)
+		VALUES ('https://example.invalid/other.git', 'main', '{}', 'claude', 'sonnet', ?, ?) RETURNING id`, seedTS, seedTS)
+	otherPlan := e.int(`INSERT INTO plans (project_id, title, state, created_at, updated_at) VALUES (?, 'p', 'active', ?, ?) RETURNING id`, other, seedTS, seedTS)
+	foreign := e.int(`INSERT INTO tasks (plan_id, title, spec, check_cmd, class, state, base_ref, caps, created_at, updated_at)
+		VALUES (?, 't', 's', '', 'implement', 'ready', 'main', '{}', ?, ?) RETURNING id`, otherPlan, seedTS, seedTS)
+	refused("another project's task", foreign, "why", "another project")
+
+	// The cursor: a declined offer's tasks, and the older one it left
+	// out, are at or before it; a task that settles after is not.
+	ids := e.offerOpen(13)
+	if _, err := e.eng.DeclineRetroOffer(e.ctx, e.project, "not now"); err != nil {
+		t.Fatal(err)
+	}
+	refused("the cursor's own task", ids[len(ids)-1], "why", "at or before the retro cursor")
+	refused("a task the offer left out", ids[0], "why", "at or before the retro cursor")
+	e.clock.Advance(time.Minute)
+	fresh := e.seedSettled(taskRetired, e.clock.Now())
+	if err := e.eng.RetroMark(e.ctx, e.project, fresh, "after the cursor"); err != nil {
+		t.Errorf("a task settled after the cursor was refused: %v", err)
+	}
+}
+
+// TestKeepRetroOutside: the engine keeps what fits of a retro's outside
+// findings (§14.2) — an unknown about or no offered task drops the
+// entry, a longer text is cut with the cut marked inside its bound,
+// entries past the fifth of the list are dropped by their place, an
+// earlier dropped entry included — and counts every entry dropped.
+func TestKeepRetroOutside(t *testing.T) {
+	offered := map[int64]bool{3: true, 4: true}
+	long := strings.Repeat("é", 400) // 800 bytes
+	entry := func(about, tasks, text string) string {
+		return `{"about":"` + about + `","tasks":` + tasks + `,"text":"` + text + `"}`
+	}
+	raw := "[" + strings.Join([]string{
+		entry("brigada", "[3]", "the contract"),
+		entry("compiler", "[3]", "unknown about"),
+		entry("project", "[9]", "names no offered task"),
+		entry("agent", `[9, "#4", 4, 3]`, long),
+		`"not an entry"`,
+		entry("brigada", "[4]", "sixth, valid but past the fifth"),
+		entry("brigada", "[4]", "seventh"),
+	}, ",") + "]"
+	kept, dropped := keepRetroOutside(json.RawMessage(raw), offered)
+	if len(kept) != 2 || dropped != 5 {
+		t.Fatalf("kept %d, dropped %d; want 2 kept and 5 dropped: %+v", len(kept), dropped, kept)
+	}
+	if k := kept[0]; k.About != "brigada" || !equalIDs(k.Tasks, []int64{3}) || k.Text != "the contract" {
+		t.Errorf("first kept = %+v, want the entry as given", k)
+	}
+	k := kept[1]
+	if k.About != "agent" || !equalIDs(k.Tasks, []int64{4, 3}) {
+		t.Errorf("second kept = %+v, want the offered tasks alone, each once", k)
+	}
+	if len(k.Text) > 512 || !strings.HasSuffix(k.Text, retroOutsideCut) || !utf8.ValidString(k.Text) {
+		t.Errorf("cut text = %d bytes %q, want at most 512 with the cut marked", len(k.Text), k.Text)
+	}
+	var five []string
+	for i := 0; i < 6; i++ {
+		five = append(five, entry("project", "[3]", fmt.Sprint("entry ", i+1)))
+	}
+	kept, dropped = keepRetroOutside(json.RawMessage("["+strings.Join(five, ",")+"]"), offered)
+	if len(kept) != 5 || dropped != 1 || kept[4].Text != "entry 5" {
+		t.Errorf("six valid entries: kept %+v, dropped %d; want the first five and one dropped", kept, dropped)
+	}
+	if kept, dropped := keepRetroOutside(json.RawMessage(`"no list"`), offered); kept != nil || dropped != 1 {
+		t.Errorf("no list: kept %v, dropped %d; want none kept and one dropped", kept, dropped)
+	}
+	if kept, dropped := keepRetroOutside(nil, offered); kept != nil || dropped != 0 {
+		t.Errorf("absent: kept %v, dropped %d; want nothing", kept, dropped)
+	}
+}
+
+// retroOutsideResult is a done result carrying outside findings on the
+// offered task given and one entry the engine drops.
+func retroOutsideResult(task int64, extra string) string {
+	return fmt.Sprintf(`{"status":"done","summary":"s"%s,"outside":[{"about":"agent","tasks":[%d],"text":"the CLI drops the last line"},{"about":"weather","tasks":[%d],"text":"x"}]}`,
+		extra, task, task)
+}
+
+// TestRetroOutsideRecordedOnNoChange: a retro that changed nothing
+// records retro_outside from the result that ended it, marked not
+// reviewed (§14.2), before its retirement; a plain log record.
+func TestRetroOutsideRecordedOnNoChange(t *testing.T) {
+	e := newEnv(t)
+	author := e.retroAgented("author", "anthropic", "implement")
+	ids := e.offerOpen(1)
+	task := e.createPlan([]PlanTask{retroTask()}).Tasks[0].TaskID
+	g := e.leaseAny(author)
+	if g == nil {
+		t.Fatal("no work job to lease")
+	}
+	c := Completion{Result: retroOutsideResult(ids[0], `,"unchanged":true`), CheckResult: passCheck}
+	if ans := e.complete(g, c); ans != AnsOK {
+		t.Fatalf("complete: %s", ans)
+	}
+	p, ok := e.taskEvent(task, evRetroOutside)
+	if !ok || len(p.Outside) != 1 || p.Count != 1 || !p.NotReviewed {
+		t.Fatalf("retro_outside = %+v (%v), want one finding, one dropped, not reviewed", p, ok)
+	}
+	if f := p.Outside[0]; f.About != "agent" || !equalIDs(f.Tasks, ids) || f.Text != "the CLI drops the last line" {
+		t.Errorf("finding = %+v, want the result's", f)
+	}
+	if n := e.int("SELECT COUNT(*) FROM foreman_inbox fi JOIN events ev ON ev.id = fi.event_id WHERE ev.kind = ?", evRetroOutside); n != 0 {
+		t.Errorf("retro_outside is in the foreman's inbox %d times, want a plain log record", n)
+	}
+	if got := e.str("SELECT state FROM tasks WHERE id = ?", task); got != taskRetired {
+		t.Errorf("state = %q, want retired", got)
+	}
+	// The plan's close carries the findings, and the foreman's wake line
+	// gives them as data (§14.5, §1.4).
+	done := e.retroEvents(evPlanDone)
+	if len(done) == 0 {
+		t.Fatal("no plan_done")
+	}
+	last := done[len(done)-1]
+	if len(last.Outside) != 1 || last.Count != 1 || !last.NotReviewed {
+		t.Errorf("plan_done outside = %+v, want the finding, one dropped, not reviewed", last)
+	}
+	b, err := json.Marshal(last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := wakeEventText(evPlanDone, string(b))
+	want := fmt.Sprintf("\n- about agent; tasks #%d: the CLI drops the last line", ids[0])
+	if !strings.Contains(line, "Outside findings of the retro (not reviewed)") || !strings.HasSuffix(line, want) {
+		t.Errorf("wake line = %q, want the finding %q", line, want)
+	}
+}
+
+// TestRetroOutsideRecordedOnLanding: a landed retro records retro_outside
+// from the result behind its approved head, reviewed (§14.2); a retro
+// whose result carries none, and an ordinary task, record nothing.
+func TestRetroOutsideRecordedOnLanding(t *testing.T) {
+	for _, carries := range []bool{true, false} {
+		e, author := retroApplyEnv(t, "")
+		e.exec(`UPDATE retro_offers SET tasks = '[{"task_id":41,"flags":["marked"]}]' WHERE retro_task_id = ?`, e.task)
+		if carries {
+			b, err := json.Marshal(map[string]string{"result": retroOutsideResult(41, "")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.exec(`UPDATE jobs SET result = ? WHERE id = (SELECT MAX(id) FROM jobs WHERE task_id = ? AND kind IN ('work', 'fix'))`, string(b), e.task)
+		}
+		e.landRetro(author, "pushed", retroTexts())
+		p, ok := e.taskEvent(e.task, evRetroOutside)
+		if !carries {
+			if ok {
+				t.Errorf("a result with no findings recorded retro_outside %+v", p)
+			}
+			continue
+		}
+		if !ok || len(p.Outside) != 1 || p.Count != 1 || p.NotReviewed {
+			t.Fatalf("retro_outside = %+v (%v), want one reviewed finding, one dropped", p, ok)
+		}
+		if f := p.Outside[0]; f.About != "agent" || !equalIDs(f.Tasks, []int64{41}) {
+			t.Errorf("finding = %+v, want the approved result's", f)
+		}
+		done := e.retroEvents(evPlanDone)
+		if len(done) != 1 || len(done[0].Outside) != 1 || done[0].NotReviewed {
+			t.Errorf("plan_done = %+v, want the landed retro's finding", done)
+		}
+	}
+}
+
+// retroOutsideLandingEnv is retroApplyEnv with the retro's offer holding
+// task 41 and its approved result carrying outside findings on it.
+func retroOutsideLandingEnv(t *testing.T, gate string) (*env, int64) {
+	t.Helper()
+	e, author := retroApplyEnv(t, gate)
+	e.exec(`UPDATE retro_offers SET tasks = '[{"task_id":41,"flags":["marked"]}]' WHERE retro_task_id = ?`, e.task)
+	b, err := json.Marshal(map[string]string{"result": retroOutsideResult(41, "")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`UPDATE jobs SET result = ? WHERE id = (SELECT MAX(id) FROM jobs WHERE task_id = ? AND kind IN ('work', 'fix'))`, string(b), e.task)
+	return e, author
+}
+
+// outsideEvents reads a task's retro_outside events, oldest first.
+func (e *env) outsideEvents(task int64) []eventPayload {
+	e.t.Helper()
+	var out []eventPayload
+	err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+		rows, err := tx.Query("SELECT payload FROM events WHERE kind = ? AND task_id = ? ORDER BY id", evRetroOutside, task)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var raw string
+			var p eventPayload
+			if err := rows.Scan(&raw); err != nil {
+				return err
+			}
+			if err := json.Unmarshal([]byte(raw), &p); err != nil {
+				return err
+			}
+			out = append(out, p)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return out
+}
+
+// TestRetroOutsideFollowsTheLandingThatStands: a waiting retro landing
+// that is forgotten withdraws its findings, and the landing written again
+// records them anew, so the latest record stands (§14.2, §9); a repeat of
+// the standing record records nothing.
+func TestRetroOutsideFollowsTheLandingThatStands(t *testing.T) {
+	e, author := retroOutsideLandingEnv(t, GateAsk)
+	e.landRetro(author, "waiting", retroTexts())
+	if evs := e.outsideEvents(e.task); len(evs) != 1 || len(evs[0].Outside) != 1 {
+		t.Fatalf("after the landing: retro_outside = %+v, want one with the finding", evs)
+	}
+	if err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		return recordLandedRetroOutsideTx(tx, e.project, e.task, e.clock.Now())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if evs := e.outsideEvents(e.task); len(evs) != 1 {
+		t.Fatalf("a repeat of the standing record recorded again: %+v", evs)
+	}
+	// The stale waiting ref forgets the landing and lands it again.
+	if err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		return e.eng.forgetWaitingLandingsTx(tx, e.project, "main", 0, e.clock.Now())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evs := e.outsideEvents(e.task)
+	if len(evs) != 2 || !evs[1].Withdrawn || len(evs[1].Outside) != 0 {
+		t.Fatalf("after the forget: retro_outside = %+v, want the findings withdrawn", evs)
+	}
+	e.landRetro(author, "waiting", retroTexts())
+	evs = e.outsideEvents(e.task)
+	if len(evs) != 3 || evs[2].Withdrawn || len(evs[2].Outside) != 1 || evs[2].Outside[0].Text != "the CLI drops the last line" {
+		t.Fatalf("after the re-land: retro_outside = %+v, want the findings standing again", evs)
+	}
+	// Forgetting again withdraws once, however often it runs.
+	for i := 0; i < 2; i++ {
+		if err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+			return withdrawRetroOutsideTx(tx, e.project, e.task, e.clock.Now())
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if evs := e.outsideEvents(e.task); len(evs) != 4 || !evs[3].Withdrawn {
+		t.Errorf("withdrawn twice: retro_outside = %+v, want one withdrawal", evs)
+	}
+}
+
+// TestRetroOutsideRecordedOnTrailerLanding: a retro the user landed by
+// hand, found by its trailer, records its findings from the result
+// behind its approved head (§14.2).
+func TestRetroOutsideRecordedOnTrailerLanding(t *testing.T) {
+	e, _ := retroOutsideLandingEnv(t, GateNever)
+	e.trailerOK(e.task)
+	// trailerOK names the head in the result; the findings ride with it.
+	branch := e.str("SELECT branch FROM tasks WHERE id = ?", e.task)
+	b, err := json.Marshal(map[string]string{"result": retroOutsideResult(41, `,"head":"`+trailerHead+`","branch":"`+branch+`"`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`UPDATE jobs SET result = ? WHERE id = (SELECT MAX(id) FROM jobs WHERE task_id = ? AND kind IN ('work', 'fix'))`, string(b), e.task)
+	if err := e.eng.RecordLanded(e.ctx, envRepo, "main", []LandedCommit{e.trailerFor(e.task, "abc123")}); err != nil {
+		t.Fatal(err)
+	}
+	evs := e.outsideEvents(e.task)
+	if len(evs) != 1 || len(evs[0].Outside) != 1 || evs[0].Count != 1 || evs[0].NotReviewed {
+		t.Fatalf("retro_outside = %+v, want one reviewed finding, one dropped", evs)
+	}
+}
+
+// TestRetroReviewCarriesTheOutsideFindings: a retro's review prompt
+// carries the outside findings of the result under review (§14.2), and
+// its re-review those of the fix round.
+func TestRetroReviewCarriesTheOutsideFindings(t *testing.T) {
+	e := newEnv(t)
+	ids := e.offerOpen(1)
+	task := e.createPlan([]PlanTask{retroTask()}).Tasks[0].TaskID
+	author := e.retroAgented("author", "anthropic", "implement")
+	reviewer := e.retroAgented("reviewer", "google", "implement", "review")
+	g := e.leaseAny(author)
+	if g == nil || g.TaskID != task {
+		t.Fatalf("the retro's work was not leased: %+v", g)
+	}
+	if ans := e.complete(g, Completion{Result: retroOutsideResult(ids[0], `,"head":"h1","branch":"`+branchOf(task)+`"`), CheckResult: passCheck, SessionID: "hs-author-1"}); ans != AnsOK {
+		t.Fatalf("complete the retro's work: %s", ans)
+	}
+	rp := e.str("SELECT prompt FROM jobs WHERE task_id = ? AND kind = 'review'", task)
+	want := fmt.Sprintf("<retro-outside>\n1. about agent; tasks #%d:\nthe CLI drops the last line\n(1 entries dropped", ids[0])
+	if !strings.Contains(rp, want) {
+		t.Errorf("review prompt lacks the outside findings %q", want)
+	}
+	if !strings.Contains(rp, "Judge each one: a\n  finding a listed file could fix") {
+		t.Error("review prompt lacks the reviewer's outside contract line")
+	}
+	if strings.Count(rp, "<retro-outside>") != 1 {
+		t.Errorf("review prompt carries %d outside sections, want one", strings.Count(rp, "<retro-outside>"))
+	}
+	rg := e.leaseAny(reviewer)
+	if rg == nil || rg.Kind != KindReview {
+		t.Fatalf("the review was not leased: %+v", rg)
+	}
+	if ans := e.complete(rg, Completion{Result: changesVerdict, SessionID: "hs-reviewer-1"}); ans != AnsOK {
+		t.Fatalf("complete the review: %s", ans)
+	}
+	fix := e.authorLease(author)
+	if fix == nil || fix.Kind != KindFix {
+		t.Fatalf("the fix round was not leased: %+v", fix)
+	}
+	fixed := `{"status":"done","summary":"s","head":"h2","branch":"` + branchOf(task) + `","outside":[{"about":"project","tasks":[` + fmt.Sprint(ids[0]) + `],"text":"the check is slow"}]}`
+	if ans := e.complete(fix, Completion{Result: fixed, CheckResult: passCheck, SessionID: "hs-author-2"}); ans != AnsOK {
+		t.Fatalf("complete the fix round: %s", ans)
+	}
+	rr := e.str("SELECT prompt FROM jobs WHERE task_id = ? AND kind = 'review' ORDER BY id DESC LIMIT 1", task)
+	if mode := e.str("SELECT mode FROM jobs WHERE task_id = ? AND kind = 'review' ORDER BY id DESC LIMIT 1", task); mode != string(ModeSession) {
+		t.Fatalf("second review mode = %q, want the reviewer's session resumed", mode)
+	}
+	if !strings.Contains(rr, "about project; tasks #"+fmt.Sprint(ids[0])+":\nthe check is slow") || strings.Contains(rr, "the CLI drops") {
+		t.Errorf("re-review prompt does not carry the fix round's findings alone: %.300q", rr[max(0, len(rr)-600):])
 	}
 }

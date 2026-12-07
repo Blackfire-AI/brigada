@@ -31,6 +31,52 @@ type wordsPayload struct {
 	RetroTexts  []struct {
 		Key string `json:"key"`
 	} `json:"retro_texts"`
+	// A retro_outside's findings, the entries the engine dropped (Count)
+	// and its marks (§14.2).
+	Outside     []outsideFinding `json:"outside"`
+	Count       int64            `json:"count"`
+	NotReviewed bool             `json:"not_reviewed"`
+	Withdrawn   bool             `json:"withdrawn"`
+}
+
+// outsideFinding is one outside finding of a retro_outside payload.
+type outsideFinding struct {
+	About string  `json:"about"`
+	Tasks []int64 `json:"tasks"`
+	Text  string  `json:"text"`
+}
+
+// outsideText is a retro's outside findings on one line, `agent #12:
+// text; project #12, #14: text`.
+func outsideText(findings []outsideFinding) string {
+	parts := make([]string, len(findings))
+	for i, f := range findings {
+		parts[i] = joinWords(f.About, taskIDs(f.Tasks)) + ": " + oneLineReason(f.Text)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// outsideColumns words a retro_outside (§14.5): the findings, marked when
+// no reviewer read them, the count of dropped entries, or the withdrawal
+// of the findings before it.
+func outsideColumns(task int64, p wordsPayload) EventCols {
+	cols := EventCols{Kind: "retro", Number: task, What: "outside"}
+	if p.Withdrawn {
+		cols.What = "outside withdrawn"
+		return cols
+	}
+	if p.NotReviewed {
+		cols.What = "outside, not reviewed"
+	}
+	cols.Subject = outsideText(p.Outside)
+	if p.Count > 0 {
+		dropped := strconv.FormatInt(p.Count, 10) + " dropped"
+		if cols.Subject != "" {
+			dropped = "; " + dropped
+		}
+		cols.Subject += dropped
+	}
+	return cols
 }
 
 // StoppedWork names a stopped run's pushed work on its task_failed event
@@ -130,6 +176,19 @@ func EventWords(it Item, clock func(stamp string) string) (string, bool) {
 	case "foreman_turn_moved":
 		return "foreman turn #" + strconv.FormatInt(it.JobID, 10) + " moved " +
 			p.FromHarness + "/" + p.FromModel + " to " + p.Harness + "/" + p.Model, true
+	case "retro_marked":
+		words := "retro marked " + task
+		if reason := oneLineReason(p.Reason); reason != "" {
+			words += ": " + reason
+		}
+		return words, true
+	case "retro_outside":
+		cols := outsideColumns(it.TaskID, p)
+		words := "retro " + cols.What + " " + task
+		if cols.Subject != "" {
+			words += ": " + cols.Subject
+		}
+		return words, true
 	case "retro_offered", "retro_lapsed", "retro_declined", "retro_applied", "retro_apply_failed":
 		cols, _ := retroColumns(it.Kind, p)
 		return joinWords("retro "+cols.What, cols.Subject), true
@@ -221,6 +280,10 @@ func EventColumns(it Item, clock func(stamp string) string) (EventCols, bool) {
 	case "foreman_turn_moved":
 		return EventCols{Kind: "foreman", What: "turn moved",
 			Subject: p.FromHarness + "/" + p.FromModel + " to " + p.Harness + "/" + p.Model}, true
+	case "retro_marked":
+		return EventCols{Kind: "retro", Number: it.TaskID, What: "marked", Subject: oneLineReason(p.Reason)}, true
+	case "retro_outside":
+		return outsideColumns(it.TaskID, p), true
 	case "retro_offered", "retro_lapsed", "retro_declined", "retro_applied", "retro_apply_failed":
 		return retroColumns(it.Kind, p)
 	}
@@ -238,7 +301,8 @@ func coolingName(p wordsPayload) string {
 
 // retroColumns words a retro event of the project's timeline (§14.5): an
 // offer with its tasks and their flags, a lapse with its tasks, a decline
-// with its tasks and the foreman's reason on one line, an application
+// with its tasks and the foreman's reason on one line, a mark (worded
+// apart, as it names its task) with the reason on one line, an application
 // with its commit and the texts it changed, a failed one with its commit.
 // The full payload — the offer's lines, the digests, the failure's
 // reason — is the readable and raw views' text.
@@ -254,7 +318,7 @@ func retroColumns(kind string, p wordsPayload) (EventCols, bool) {
 		return EventCols{Kind: "retro", What: "lapsed", Subject: taskIDs(p.Tasks)}, true
 	case "retro_declined":
 		subject := taskIDs(p.Tasks)
-		reason := strings.Join(strings.Fields(p.Reason), " ")
+		reason := oneLineReason(p.Reason)
 		if subject != "" && reason != "" {
 			subject += ": "
 		}
@@ -270,6 +334,11 @@ func retroColumns(kind string, p wordsPayload) (EventCols, bool) {
 		return EventCols{Kind: "retro", What: "apply failed", Subject: commit}, true
 	}
 	return EventCols{}, false
+}
+
+// oneLineReason is a reason on one line, its runs of space folded.
+func oneLineReason(reason string) string {
+	return strings.Join(strings.Fields(reason), " ")
 }
 
 // offeredLine is one task line of a retro_offered reason as the engine

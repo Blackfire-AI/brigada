@@ -110,7 +110,7 @@ var workerTemplate = strings.ReplaceAll(workerTemplateSrc, "%FENCE%", "```")
 // or check result can close its own section and pose as template text.
 // Any spelling counts — upper or mixed case, inner spaces — since a
 // model reads tags loosely.
-var delimiterTags = regexp.MustCompile(`(?i)<\s*(/?)\s*(skill|diff|event|user-message|digest|task-spec|task-note|task-skill|feedback|check-result|check-command|project-instructions|foreman-instructions|plan-review-instructions|worker-instructions|reviewer-instructions|worker-default|reviewer-default|foreman-default|plan-review-default|fix-summary|plan-review-input|check-log|conflict-merge|retro-evidence|retro-files|retro-base)(\s+[^\s<>][^<>]*?)?\s*>`)
+var delimiterTags = regexp.MustCompile(`(?i)<\s*(/?)\s*(skill|diff|event|user-message|digest|task-spec|task-note|task-skill|feedback|check-result|check-command|project-instructions|foreman-instructions|plan-review-instructions|worker-instructions|reviewer-instructions|worker-default|reviewer-default|foreman-default|plan-review-default|fix-summary|plan-review-input|check-log|conflict-merge|retro-evidence|retro-files|retro-base|retro-outside)(\s+[^\s<>][^<>]*?)?\s*>`)
 
 // neutralize defuses the delimiter tags inside verbatim data (§1.4).
 func neutralize(data string) string {
@@ -157,6 +157,10 @@ type options struct {
 	// retroBases are the bases of the retro's listed roles on base:
 	// default (WithRetroBases), read-only reference data.
 	retroBases []RetroBase
+	// retroOutside are the outside findings of the result a retro's
+	// review judges (WithRetroOutside), and how many were dropped.
+	retroOutside        []RetroOutside
+	retroOutsideDropped int
 	// The bases of the four roles (§5.9 'Two layers'): brigada's shipped
 	// default a role on base: default builds on, rendered before the
 	// role's rules in its own delimiters. Empty for a role on none.
@@ -714,6 +718,7 @@ func ComposeReviewPrompt(spec, feedback, checkResult, base, branch string, opts 
 		b.WriteString(refs.Replace(retroReviewTemplate))
 		b.WriteString(retroEvidenceSection(o.evidence))
 		b.WriteString(retroBasesSection(o.retroBases))
+		b.WriteString(RetroOutsideSection(o.retroOutside, o.retroOutsideDropped))
 	} else {
 		b.WriteString(refs.Replace(reviewTemplate))
 		b.WriteString(reviewerInstructionsSection(o.reviewerBase, o.reviewer))

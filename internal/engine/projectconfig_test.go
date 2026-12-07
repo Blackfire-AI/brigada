@@ -148,6 +148,7 @@ gate_land: ask
 gate_push: never
 approval_tiers: [light, heavy]
 approval_restarted: true
+approval_retro: true
 land_target: brigada/landed
 after_land: make announce
 land_ready: .brigada/land-ready.sh
@@ -162,6 +163,7 @@ land_ready: .brigada/land-ready.sh
 		SettingGatePush:          `"never"`,
 		SettingApprovalTiers:     `["light","heavy"]`,
 		SettingApprovalRestarted: `true`,
+		SettingApprovalRetro:     `true`,
 		SettingLandTarget:        `"brigada/landed"`,
 		SettingAfterLand:         `"make announce"`,
 		SettingLandReady:         `".brigada/land-ready.sh"`,
@@ -177,6 +179,7 @@ land_ready: .brigada/land-ready.sh
 		"gate_push value":     "gate_push: always\n",
 		"tier value":          "approval_tiers: [huge]\n",
 		"restarted value":     "approval_restarted: maybe\n",
+		"retro rule value":    "approval_retro: maybe\n",
 		"branch name":         "land_target: bad..name\n",
 		"branch lock suffix":  "land_target: feature/x.lock\n",
 		"gate as a list":      "gate_plan: [ask]\n",
@@ -200,13 +203,13 @@ land_ready: .brigada/land-ready.sh
 // gate holds a plan; dropping the key returns it to the default.
 func TestImportGates(t *testing.T) {
 	e := newEnv(t)
-	res := e.importCfg(cfgFile("gate_plan: ask\ngate_push: never\napproval_tiers: [heavy]\napproval_restarted: true\nland_target: brigada/landed\nafter_land: make announce\nland_ready: .brigada/land-ready.sh\n"), false)
-	if len(res.Applied) != 7 || res.NeedsConfirm {
-		t.Fatalf("result = %+v, want 7 applied", res)
+	res := e.importCfg(cfgFile("gate_plan: ask\ngate_push: never\napproval_tiers: [heavy]\napproval_restarted: true\napproval_retro: true\nland_target: brigada/landed\nafter_land: make announce\nland_ready: .brigada/land-ready.sh\n"), false)
+	if len(res.Applied) != 8 || res.NeedsConfirm {
+		t.Fatalf("result = %+v, want 8 applied", res)
 	}
 	for k, v := range map[string]string{
 		SettingGatePlan: "ask", SettingGatePush: "never", SettingApprovalTiers: "heavy",
-		SettingApprovalRestarted: "true", SettingLandTarget: "brigada/landed", SettingAfterLand: "make announce",
+		SettingApprovalRestarted: "true", SettingApprovalRetro: "true", SettingLandTarget: "brigada/landed", SettingAfterLand: "make announce",
 		SettingLandReady: ".brigada/land-ready.sh",
 	} {
 		if s := settingOf(t, *res.Settings, k); s.Value != v || s.Source != SourceImported {

@@ -144,7 +144,7 @@ var yamlKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // SettingKeys: a setting added for the local store (the wake budget, for
 // one) does not become shared-file policy by being editable.
 var configSettingKeys = []string{SettingApprovalMaxTasks, SettingApprovalBudget, SettingApprovalClasses, SettingApprovalProtectedPaths,
-	SettingApprovalToolGrants, SettingGatePlan, SettingGateLand, SettingGatePush, SettingApprovalTiers, SettingApprovalRestarted, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
+	SettingApprovalToolGrants, SettingGatePlan, SettingGateLand, SettingGatePush, SettingApprovalTiers, SettingApprovalRestarted, SettingApprovalRetro, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
 	SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools, SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingCheckTimeout,
 	SettingExtraRepos, SettingForemanRotateTokens, SettingPlanFiles, SettingPlanFileBranch, SettingBranchRetentionDays,
 	SettingTracker, SettingTrackerURL}
@@ -354,7 +354,7 @@ func settingText(key string, v yamlValue) (string, error) {
 		}
 		return nonEmpty(key, v, v.scalar)
 	case SettingDefaultCheck, SettingWorkerTools, SettingSetup,
-		SettingGatePlan, SettingGateLand, SettingGatePush, SettingApprovalRestarted, SettingLandTarget, SettingAfterLand, SettingLandReady,
+		SettingGatePlan, SettingGateLand, SettingGatePush, SettingApprovalRestarted, SettingApprovalRetro, SettingLandTarget, SettingAfterLand, SettingLandReady,
 		SettingApprovalBudget, SettingPlanFiles, SettingPlanFileBranch, SettingTracker, SettingTrackerURL:
 		if v.isList {
 			return "", configErr("%s (line %d) must be a string, not a list", key, v.line)

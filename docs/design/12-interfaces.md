@@ -52,7 +52,7 @@ Task jobs are keyed `task:<id>`: one live job per key makes duplicate job creati
 - `ask_user`
 - `events` (long-poll, for the attached session)
 - `status` (it also shows the project's open retro offer with its tasks, their skills and flags, §14.5)
-- `retro_mark` (not built; a `task` and a required `reason` of at most 512 bytes; marks the task for a retro, so it counts as flagged once it settles and its evidence carries the reason, §14.1; refused for a task of another project, one that is no `implement` task, a retro task, a settled task at or before the cursor, and a fourth mark)
+- `retro_mark` (a `task` and a required `reason` of at most 512 bytes; marks the task for a retro, so it counts as flagged once it settles and its evidence carries the reason, §14.1; refused for a task of another project, one that is no `implement` task, a retro task, a settled task at or before the cursor, and a fourth mark)
 - `retro_decline` (a required `reason`; declines the project's open retro offer, whose tasks are never offered again, §14.1; refused when no offer is open or the offer already has a task)
 - `stats`
 - `history`
