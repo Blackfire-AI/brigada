@@ -38,6 +38,7 @@ func assertRetroPrompt(t *testing.T, name, p string, tasks []int64) {
 	for _, want := range []string{
 		"the docs were not updated", "FAIL: TestDocs", "which file holds the API?", "read docs/design first",
 		"the client is flaky", "start over from the docs", "the spec",
+		"--- Foreman's mark reason:\nthe texts misled the worker",
 		"(no retro has been applied yet)",
 	} {
 		if !strings.Contains(p, want) {
@@ -66,7 +67,8 @@ func assertRetroPrompt(t *testing.T, name, p string, tasks []int64) {
 // are composed from the retro templates with the evidence the record of
 // the offered tasks holds — the spec, the changes findings, the failed
 // check as its fix round got it, the question and its answer, the
-// discoveries, which flag nothing themselves, and the restart's reason —
+// discoveries, which flag nothing themselves, the reason of the
+// foreman's mark, and the restart's reason —
 // and carry none of the project's
 // role texts and no skill, which an ordinary task's prompt does (§14.2).
 func TestRetroPromptsCarryTheEvidence(t *testing.T) {
@@ -82,13 +84,14 @@ func TestRetroPromptsCarryTheEvidence(t *testing.T) {
 		id := e.seedSettled(taskRetired, e.clock.Now(),
 			seedEvent{evTaskNeedsHelp, eventPayload{Question: q}},
 			seedEvent{evTaskDiscoveries, eventPayload{Discoveries: "the client is flaky " + evil}},
-			seedEvent{evTaskRestarted, eventPayload{Reason: "start over from the docs " + evil, Caller: RestartByForeman}})
+			seedEvent{evTaskRestarted, eventPayload{Reason: "start over from the docs " + evil, Caller: RestartByForeman}},
+			seedEvent{evRetroMarked, eventPayload{Reason: "the texts misled the worker " + evil}})
 		e.seedRetroRecord(id, q)
 		tasks = append(tasks, id)
 	}
 	e.retroClose()
 	for _, id := range tasks {
-		if got := strings.Join(e.flagsOf(id), ","); got != flagRestarted+","+flagNeedsHelp {
+		if got := strings.Join(e.flagsOf(id), ","); got != flagRestarted+","+flagNeedsHelp+","+flagMarked {
 			t.Errorf("flags of task %d = %q, want none for its discoveries", id, got)
 		}
 	}
@@ -328,7 +331,9 @@ func TestRetroComparisonCounts(t *testing.T) {
 		skills: `[{"name":"docs","digest":"new-docs"},{"name":"lint","digest":"lint-1"}]`,
 		events: []seedEvent{ev(evTaskNeedsHelp), ev(evTaskNeedsHelp)}})
 	e.seedCompared(comparedSeed{created: after(3), state: taskRetired, worker: newText, skills: docs("old-docs")})
-	e.seedCompared(comparedSeed{created: after(4), state: taskRetired, worker: newText})
+	// A mark flags a task for a retro, never in the comparison (§14.5).
+	e.seedCompared(comparedSeed{created: after(4), state: taskRetired, worker: newText,
+		events: []seedEvent{{evRetroMarked, eventPayload{Reason: "read this one"}}}})
 	// Excluded: open with the text, and a task whose worker text is
 	// another (a local edit).
 	e.seedCompared(comparedSeed{created: after(5), state: taskRunning, worker: newText})

@@ -120,7 +120,8 @@ func retroEvidenceTx(tx *sql.Tx, retroTask int64) (string, error) {
 // retroShareTx reads one offered task's share from its record (§14.2):
 // its row, the findings of each review that asked for changes, the
 // feedback of each fix round a failed check started, the questions with
-// their answers, the discoveries, and the reasons of its restarts,
+// their answers, the discoveries, the reasons of the foreman's marks,
+// and the reasons of its restarts,
 // out-of-rounds parks and failed landings. ok is false for a task the
 // store no longer holds.
 func retroShareTx(tx *sql.Tx, o retroOfferTask) (prompt.RetroTask, bool, error) {
@@ -186,8 +187,8 @@ func retroShareTx(tx *sql.Tx, o retroOfferTask) (prompt.RetroTask, bool, error) 
 		return t, false, fmt.Errorf("read the questions of task %d: %w", o.TaskID, err)
 	}
 
-	erows, err := tx.Query(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?, ?, ?, ?) ORDER BY id`,
-		o.TaskID, evTaskNeedsHelp, evTaskDiscoveries, evTaskRestarted, evTaskOutOfRounds, evTaskLandFailed)
+	erows, err := tx.Query(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?, ?, ?, ?, ?) ORDER BY id`,
+		o.TaskID, evTaskNeedsHelp, evTaskDiscoveries, evRetroMarked, evTaskRestarted, evTaskOutOfRounds, evTaskLandFailed)
 	if err != nil {
 		return t, false, fmt.Errorf("read the events of task %d: %w", o.TaskID, err)
 	}
@@ -209,6 +210,10 @@ func retroShareTx(tx *sql.Tx, o retroOfferTask) (prompt.RetroTask, bool, error) 
 		case evTaskDiscoveries:
 			if p.Discoveries != "" {
 				t.Discoveries = append(t.Discoveries, p.Discoveries)
+			}
+		case evRetroMarked:
+			if p.Reason != "" {
+				t.Marks = append(t.Marks, p.Reason)
 			}
 		case evTaskRestarted:
 			if p.Reason != "" {
@@ -499,7 +504,8 @@ func inRetroIntervals(created string, spans []retroInterval) bool {
 }
 
 // retroWindowCountsTx counts one side of the comparison (§14.5) over the
-// tasks given: how many, the flagged ones among them (§14.1), and the
+// tasks given: how many, the flagged ones among them (§14.1) by the
+// flags their own run set, marks left out, and the
 // fix rounds, needs_help questions and failed landings the work caused —
 // a landing the environment failed is not the work's. cache keeps each
 // task's own counts across the texts of one retro.
@@ -530,8 +536,14 @@ func taskWindowCountsTx(tx *sql.Tx, task int64) (prompt.RetroWindow, error) {
 	if err != nil {
 		return c, err
 	}
-	if len(flags) > 0 {
-		c.Flagged = 1
+	// A mark says what the foreman chose to have read, nothing of how
+	// the task went: the comparison counts the six flags a task's own
+	// run sets (§14.5).
+	for _, f := range flags {
+		if f != flagMarked {
+			c.Flagged = 1
+			break
+		}
 	}
 	rows, err := tx.Query(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?, ?)`,
 		task, evTaskFixRound, evTaskNeedsHelp, evTaskLandFailed)

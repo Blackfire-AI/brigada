@@ -87,6 +87,9 @@ type RetroTask struct {
 	Questions []RetroQuestion
 	// Discoveries are the worker results' discoveries.
 	Discoveries []string
+	// Marks are the reasons of each mark the foreman set (§14.1), in
+	// the order they were set.
+	Marks []string
 	// Reasons are the reasons of each restart, out-of-rounds park and
 	// failed landing, in the order the record holds them.
 	Reasons []RetroReason
@@ -229,6 +232,9 @@ func retroShare(t RetroTask) string {
 	}
 	for _, d := range t.Discoveries {
 		section("Discoveries", d)
+	}
+	for _, m := range t.Marks {
+		section("Foreman's mark reason", m)
 	}
 	for _, r := range t.Reasons {
 		head := "Reason"

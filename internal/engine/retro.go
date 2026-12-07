@@ -38,11 +38,12 @@ const (
 	flagRestarted    = "restarted"     // a restart the foreman asked for
 	flagNeedsHelp    = "needs_help"    // task_needs_help
 	flagLandFailed   = "land_failed"   // a spent conflict round or a failed landing
+	flagMarked       = "marked"        // a mark the foreman set (retro_marked)
 )
 
 var flagOrder = []string{
 	flagFixRounds, flagOutOfRounds, flagTierBumped, flagEffortBumped,
-	flagRestarted, flagNeedsHelp, flagLandFailed,
+	flagRestarted, flagNeedsHelp, flagLandFailed, flagMarked,
 }
 
 // retroOfferOpenSQL is the condition of an open offer (§14.1, §11): one
@@ -111,11 +112,12 @@ func settledAfterCursorTx(tx *sql.Tx, project int64) ([]settledTask, error) {
 // the retries they cause, an escalation step a failed run or a missing
 // result caused, an automatic or the user's restart, and a landing the
 // environment failed. Discoveries flag nothing: tasks that went well
-// report them too.
+// report them too. A mark the foreman set (retro_marked) flags the task
+// marked, whatever its run did.
 func taskFlagsTx(tx *sql.Tx, taskID int64) ([]string, error) {
-	rows, err := tx.Query(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?, ?, ?, ?, ?, ?) ORDER BY id`,
+	rows, err := tx.Query(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?, ?, ?, ?, ?, ?, ?) ORDER BY id`,
 		taskID, evTaskFixRound, evTaskRestarted, evTaskOutOfRounds, evTaskTierBumped,
-		evTaskEffortBumped, evTaskNeedsHelp, evTaskLandFailed)
+		evTaskEffortBumped, evTaskNeedsHelp, evTaskLandFailed, evRetroMarked)
 	if err != nil {
 		return nil, fmt.Errorf("read the events of task %d: %w", taskID, err)
 	}
@@ -158,6 +160,8 @@ func taskFlagsTx(tx *sql.Tx, taskID int64) ([]string, error) {
 			if p.Cause == "" {
 				has[flagLandFailed] = true
 			}
+		case evRetroMarked:
+			has[flagMarked] = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -481,6 +485,92 @@ func (e *Engine) DeclineRetroOffer(ctx context.Context, project int64, reason st
 		return nil, fmt.Errorf("decline the retro offer: %w", err)
 	}
 	return ids, nil
+}
+
+// The bounds of the foreman's mark (§14.1): its reason in bytes, and
+// the marks one task holds.
+const (
+	retroMarkReasonMax = 512
+	retroMarksMax      = 3
+)
+
+// RetroMark is the foreman's retro_mark (§14.1): it records
+// retro_marked on the task with the reason, a plain log record that
+// wakes nobody, so the task counts as flagged (marked) once it settles
+// and the reason joins its evidence (§14.2). A task may be marked before
+// it settles. It refuses an empty reason or one over 512 bytes, a fourth
+// mark, a task of another project, one that is no implement task, a
+// retro task, and a settled task at or before the cursor, which no offer
+// would hold.
+func (e *Engine) RetroMark(ctx context.Context, project, task int64, reason string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return fmt.Errorf("reason is required: say what the retro should read in task %d", task)
+	}
+	if len(reason) > retroMarkReasonMax {
+		return fmt.Errorf("the reason is %d bytes, over the %d-byte bound of a mark (§14.1)", len(reason), retroMarkReasonMax)
+	}
+	err := e.store.Update(ctx, func(tx *sql.Tx) error {
+		if err := refuseRetroMarkTx(tx, project, task); err != nil {
+			return err
+		}
+		_, err := appendEventTx(tx, evRetroMarked, project, task, 0, eventPayload{Reason: reason}, e.cfg.Now())
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("mark task %d for a retro: %w", task, err)
+	}
+	return nil
+}
+
+// refuseRetroMarkTx checks a mark's task (§14.1): one of the project's
+// implement tasks, no retro, holding fewer than three marks, and not
+// settled at or before the project's retro cursor.
+func refuseRetroMarkTx(tx *sql.Tx, project, task int64) error {
+	var owner int64
+	var class string
+	var retro bool
+	err := tx.QueryRow(`SELECT p.project_id, t.class, t.retro FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE t.id = ?`, task).
+		Scan(&owner, &class, &retro)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("task %d not found", task)
+	}
+	if err != nil {
+		return fmt.Errorf("read task %d: %w", task, err)
+	}
+	if owner != project {
+		return fmt.Errorf("task %d belongs to another project: a mark is for the project's own tasks (§14.1)", task)
+	}
+	if retro {
+		return fmt.Errorf("task %d is a retro: a retro task is never flagged, so it takes no mark (§14.1)", task)
+	}
+	if class != "implement" {
+		return fmt.Errorf("task %d is a %s task: only an implement task is flagged for a retro (§14.1)", task, class)
+	}
+	var marks int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM events WHERE task_id = ? AND kind = ?`, task, evRetroMarked).Scan(&marks); err != nil {
+		return fmt.Errorf("count the marks of task %d: %w", task, err)
+	}
+	if marks >= retroMarksMax {
+		return fmt.Errorf("task %d holds %d marks already, the most a task holds (§14.1)", task, retroMarksMax)
+	}
+	at, err := settledMomentTx(tx, task)
+	if err != nil || !at.Valid {
+		return err
+	}
+	var curTask int64
+	var curAt string
+	err = tx.QueryRow(`SELECT task_id, settled_at FROM retro_cursors WHERE project_id = ?`, project).Scan(&curTask, &curAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the retro cursor of project %d: %w", project, err)
+	}
+	if at.String < curAt || (at.String == curAt && task <= curTask) {
+		return fmt.Errorf("task %d settled at or before the retro cursor: a retro has read, passed or declined it, and no offer would hold it (§14.1)", task)
+	}
+	return nil
 }
 
 // refuseRetroPlanTx checks a plan that holds a retro task (§14.1): the

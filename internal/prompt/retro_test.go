@@ -198,6 +198,7 @@ func TestRetroEvidenceNeutralized(t *testing.T) {
 		CheckTails:  []string{"tail " + lookAlike},
 		Questions:   []RetroQuestion{{Question: "q " + lookAlike, Answer: "a " + lookAlike}},
 		Discoveries: []string{"d " + lookAlike},
+		Marks:       []string{"m " + lookAlike},
 		Reasons:     []RetroReason{{Kind: RetroReasonRestart, Text: "r " + lookAlike}},
 	}
 	ev := ComposeRetroEvidence([]RetroTask{task}, []RetroEffect{{Commit: "c" + lookAlike, Texts: []RetroTextEffect{{Text: "t" + lookAlike, State: "s" + lookAlike}}}})

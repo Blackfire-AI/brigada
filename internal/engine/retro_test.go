@@ -164,8 +164,9 @@ func TestRetroFlags(t *testing.T) {
 		{"a failed landing", []seedEvent{ev(evTaskLandFailed)}, []string{flagLandFailed}},
 		{"the environment's failed landing", []seedEvent{{evTaskLandFailed, eventPayload{Cause: "fetch:origin"}}}, nil},
 		{"retries that are not the work's", []seedEvent{ev(evTaskFixRetry), ev(evTaskInfraRetry), ev(evTaskPublishRetry), ev(evTaskCheckFailed)}, nil},
+		{"a mark the foreman set", []seedEvent{{evRetroMarked, eventPayload{Reason: "the texts misled"}}}, []string{flagMarked}},
 		{"every flag, in order", []seedEvent{
-			ev(evTaskLandFailed), ev(evTaskDiscoveries), ev(evTaskNeedsHelp), restart(RestartByForeman),
+			ev(evRetroMarked), ev(evTaskLandFailed), ev(evTaskDiscoveries), ev(evTaskNeedsHelp), restart(RestartByForeman),
 			bump(evTaskEffortBumped, "fix_rounds spent"), bump(evTaskTierBumped, "conflict_rounds spent"),
 			ev(evTaskOutOfRounds), ev(evTaskFixRound), ev(evTaskFixRound),
 		}, flagOrder},
@@ -797,5 +798,118 @@ func TestStatusShowsTheOpenRetroOffer(t *testing.T) {
 	e.createPlan([]PlanTask{retroTask()})
 	if st, err := e.eng.Status(e.ctx, e.project); err != nil || len(st.RetroOffers) != 0 {
 		t.Errorf("status after the bind = %+v, %v; want no open offer", st.RetroOffers, err)
+	}
+}
+
+// TestRetroMarkCountsOnceSettled: retro_mark records retro_marked on the
+// task with the trimmed reason, a plain log record that wakes nobody; a
+// task marked before it settles is not counted until it has, and then
+// it is offered with the flag marked, as a settled task marked after its
+// close is (§14.1).
+func TestRetroMarkCountsOnceSettled(t *testing.T) {
+	e := newEnv(t)
+	e.setSettings(`{"retro_min_tasks": 2}`)
+	e.clock.Advance(time.Minute)
+	early := e.seedSettled(taskRunning, e.clock.Now())
+	e.exec("UPDATE tasks SET settled_at = NULL WHERE id = ?", early)
+	if err := e.eng.RetroMark(e.ctx, e.project, early, "  the spec named no files,\nand the worker guessed  "); err != nil {
+		t.Fatalf("mark an unsettled task: %v", err)
+	}
+	evs := e.retroEvents(evRetroMarked)
+	if len(evs) != 1 || evs[0].Reason != "the spec named no files,\nand the worker guessed" {
+		t.Fatalf("retro_marked = %+v, want the trimmed reason", evs)
+	}
+	if n := e.int("SELECT COUNT(*) FROM events WHERE kind = ? AND task_id = ? AND project_id = ?", evRetroMarked, early, e.project); n != 1 {
+		t.Errorf("retro_marked on task %d = %d events, want one on the task", early, n)
+	}
+	if n := e.int("SELECT COUNT(*) FROM foreman_inbox i JOIN events v ON v.id = i.event_id WHERE v.kind = ?", evRetroMarked); n != 0 {
+		t.Errorf("retro_marked inbox rows = %d, want none: a mark wakes nobody", n)
+	}
+
+	e.clock.Advance(time.Minute)
+	settled := e.seedSettled(taskDone, e.clock.Now())
+	if err := e.eng.RetroMark(e.ctx, e.project, settled, "a pattern across tasks that went well"); err != nil {
+		t.Fatalf("mark a settled task after the cursor: %v", err)
+	}
+	e.retroClose()
+	if offer, ok := e.openOffer(); ok {
+		t.Fatalf("offer with the marked task unsettled = %v, want none: one flagged task is below the threshold", offeredIDs(offer))
+	}
+
+	e.clock.Advance(time.Minute)
+	e.exec("UPDATE tasks SET state = ?, settled_at = ? WHERE id = ?", taskRetired, fmtTime(e.clock.Now()), early)
+	e.retroClose()
+	offer, ok := e.openOffer()
+	if !ok || !equalIDs(offeredIDs(offer), []int64{settled, early}) {
+		t.Fatalf("offer = %v, want both marked tasks once settled", offeredIDs(offer))
+	}
+	for _, o := range offer {
+		if strings.Join(o.Flags, ",") != flagMarked {
+			t.Errorf("task %d offered with flags %v, want marked", o.TaskID, o.Flags)
+		}
+	}
+}
+
+// TestRetroMarkRefusals: retro_mark refuses an empty reason or one over
+// 512 bytes, a fourth mark, a task of another project, one that is no
+// implement task, a retro task, and a settled task at or before the
+// cursor, recording nothing for any of them (§14.1).
+func TestRetroMarkRefusals(t *testing.T) {
+	e := newEnv(t)
+	refused := func(name string, task int64, reason, want string) {
+		t.Helper()
+		before := len(e.retroEvents(evRetroMarked))
+		err := e.eng.RetroMark(e.ctx, e.project, task, reason)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: mark = %v, want a refusal naming %q", name, err, want)
+		}
+		if after := len(e.retroEvents(evRetroMarked)); after != before {
+			t.Errorf("%s: a refused mark recorded %d events", name, after-before)
+		}
+	}
+
+	refused("empty reason", e.task, "", "reason is required")
+	refused("blank reason", e.task, " \n\t ", "reason is required")
+	refused("long reason", e.task, strings.Repeat("x", 513), "over the 512-byte bound")
+	if err := e.eng.RetroMark(e.ctx, e.project, e.task, strings.Repeat("y", 512)); err != nil {
+		t.Errorf("a 512-byte reason was refused: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := e.eng.RetroMark(e.ctx, e.project, e.task, "again"); err != nil {
+			t.Fatalf("mark %d: %v", i+2, err)
+		}
+	}
+	refused("fourth mark", e.task, "once more", "holds 3 marks")
+	refused("unknown task", 9999, "why", "not found")
+
+	answer := e.addTask("{}")
+	e.exec("UPDATE tasks SET class = 'answer' WHERE id = ?", answer)
+	refused("no implement task", answer, "why", "only an implement task")
+
+	retro := e.addTask("{}")
+	e.exec("UPDATE tasks SET retro = 1 WHERE id = ?", retro)
+	refused("retro task", retro, "why", "is a retro")
+	// An open retro task holds the offer back; settle it.
+	e.exec("UPDATE tasks SET state = ?, settled_at = ? WHERE id = ?", taskRetired, seedTS, retro)
+
+	other := e.int(`INSERT INTO projects (repo_url, default_branch, settings, foreman_harness, foreman_model, created_at, updated_at)
+		VALUES ('https://example.invalid/other.git', 'main', '{}', 'claude', 'sonnet', ?, ?) RETURNING id`, seedTS, seedTS)
+	otherPlan := e.int(`INSERT INTO plans (project_id, title, state, created_at, updated_at) VALUES (?, 'p', 'active', ?, ?) RETURNING id`, other, seedTS, seedTS)
+	foreign := e.int(`INSERT INTO tasks (plan_id, title, spec, check_cmd, class, state, base_ref, caps, created_at, updated_at)
+		VALUES (?, 't', 's', '', 'implement', 'ready', 'main', '{}', ?, ?) RETURNING id`, otherPlan, seedTS, seedTS)
+	refused("another project's task", foreign, "why", "another project")
+
+	// The cursor: a declined offer's tasks, and the older one it left
+	// out, are at or before it; a task that settles after is not.
+	ids := e.offerOpen(13)
+	if _, err := e.eng.DeclineRetroOffer(e.ctx, e.project, "not now"); err != nil {
+		t.Fatal(err)
+	}
+	refused("the cursor's own task", ids[len(ids)-1], "why", "at or before the retro cursor")
+	refused("a task the offer left out", ids[0], "why", "at or before the retro cursor")
+	e.clock.Advance(time.Minute)
+	fresh := e.seedSettled(taskRetired, e.clock.Now())
+	if err := e.eng.RetroMark(e.ctx, e.project, fresh, "after the cursor"); err != nil {
+		t.Errorf("a task settled after the cursor was refused: %v", err)
 	}
 }
