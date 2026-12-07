@@ -5,9 +5,9 @@
 plan: 100
 title: "#329: retro offers, decline, comparison, contract lines, brigada retro"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: reviewing
 created: 2026-12-07T09:56:02.395249833Z
-updated: 2026-12-07T10:15:39.687123571Z
+updated: 2026-12-07T10:17:02.667324968Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -35,15 +35,15 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     refs: [329]
-    state: ready
+    state: cancelled
     branch: ""
     rounds: 0
   - id: 624
     name: "decline"
     title: "retro_decline, retro_declined, the decline columns and the lapse rule (Refs #329)"
     class: "implement"
-    deps: ["flags-offer"]
-    base: "flags-offer"
+    deps: ["flags-offer-2"]
+    base: "flags-offer-2"
     tier: heavy
     effort: medium
     skills: ["schema-migration", "surface-parity"]
@@ -151,6 +151,30 @@ tasks:
     skills: ["docs-change"]
     closes: [329]
     wait_landed: true
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 636
+    name: "design"
+    title: "Retro design text for #329: decline, newest offer, comparison, contract lines, brigada retro (Refs #329)"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: heavy
+    effort: medium
+    refs: [329]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 637
+    name: "flags-offer-2"
+    title: "Retro flags and the offer: discoveries flag nothing, newest 12, left-out count (Refs #329)"
+    class: "implement"
+    deps: ["design"]
+    base: "design"
+    effort: medium
+    skills: ["bugfix"]
+    refs: [329]
     state: pending
     branch: ""
     rounds: 0
