@@ -12,6 +12,8 @@ import (
 	"net/http/httptest"
 	"sync"
 	"time"
+
+	"github.com/Blackfire-AI/brigada/internal/store"
 )
 
 // timeLayout is the store's timestamp convention — fixed-width UTC text,
@@ -144,23 +146,29 @@ func (k *keyLocks) acquire(name string) func() {
 func (s *Server) lookupIdempotency(r *http.Request, caller, key string) (storedResponse, bool, error) {
 	var stored storedResponse
 	found := false
-	err := s.st.Update(r.Context(), func(tx *sql.Tx) error {
-		if _, err := tx.Exec("DELETE FROM idempotency WHERE created_at <= ?",
-			time.Now().UTC().Add(-idempotencyTTL).Format(timeLayout)); err != nil {
-			return fmt.Errorf("sweep expired keys: %w", err)
-		}
-		var body string
-		err := tx.QueryRow("SELECT request_sha, status_code, response FROM idempotency WHERE caller = ? AND key = ?",
-			caller, key).Scan(&stored.requestSHA, &stored.statusCode, &body)
-		if errors.Is(err, sql.ErrNoRows) {
+	err := store.RetryBusy(r.Context(), func() error {
+		// A busy attempt may have read the row before failing; reset what
+		// it captured so only the committed attempt's values come back.
+		stored = storedResponse{}
+		found = false
+		return s.st.Update(r.Context(), func(tx *sql.Tx) error {
+			if _, err := tx.Exec("DELETE FROM idempotency WHERE created_at <= ?",
+				time.Now().UTC().Add(-idempotencyTTL).Format(timeLayout)); err != nil {
+				return fmt.Errorf("sweep expired keys: %w", err)
+			}
+			var body string
+			err := tx.QueryRow("SELECT request_sha, status_code, response FROM idempotency WHERE caller = ? AND key = ?",
+				caller, key).Scan(&stored.requestSHA, &stored.statusCode, &body)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("read key: %w", err)
+			}
+			stored.body = body
+			found = true
 			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("read key: %w", err)
-		}
-		stored.body = body
-		found = true
-		return nil
+		})
 	})
 	if err != nil {
 		return storedResponse{}, false, err
@@ -172,13 +180,15 @@ func (s *Server) lookupIdempotency(r *http.Request, caller, key string) (storedR
 // lock already serializes same-key callers; ON CONFLICT DO NOTHING is
 // the belt under it.
 func (s *Server) storeIdempotency(r *http.Request, caller, key, requestSHA string, code int, body string) error {
-	return s.st.Update(r.Context(), func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`INSERT INTO idempotency (caller, key, request_sha, status_code, response, created_at)
-			VALUES (?, ?, ?, ?, ?, ?)
-			ON CONFLICT(caller, key) DO NOTHING`,
-			caller, key, requestSHA, code, body, nowText()); err != nil {
-			return fmt.Errorf("store response: %w", err)
-		}
-		return nil
+	return store.RetryBusy(r.Context(), func() error {
+		return s.st.Update(r.Context(), func(tx *sql.Tx) error {
+			if _, err := tx.Exec(`INSERT INTO idempotency (caller, key, request_sha, status_code, response, created_at)
+				VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT(caller, key) DO NOTHING`,
+				caller, key, requestSHA, code, body, nowText()); err != nil {
+				return fmt.Errorf("store response: %w", err)
+			}
+			return nil
+		})
 	})
 }
