@@ -7,7 +7,7 @@ title: "#329: retro offers, decline, comparison, contract lines, brigada retro"
 repo: "github.com/Blackfire-AI/brigada"
 state: reviewing
 created: 2026-12-07T09:56:02.395249833Z
-updated: 2026-12-07T10:14:14.02657971Z
+updated: 2026-12-07T10:14:32.981690367Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -85,7 +85,7 @@ tasks:
     effort: medium
     skills: ["surface-parity", "cli-flag"]
     refs: [329]
-    state: pending
+    state: cancelled
     branch: ""
     rounds: 0
   - id: 628
@@ -98,7 +98,7 @@ tasks:
     effort: low
     skills: ["docs-change"]
     closes: [329]
-    state: pending
+    state: cancelled
     branch: ""
     rounds: 0
   - id: 631
@@ -124,6 +124,33 @@ tasks:
     effort: low
     skills: ["docs-change"]
     refs: [329]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 633
+    name: "cli-landed"
+    title: "brigada retro: list, one-retro view, --json, retros API group (Refs #329)"
+    class: "implement"
+    deps: ["contract", "decline-surfaces"]
+    base: ""
+    effort: medium
+    skills: ["surface-parity", "cli-flag"]
+    refs: [329]
+    wait_landed: true
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 634
+    name: "docs-landed"
+    title: "Retro docs close-out: Not built paragraph, GUIDE, CHANGELOG (Closes #329)"
+    class: "implement"
+    deps: ["decline-defaults", "cli-landed"]
+    base: ""
+    tier: light
+    effort: medium
+    skills: ["docs-change"]
+    closes: [329]
+    wait_landed: true
     state: pending
     branch: ""
     rounds: 0
