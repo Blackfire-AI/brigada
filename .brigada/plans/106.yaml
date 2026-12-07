@@ -35,6 +35,6 @@ tasks:
     tier: light
     effort: medium
     skills: ["bugfix"]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-654"
     rounds: 0
