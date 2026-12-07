@@ -209,7 +209,7 @@ func TestEventColumns(t *testing.T) {
 	for _, kind := range []string{"plan_done", "plan_approved", "plan_awaiting_approval", "task_done", "task_landed",
 		"task_pushed", "task_failed", "task_land_failed", "review_verdict", "agent_broken", "agent_recovered",
 		"agent_cooling", "foreman_report", "foreman_turn_moved", "retro_offered", "retro_lapsed", "retro_applied",
-		"retro_declined", "retro_marked", "retro_apply_failed", "job_created", "job_leased", "task_running", "review_changes", "nonsense", ""} {
+		"retro_declined", "retro_marked", "retro_apply_failed", "retro_outside", "job_created", "job_leased", "task_running", "review_changes", "nonsense", ""} {
 		for _, typ := range []string{TypeEvent, TypeMessage} {
 			it := Item{Type: typ, Kind: kind, CreatedAt: readableStamp}
 			_, wordsOK := EventWords(it, testClock)
@@ -268,6 +268,12 @@ func TestRenderReadablePinsEveryKind(t *testing.T) {
 		{readableEvent("retro_apply_failed", 20, 0, `{"commit":"c0ffee1234567890","reason":"the retro's texts were not applied: the landing carried no texts for the retro"}`),
 			"10-20 15:02  retro  apply failed  c0ffee1",
 			"10-20 15:02 retro apply failed c0ffee1: commit=c0ffee1234567890 reason=the retro's texts were not applied: the landing carried no texts for the retro"},
+		{readableEvent("retro_outside", 20, 0, `{"outside":[{"about":"agent","tasks":[12],"text":"drops\nlines"},{"about":"project","tasks":[12,14],"text":"slow check"}],"count":1,"not_reviewed":true}`),
+			"10-20 15:02  retro  #20  outside, not reviewed  agent #12: drops lines; project #12, #14: slow check; 1 dropped",
+			"10-20 15:02 retro outside, not reviewed #20: agent #12: drops lines; project #12, #14: slow check; 1 dropped: outside=agent #12: drops lines; project #12, #14: slow check dropped=1 not_reviewed=true"},
+		{readableEvent("retro_outside", 20, 0, `{"withdrawn":true}`),
+			"10-20 15:02  retro  #20  outside withdrawn",
+			"10-20 15:02 retro outside withdrawn #20: withdrawn=true"},
 	}
 	for _, tt := range tests {
 		var b bytes.Buffer

@@ -31,6 +31,52 @@ type wordsPayload struct {
 	RetroTexts  []struct {
 		Key string `json:"key"`
 	} `json:"retro_texts"`
+	// A retro_outside's findings, the entries the engine dropped (Count)
+	// and its marks (§14.2).
+	Outside     []outsideFinding `json:"outside"`
+	Count       int64            `json:"count"`
+	NotReviewed bool             `json:"not_reviewed"`
+	Withdrawn   bool             `json:"withdrawn"`
+}
+
+// outsideFinding is one outside finding of a retro_outside payload.
+type outsideFinding struct {
+	About string  `json:"about"`
+	Tasks []int64 `json:"tasks"`
+	Text  string  `json:"text"`
+}
+
+// outsideText is a retro's outside findings on one line, `agent #12:
+// text; project #12, #14: text`.
+func outsideText(findings []outsideFinding) string {
+	parts := make([]string, len(findings))
+	for i, f := range findings {
+		parts[i] = joinWords(f.About, taskIDs(f.Tasks)) + ": " + oneLineReason(f.Text)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// outsideColumns words a retro_outside (§14.5): the findings, marked when
+// no reviewer read them, the count of dropped entries, or the withdrawal
+// of the findings before it.
+func outsideColumns(task int64, p wordsPayload) EventCols {
+	cols := EventCols{Kind: "retro", Number: task, What: "outside"}
+	if p.Withdrawn {
+		cols.What = "outside withdrawn"
+		return cols
+	}
+	if p.NotReviewed {
+		cols.What = "outside, not reviewed"
+	}
+	cols.Subject = outsideText(p.Outside)
+	if p.Count > 0 {
+		dropped := strconv.FormatInt(p.Count, 10) + " dropped"
+		if cols.Subject != "" {
+			dropped = "; " + dropped
+		}
+		cols.Subject += dropped
+	}
+	return cols
 }
 
 // StoppedWork names a stopped run's pushed work on its task_failed event
@@ -136,6 +182,13 @@ func EventWords(it Item, clock func(stamp string) string) (string, bool) {
 			words += ": " + reason
 		}
 		return words, true
+	case "retro_outside":
+		cols := outsideColumns(it.TaskID, p)
+		words := "retro " + cols.What + " " + task
+		if cols.Subject != "" {
+			words += ": " + cols.Subject
+		}
+		return words, true
 	case "retro_offered", "retro_lapsed", "retro_declined", "retro_applied", "retro_apply_failed":
 		cols, _ := retroColumns(it.Kind, p)
 		return joinWords("retro "+cols.What, cols.Subject), true
@@ -229,6 +282,8 @@ func EventColumns(it Item, clock func(stamp string) string) (EventCols, bool) {
 			Subject: p.FromHarness + "/" + p.FromModel + " to " + p.Harness + "/" + p.Model}, true
 	case "retro_marked":
 		return EventCols{Kind: "retro", Number: it.TaskID, What: "marked", Subject: oneLineReason(p.Reason)}, true
+	case "retro_outside":
+		return outsideColumns(it.TaskID, p), true
 	case "retro_offered", "retro_lapsed", "retro_declined", "retro_applied", "retro_apply_failed":
 		return retroColumns(it.Kind, p)
 	}

@@ -20,7 +20,7 @@ const (
 	evRoleInstructionSet      = "role_instruction_set"       // a role's instruction text was set (§5.9); Reason names the role and the size; TextDigest the digest of the text stored, absent on a removal
 	evPlanCancelled           = "plan_cancelled"             // removal cancelled an unfinished plan
 	evPlanCreated             = "plan_created"               // CreatePlan: a plan now exists (§6.2)
-	evPlanDone                = "plan_done"                  // the plan's last open task finished (§6.2); a retro plan's sets Retro and names in RetroChanged the texts its retro changed (§14.5)
+	evPlanDone                = "plan_done"                  // the plan's last open task finished (§6.2); a retro plan's sets Retro, names in RetroChanged the texts its retro changed (§14.5) and carries in Outside, Count and NotReviewed the outside findings that stand (§14.2)
 	evPlanBlocked             = "plan_blocked"               // a blocked plan (§6.2): done work that can never land — a dependency cancelled or failed — keeps the plan active; Reason names each stranded task and the dead dependency. One wake per blockage
 	evPlanUnblocked           = "plan_unblocked"             // a blocked plan's last stranded task was freed (§6.2); the plan can close again, and a later blockage wakes anew
 	evPlanReopened            = "plan_reopened"              // the start-up reopen pass (#137) returned a done plan that still held live work (#133) to active; Tasks names the ids that kept it open, and no foreman is woken
@@ -226,7 +226,8 @@ type eventPayload struct {
 	// RetroTexts are the texts a retro_applied event's application
 	// changed, each with its old and new digest (§14.4, §14.5).
 	RetroTexts []retroTextDigest `json:"retro_texts,omitempty"`
-	// Outside are a retro_outside event's findings, as the engine kept
+	// Outside are a retro_outside event's findings, and those a retro
+	// plan's plan_done repeats (§14.5), as the engine kept
 	// them from the result that settled the retro (§14.2); Count names
 	// how many it dropped, and NotReviewed marks the findings of a retro
 	// that changed nothing, which no reviewer read.

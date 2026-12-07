@@ -1646,9 +1646,16 @@ func (e *Engine) finishPlanIfClosedTx(tx *sql.Tx, project, plan, task, job int64
 	if retro {
 		report = append(report, RetroChangedText(retroChanged))
 	}
+	// Its outside findings ride the event too, for the wake line and the
+	// notification (§14.5).
+	outside, outsideDropped, notReviewed, err := retroPlanOutsideTx(tx, plan)
+	if err != nil {
+		return false, err
+	}
 	if err := inboxEventTx(tx, evPlanDone, project, task, job,
 		eventPayload{Status: planDone, Plan: plan, Reason: strings.Join(report, "; "),
-			Retro: retro, RetroChanged: retroChanged}, now); err != nil {
+			Retro: retro, RetroChanged: retroChanged,
+			Outside: outside, Count: outsideDropped, NotReviewed: notReviewed}, now); err != nil {
 		return false, err
 	}
 	// The retro offer (§14.1): the close lapses an unanswered offer and

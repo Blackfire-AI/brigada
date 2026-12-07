@@ -47,6 +47,20 @@ func TestMessage(t *testing.T) {
 			ok:    true,
 		},
 		{
+			name:  "a retro plan counts its outside findings",
+			ev:    Event{Kind: KindPlanDone, PlanID: 8, PlanTitle: "retro", Retro: true, RetroOutside: 2},
+			title: "brigada",
+			body:  "plan #8 done: retro; retro changed no texts; 2 outside findings",
+			ok:    true,
+		},
+		{
+			name:  "one outside finding, its room kept when the paths are cut",
+			ev:    Event{Kind: KindPlanDone, PlanID: 8, PlanTitle: "retro", Retro: true, RetroChanged: []string{strings.Repeat("p", 300)}, RetroOutside: 1},
+			title: "brigada",
+			body:  "plan #8 done: retro; retro changed: " + strings.Repeat("p", bodyLimit-len("plan #8 done: retro; retro changed: ; 1 outside finding")) + "; 1 outside finding",
+			ok:    true,
+		},
+		{
 			name:  "foreman report reads its first line, with the pointer to the rest",
 			ev:    Event{Kind: KindForemanReport, JobID: 12, Reason: "plan #2 done: merge task/6-1 then task/7-1\nthe rest waits for you"},
 			title: "brigada foreman",

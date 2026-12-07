@@ -783,6 +783,41 @@ func RetroChangedText(paths []string) string {
 	return "retro changed: " + strings.Join(paths, ", ")
 }
 
+// retroPlanOutsideTx is the outside findings that stand for the retro
+// tasks of a plan (§14.2, §14.5), as its plan_done carries them: the
+// kept entries, how many were dropped, and whether no reviewer read
+// them. A withdrawn record gives none.
+func retroPlanOutsideTx(tx *sql.Tx, plan int64) (kept []prompt.RetroOutside, dropped int64, notReviewed bool, err error) {
+	rows, err := tx.Query(`SELECT id FROM tasks WHERE plan_id = ? AND retro = 1 ORDER BY id`, plan)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("read the retro of plan %d: %w", plan, err)
+	}
+	var tasks []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, 0, false, fmt.Errorf("read the retro of plan %d: %w", plan, err)
+		}
+		tasks = append(tasks, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, false, fmt.Errorf("read the retro of plan %d: %w", plan, err)
+	}
+	for _, id := range tasks {
+		p, _, ok, err := standingRetroOutsideTx(tx, id)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if ok && !p.Withdrawn {
+			kept = append(kept, p.Outside...)
+			dropped += p.Count
+			notReviewed = notReviewed || p.NotReviewed
+		}
+	}
+	return kept, dropped, notReviewed, nil
+}
+
 // retroOutsideCut marks an outside finding's text the engine cut at its
 // bound (§14.2); the cut text and the marker fit the bound together.
 const retroOutsideCut = " [cut]"

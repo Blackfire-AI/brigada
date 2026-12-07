@@ -58,6 +58,9 @@ type eventPayload struct {
 	// texts its retro changed (§14.5).
 	Retro        bool     `json:"retro,omitempty"`
 	RetroChanged []string `json:"retro_changed,omitempty"`
+	// Outside are a retro plan's outside findings; the banner only counts
+	// them, so their words stay unread here.
+	Outside []json.RawMessage `json:"outside,omitempty"`
 }
 
 // hookPost is one notification waiting for its webhook turn: the event
@@ -265,10 +268,12 @@ func eventsAfterTx(tx *sql.Tx, after, limit int64) ([]Event, error) {
 		ev.ParkedAtUser = parkedAtUser(payload)
 		ev.ParkKind = parkKindOf(payload)
 		if ev.Kind == KindPlanDone {
-			// A retro plan's banner names the texts its retro changed.
+			// A retro plan's banner names the texts its retro changed and
+			// counts its outside findings.
 			var p eventPayload
 			if json.Unmarshal([]byte(payload), &p) == nil {
 				ev.Retro, ev.RetroChanged = p.Retro, p.RetroChanged
+				ev.RetroOutside = len(p.Outside)
 			}
 		}
 		if ev.Kind == KindPlanAwaitingApproval {

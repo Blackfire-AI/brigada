@@ -1001,6 +1001,25 @@ func TestRetroOutsideRecordedOnNoChange(t *testing.T) {
 	if got := e.str("SELECT state FROM tasks WHERE id = ?", task); got != taskRetired {
 		t.Errorf("state = %q, want retired", got)
 	}
+	// The plan's close carries the findings, and the foreman's wake line
+	// gives them as data (§14.5, §1.4).
+	done := e.retroEvents(evPlanDone)
+	if len(done) == 0 {
+		t.Fatal("no plan_done")
+	}
+	last := done[len(done)-1]
+	if len(last.Outside) != 1 || last.Count != 1 || !last.NotReviewed {
+		t.Errorf("plan_done outside = %+v, want the finding, one dropped, not reviewed", last)
+	}
+	b, err := json.Marshal(last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := wakeEventText(evPlanDone, string(b))
+	want := fmt.Sprintf("\n- about agent; tasks #%d: the CLI drops the last line", ids[0])
+	if !strings.Contains(line, "Outside findings of the retro (not reviewed)") || !strings.HasSuffix(line, want) {
+		t.Errorf("wake line = %q, want the finding %q", line, want)
+	}
 }
 
 // TestRetroOutsideRecordedOnLanding: a landed retro records retro_outside
@@ -1030,6 +1049,10 @@ func TestRetroOutsideRecordedOnLanding(t *testing.T) {
 		}
 		if f := p.Outside[0]; f.About != "agent" || !equalIDs(f.Tasks, []int64{41}) {
 			t.Errorf("finding = %+v, want the approved result's", f)
+		}
+		done := e.retroEvents(evPlanDone)
+		if len(done) != 1 || len(done[0].Outside) != 1 || done[0].NotReviewed {
+			t.Errorf("plan_done = %+v, want the landed retro's finding", done)
 		}
 	}
 }

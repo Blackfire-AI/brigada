@@ -91,6 +91,9 @@ type Event struct {
 	// the paths of the texts its retro changed (§14.5, §10).
 	Retro        bool
 	RetroChanged []string
+	// RetroOutside counts the outside findings a retro plan's plan_done
+	// carries (§14.5).
+	RetroOutside int
 }
 
 // needsForemanKinds are the event kinds whose body is "task #N needs
@@ -120,7 +123,15 @@ func Message(ev Event) (t, body string, ok bool) {
 		if ev.Retro {
 			body += "; " + retroChanged(ev.RetroChanged)
 		}
-		return title, oneLine(body, bodyLimit), true
+		// The count keeps its room: a long list of paths is cut, not it.
+		var outside string
+		switch {
+		case ev.RetroOutside == 1:
+			outside = "; 1 outside finding"
+		case ev.RetroOutside > 1:
+			outside = fmt.Sprintf("; %d outside findings", ev.RetroOutside)
+		}
+		return title, oneLine(body, bodyLimit-len(outside)) + outside, true
 	case ev.Kind == KindForemanReport:
 		// A report is the foreman speaking, so its banner carries the
 		// foreman's name; the body is the report's first line — written

@@ -2,8 +2,6 @@
 
 The outcome record (§8) teaches brigada which agent to give a task. A **retro** teaches the project's own texts: it reads the record of the tasks that went badly and changes the role instructions (§5.9) and the task skills (§5.10), so the next worker, reviewer, foreman and plan reviewer are told what the last ones had to find out. It is an `implement` task (§6.1) with the `retro` field set and a prompt of its own, so what the class carries applies to it: fix rounds, the review, the landing and its batch, and `land_retry`; §14.2 and §14.3 state where its prompts, its check and its outcomes differ. It is checked, reviewed under the review policy (§7), landed (§7.1) and held by the same gates and rules (§6.3).
 
-**Not built:** every place that shows a retro's outside findings (§14.5) — `brigada history`, `brigada retro`, the plan-done notification and wake line. Until they are, the `retro_outside` event (§14.2) is the findings' only record.
-
 The split is principle §1.1's. The engine selects the tasks and enforces what a retro may touch; the foreman decides whether one runs; a worker writes the change; a reviewer judges it against the same evidence.
 
 ## 14.1 Flagged tasks and the offer

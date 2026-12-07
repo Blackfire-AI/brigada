@@ -57,6 +57,8 @@ func TestStatusAndHistoryShowTheRetro(t *testing.T) {
 				[]any{`{"commit":"c0ffee1234567890","reason":"applied instructions.worker","retro_texts":[{"key":"instructions.worker","old":"aaaaaaaaaaaaaaaa","new":"bbbbbbbbbbbbbbbb"}]}`, now}},
 			{`INSERT INTO events (kind, project_id, task_id, payload, created_at) VALUES ('retro_apply_failed', 1, 1, ?, ?)`,
 				[]any{`{"commit":"c0ffee1234567890","reason":"the retro's texts were not applied: the landing carried no texts for the retro"}`, now}},
+			{`INSERT INTO events (kind, project_id, task_id, payload, created_at) VALUES ('retro_outside', 1, 1, ?, ?)`,
+				[]any{`{"outside":[{"about":"agent","tasks":[1],"text":"the CLI drops the last line"}]}`, now}},
 		} {
 			if _, err := tx.Exec(q.q, q.args...); err != nil {
 				return err
@@ -95,11 +97,12 @@ func TestStatusAndHistoryShowTheRetro(t *testing.T) {
 			"  task #1 fix the parser skills:go flags:needs_help,discoveries\n",
 		}},
 		{[]string{"history"}, []string{
-			"  retro  offered       #1 needs_help, discoveries\n",
-			"  retro  lapsed        #1\n",
-			"  retro  declined      #1: the runner was at fault\n",
-			"  retro  applied       c0ffee1 instructions.worker\n",
-			"  retro  apply failed  c0ffee1\n",
+			"  retro      offered       #1 needs_help, discoveries\n",
+			"  retro      lapsed        #1\n",
+			"  retro      declined      #1: the runner was at fault\n",
+			"  retro      applied       c0ffee1 instructions.worker\n",
+			"  retro      apply failed  c0ffee1\n",
+			"  retro  #1  outside       agent #1: the CLI drops the last line\n",
 		}},
 		{[]string{"history", "--raw"}, []string{
 			`retro_offered project 1: plan=1 tasks=1 count=1 reason=task 1 "fix the parser"; skills: go; flags: needs_help, discoveries`,
@@ -107,6 +110,7 @@ func TestStatusAndHistoryShowTheRetro(t *testing.T) {
 			"retro_declined project 1: tasks=1 reason=the runner was at fault",
 			"retro_applied task 1: commit=c0ffee1234567890 texts=instructions.worker:aaaaaaaaaaaa->bbbbbbbbbbbb reason=applied instructions.worker",
 			"retro_apply_failed task 1: commit=c0ffee1234567890 reason=the retro's texts were not applied",
+			"retro_outside task 1: outside=agent #1: the CLI drops the last line",
 		}},
 	} {
 		got := runOut(tc.args...)
@@ -207,7 +211,7 @@ func TestRetroCommand(t *testing.T) {
 		"    skill.go: removed\n" +
 		"      with it: 0 tasks (too few to compare), 0 flagged, 0 fix rounds, 0 needs_help, 0 failed landings\n" +
 		"      before it: no tasks: the retro added the text\n"
-	bound := "\noffered 2026-11-05T10:00:00Z — retro task #2 done\n" + task + applied
+	bound := "\noffered 2026-11-05T10:00:00Z — retro task #2 done\n" + task + "  outside findings: 0\n" + applied
 	seed(`INSERT INTO retro_offers (project_id, tasks, offered_at) VALUES (1, ?, '2026-11-07T10:00:00Z')`,
 		`[{"task_id":1,"flags":["needs_help","marked"]}]`)
 	open := "\noffered 2026-11-07T10:00:00Z — open\n  task #1 fix the parser skills:go flags:needs_help,marked\n"
@@ -220,6 +224,24 @@ func TestRetroCommand(t *testing.T) {
 		"\ncommit message:\n  retro: ask early\n\n  Added: ask early (task 1).\n"+
 		"\nreview job 8, approve:\n  [2Jthe rule answers task 1\n"+
 		"\n"+applied, "2")
+	// Outside findings (§14.2): the list counts them, the one retro shows
+	// them, and --json carries them on both.
+	seed(`INSERT INTO events (kind, project_id, task_id, payload, created_at) VALUES ('retro_outside', 1, 2, ?, '2026-11-06T10:00:00.000000000Z')`,
+		`{"outside":[{"about":"agent","tasks":[1],"text":"the CLI drops\n\u001bthe last line"}],"count":2,"not_reviewed":true}`)
+	counted := strings.Replace(bound, "outside findings: 0\n", "outside findings: 1 (not reviewed)\n", 1)
+	golden(head+open+counted+declined+lapsed, "--repo", repo)
+	shown, errs, code := retro("2")
+	const findings = "\noutside findings (not reviewed):\n  about agent; tasks #1: the CLI drops the last line\n  dropped by the engine: 2\n"
+	if code != 0 || !strings.Contains(shown, findings) {
+		t.Errorf("retro 2: exit %d, stderr %q, lacks %q:\n%s", code, errs, findings, shown)
+	}
+	for _, args := range [][]string{{"2", "--json"}, {"--repo", repo, "--json"}} {
+		out, errs, code := retro(args...)
+		if code != 0 || !strings.Contains(out, `"outside":{"findings":[{"about":"agent","tasks":[1],`) ||
+			!strings.Contains(out, `"dropped":2,"not_reviewed":true}`) {
+			t.Errorf("retro %v: exit %d, stderr %q, got %s", args, code, errs, out)
+		}
+	}
 	// A flag after the id is read too.
 	got, errs, code := retro("2", "--json")
 	var detail engine.RetroDetail

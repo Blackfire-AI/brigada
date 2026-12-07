@@ -107,8 +107,8 @@ func TestWebhookPayloadForEachKind(t *testing.T) {
 		{KindPlanAwaitingApproval, 0, 1, `{"plan":1,"reason":"2 tasks at once"}`,
 			"plan #1 needs your approval: 2 tasks at once: `brigada plan approve 1` or `brigada plan reject 1`"},
 		{KindPlanDone, 0, 1, `{"plan":1,"status":"done"}`, "plan #1 done: Ship it"},
-		{KindPlanDone, 0, 1, `{"plan":1,"status":"done","retro":true,"retro_changed":["docs/foreman.md"]}`,
-			"plan #1 done: Ship it; retro changed: docs/foreman.md"},
+		{KindPlanDone, 0, 1, `{"plan":1,"status":"done","retro":true,"retro_changed":["docs/foreman.md"],"outside":[{"about":"agent","tasks":[1],"text":"x"},{"about":"project","tasks":[1],"text":"y"}]}`,
+			"plan #1 done: Ship it; retro changed: docs/foreman.md; 2 outside findings"},
 		// A park at needs_foreman posts nothing of its own (the foreman
 		// handles it): the park rows below land at needs_user, and
 		// task_unattended speaks for the foreman's park.
