@@ -23,8 +23,9 @@ const (
 	RetroEvidenceLost = "retro_evidence_lost" // restored from a plan file alone, not yet approved
 )
 
-// retroOfferMax bounds one offer (§14.1): the oldest flagged tasks after
-// the cursor, at most this many; the rest wait for the next offer.
+// retroOfferMax bounds one offer (§14.1): the newest flagged tasks after
+// the cursor, at most this many; answering the offer passes the older
+// ones over.
 const retroOfferMax = 12
 
 // The flags a settled task's record can carry (§14.1), in the order an
@@ -36,13 +37,12 @@ const (
 	flagEffortBumped = "effort_bumped" // an effort step the work's own failure caused
 	flagRestarted    = "restarted"     // a restart the foreman asked for
 	flagNeedsHelp    = "needs_help"    // task_needs_help
-	flagDiscoveries  = "discoveries"   // task_discoveries
 	flagLandFailed   = "land_failed"   // a spent conflict round or a failed landing
 )
 
 var flagOrder = []string{
 	flagFixRounds, flagOutOfRounds, flagTierBumped, flagEffortBumped,
-	flagRestarted, flagNeedsHelp, flagDiscoveries, flagLandFailed,
+	flagRestarted, flagNeedsHelp, flagLandFailed,
 }
 
 // retroOfferTask is one offered task as retro_offers.tasks keeps it.
@@ -106,11 +106,12 @@ func settledAfterCursorTx(tx *sql.Tx, project int64) ([]settledTask, error) {
 // transient error, a quota limit, an infra, setup or publish failure and
 // the retries they cause, an escalation step a failed run or a missing
 // result caused, an automatic or the user's restart, and a landing the
-// environment failed.
+// environment failed. Discoveries flag nothing: tasks that went well
+// report them too.
 func taskFlagsTx(tx *sql.Tx, taskID int64) ([]string, error) {
-	rows, err := tx.Query(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?, ?, ?, ?, ?, ?, ?) ORDER BY id`,
+	rows, err := tx.Query(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?, ?, ?, ?, ?, ?) ORDER BY id`,
 		taskID, evTaskFixRound, evTaskRestarted, evTaskOutOfRounds, evTaskTierBumped,
-		evTaskEffortBumped, evTaskNeedsHelp, evTaskDiscoveries, evTaskLandFailed)
+		evTaskEffortBumped, evTaskNeedsHelp, evTaskLandFailed)
 	if err != nil {
 		return nil, fmt.Errorf("read the events of task %d: %w", taskID, err)
 	}
@@ -149,8 +150,6 @@ func taskFlagsTx(tx *sql.Tx, taskID int64) ([]string, error) {
 			}
 		case evTaskNeedsHelp:
 			has[flagNeedsHelp] = true
-		case evTaskDiscoveries:
-			has[flagDiscoveries] = true
 		case evTaskLandFailed:
 			if p.Cause == "" {
 				has[flagLandFailed] = true
@@ -214,9 +213,10 @@ func lapseRetroOfferTx(tx *sql.Tx, project, plan int64, now time.Time) error {
 // retro task open, or a foreman that cannot be woken — limited (§4.4) or
 // with the day's wake budget spent (§4.3) — no offer is made and the
 // cursor stays, so the next close counts again. Otherwise, when the
-// flagged tasks after the cursor reach retro_min_tasks, the oldest of
-// them, at most retroOfferMax, become the offer and retro_offered lands
-// in the inbox; the caller's wake carries it. The cursor never moves
+// flagged tasks after the cursor reach retro_min_tasks, the newest of
+// them, at most retroOfferMax, become the offer, in the order they
+// settled, and retro_offered lands in the inbox, counting them all; the
+// caller's wake carries it. The cursor never moves
 // here: a retro task bound to the offer moves it (bindRetroOfferTx).
 func (e *Engine) retroOfferTx(tx *sql.Tx, project, plan int64, now time.Time) error {
 	if err := lapseRetroOfferTx(tx, project, plan, now); err != nil {
@@ -237,8 +237,7 @@ func (e *Engine) retroOfferTx(tx *sql.Tx, project, plan int64, now time.Time) er
 		return err
 	}
 	var offer []retroOfferTask
-	var lines []string
-	flagged := 0
+	var offerTasks []settledTask // the offered tasks' rows, index for index
 	for _, t := range settled {
 		flags, err := taskFlagsTx(tx, t.id)
 		if err != nil {
@@ -247,20 +246,23 @@ func (e *Engine) retroOfferTx(tx *sql.Tx, project, plan int64, now time.Time) er
 		if len(flags) == 0 {
 			continue
 		}
-		flagged++
-		if len(offer) == retroOfferMax {
-			continue
-		}
 		offer = append(offer, retroOfferTask{TaskID: t.id, Flags: flags})
+		offerTasks = append(offerTasks, t)
+	}
+	flagged := len(offer)
+	if flagged < need {
+		return nil
+	}
+	older := max(flagged-retroOfferMax, 0)
+	offer, offerTasks = offer[older:], offerTasks[older:]
+	lines := make([]string, 0, len(offer))
+	for i, t := range offerTasks {
 		skills := strings.Join(taskSkillNames(t.skills), ", ")
 		if skills == "" {
 			skills = "none"
 		}
 		lines = append(lines, fmt.Sprintf("task %d %q; skills: %s; flags: %s",
-			t.id, oneLine(t.title, 80), skills, strings.Join(flags, ", ")))
-	}
-	if flagged < need {
-		return nil
+			t.id, oneLine(t.title, 80), skills, strings.Join(offer[i].Flags, ", ")))
 	}
 	raw, err := json.Marshal(offer)
 	if err != nil {
@@ -302,7 +304,8 @@ func (e *Engine) foremanWakeableTx(tx *sql.Tx, project int64, now time.Time) (bo
 
 // bindRetroOfferTx binds a retro task to the project's open offer and
 // moves the cursor to the offer's last task (§14.1), whatever becomes of
-// the retro: those tasks are never offered again. It refuses when no
+// the retro: those tasks, and the older flagged ones the offer left out,
+// are never offered again. It refuses when no
 // offer is open; an offer that already has a task is not open.
 func bindRetroOfferTx(tx *sql.Tx, project, retroTask int64, now time.Time) error {
 	var id int64

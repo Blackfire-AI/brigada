@@ -634,6 +634,13 @@ func TestRetroOfferedWakeLineSaysHowToAnswer(t *testing.T) {
 			t.Errorf("retro_offered line = %q, missing %q", got, w)
 		}
 	}
+	if strings.Contains(got, "left out") {
+		t.Errorf("retro_offered line = %q, want no left-out count for an offer holding every flagged task", got)
+	}
+	one := wakeEventText(evRetroOffered, `{"tasks":[2],"count":2,"reason":"t2 second task"}`)
+	if !strings.HasPrefix(one, "t2 second task\n1 older flagged task is left out of this offer") {
+		t.Errorf("retro_offered line = %q, want one older task named left out", one)
+	}
 	if other := wakeEventText(evTaskFailed, `{"reason":"boom"}`); other != "boom" {
 		t.Errorf("task_failed line = %q, want it unchanged", other)
 	}

@@ -160,7 +160,7 @@ func TestRetroFlags(t *testing.T) {
 		{"the foreman's restart", []seedEvent{restart(RestartByForeman)}, []string{flagRestarted}},
 		{"the user's and an automatic restart", []seedEvent{restart(RestartByUser), restart(RestartAuto), restart("")}, nil},
 		{"needs help", []seedEvent{ev(evTaskNeedsHelp)}, []string{flagNeedsHelp}},
-		{"discoveries", []seedEvent{ev(evTaskDiscoveries)}, []string{flagDiscoveries}},
+		{"discoveries alone", []seedEvent{ev(evTaskDiscoveries)}, nil},
 		{"a failed landing", []seedEvent{ev(evTaskLandFailed)}, []string{flagLandFailed}},
 		{"the environment's failed landing", []seedEvent{{evTaskLandFailed, eventPayload{Cause: "fetch:origin"}}}, nil},
 		{"retries that are not the work's", []seedEvent{ev(evTaskFixRetry), ev(evTaskInfraRetry), ev(evTaskPublishRetry), ev(evTaskCheckFailed)}, nil},
@@ -188,7 +188,8 @@ func TestRetroCountsSettledImplementWork(t *testing.T) {
 	base := e.clock.Now()
 	// Settled out of creation order: the landing last created settled first.
 	landed := e.seedSettled(taskDone, base.Add(3*time.Minute), ev(evTaskNeedsHelp))
-	cancelled := e.seedSettled(taskCancelled, base.Add(2*time.Minute), ev(evTaskDiscoveries))
+	cancelled := e.seedSettled(taskCancelled, base.Add(2*time.Minute), ev(evTaskNeedsHelp))
+	e.seedSettled(taskRetired, base.Add(2*time.Minute), ev(evTaskDiscoveries)) // flags nothing
 	retired := e.seedSettled(taskRetired, base.Add(1*time.Minute), ev(evTaskOutOfRounds))
 	retro := e.seedSettled(taskRetired, base.Add(4*time.Minute), ev(evTaskNeedsHelp))
 	e.exec("UPDATE tasks SET retro = 1 WHERE id = ?", retro)
@@ -221,8 +222,9 @@ func TestRetroCountsSettledImplementWork(t *testing.T) {
 	}
 }
 
-// TestRetroOfferBoundAndThreshold: an offer holds the oldest 12 flagged
-// tasks after the cursor while the event counts them all; below
+// TestRetroOfferBoundAndThreshold: an offer holds the newest 12 flagged
+// tasks after the cursor, in the order they settled, while the event
+// counts them all and its wake line names those left out; below
 // retro_min_tasks no offer is made.
 func TestRetroOfferBoundAndThreshold(t *testing.T) {
 	e := newEnv(t)
@@ -241,19 +243,31 @@ func TestRetroOfferBoundAndThreshold(t *testing.T) {
 	if !ok {
 		t.Fatal("no offer at retro_min_tasks")
 	}
-	if !equalIDs(offeredIDs(offer), ids[:retroOfferMax]) {
-		t.Errorf("offered %v, want the oldest 12 %v", offeredIDs(offer), ids[:retroOfferMax])
+	newest := ids[len(ids)-retroOfferMax:]
+	if !equalIDs(offeredIDs(offer), newest) {
+		t.Errorf("offered %v, want the newest 12 %v", offeredIDs(offer), newest)
 	}
-	if evs := e.retroEvents(evRetroOffered); len(evs) != 1 || evs[0].Count != 14 || len(evs[0].Tasks) != retroOfferMax {
-		t.Errorf("retro_offered = %+v, want count 14 and 12 tasks", evs)
+	evs := e.retroEvents(evRetroOffered)
+	if len(evs) != 1 || evs[0].Count != 14 || !equalIDs(evs[0].Tasks, newest) {
+		t.Fatalf("retro_offered = %+v, want count 14 and tasks %v", evs, newest)
+	}
+	lines := strings.Split(evs[0].Reason, "\n")
+	if len(lines) != retroOfferMax || !strings.HasPrefix(lines[0], fmt.Sprintf("task %d ", newest[0])) ||
+		!strings.HasPrefix(lines[len(lines)-1], fmt.Sprintf("task %d ", newest[len(newest)-1])) {
+		t.Errorf("retro_offered lines = %q, want the newest 12 in settled order", lines)
+	}
+	raw := e.str("SELECT payload FROM events WHERE kind = ?", evRetroOffered)
+	if got := wakeEventText(evRetroOffered, raw); !strings.Contains(got, "\n2 older flagged tasks are left out of this offer") {
+		t.Errorf("wake line = %q, want 2 older tasks named left out", got)
 	}
 }
 
 // TestRetroOfferLapsesAndBindMovesTheCursor: an offer no task was bound
 // to lapses at the next close, the cursor where it was, so the same
 // tasks are offered again; binding a retro task moves the cursor to the
-// offer's last task, no offer is made while that retro is open, and the
-// next offer starts after the cursor.
+// offer's last task, past the older flagged tasks the offer left out, no
+// offer is made while that retro is open, and the next offer starts after
+// the cursor.
 func TestRetroOfferLapsesAndBindMovesTheCursor(t *testing.T) {
 	e := newEnv(t)
 	e.setSettings(`{"retro_min_tasks": 1}`)
@@ -288,7 +302,7 @@ func TestRetroOfferLapsesAndBindMovesTheCursor(t *testing.T) {
 	if err := bind(); err != nil {
 		t.Fatalf("bind: %v", err)
 	}
-	last := ids[retroOfferMax-1]
+	last := ids[len(ids)-1]
 	if got := e.int("SELECT task_id FROM retro_cursors WHERE project_id = ?", e.project); got != last {
 		t.Errorf("cursor at task %d, want the offer's last %d", got, last)
 	}
@@ -303,12 +317,18 @@ func TestRetroOfferLapsesAndBindMovesTheCursor(t *testing.T) {
 		t.Fatal("an offer was made while a retro task is open")
 	}
 
-	// The retro settles: the next close offers what lies after the cursor.
+	// The retro settles: the next close offers what lies after the cursor,
+	// and the two older tasks the bound offer left out are passed.
 	e.exec("UPDATE tasks SET state = 'retired', settled_at = ? WHERE id = ?", fmtTime(e.clock.Now()), retro)
 	e.retroClose()
+	if left, ok := e.openOffer(); ok {
+		t.Errorf("offer after the bound retro = %v, want none: the left-out tasks are passed", offeredIDs(left))
+	}
+	fresh := e.seedFlagged(1)
+	e.retroClose()
 	third, ok := e.openOffer()
-	if !ok || !equalIDs(offeredIDs(third), ids[retroOfferMax:]) {
-		t.Errorf("offer after the bound retro = %v, want %v", offeredIDs(third), ids[retroOfferMax:])
+	if !ok || !equalIDs(offeredIDs(third), fresh) {
+		t.Errorf("offer after new trouble = %v, want %v", offeredIDs(third), fresh)
 	}
 }
 

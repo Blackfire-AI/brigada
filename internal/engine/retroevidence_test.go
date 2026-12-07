@@ -66,7 +66,8 @@ func assertRetroPrompt(t *testing.T, name, p string, tasks []int64) {
 // are composed from the retro templates with the evidence the record of
 // the offered tasks holds — the spec, the changes findings, the failed
 // check as its fix round got it, the question and its answer, the
-// discoveries and the restart's reason — and carry none of the project's
+// discoveries, which flag nothing themselves, and the restart's reason —
+// and carry none of the project's
 // role texts and no skill, which an ordinary task's prompt does (§14.2).
 func TestRetroPromptsCarryTheEvidence(t *testing.T) {
 	e := newEnv(t)
@@ -86,6 +87,11 @@ func TestRetroPromptsCarryTheEvidence(t *testing.T) {
 		tasks = append(tasks, id)
 	}
 	e.retroClose()
+	for _, id := range tasks {
+		if got := strings.Join(e.flagsOf(id), ","); got != flagRestarted+","+flagNeedsHelp {
+			t.Errorf("flags of task %d = %q, want none for its discoveries", id, got)
+		}
+	}
 
 	res := e.createPlan([]PlanTask{retroTask()})
 	task := res.Tasks[0].TaskID
@@ -162,6 +168,8 @@ func TestRetroEffectLines(t *testing.T) {
 	ids := e.offerOpen(1)
 	res := e.createPlan([]PlanTask{retroTask()})
 	retro := res.Tasks[0].TaskID
+	// A task that only reported discoveries settles, and is not flagged.
+	e.seedSettled(taskRetired, e.clock.Now(), seedEvent{evTaskDiscoveries, eventPayload{Discoveries: "a quirk"}})
 	e.exec(`INSERT INTO landings (task_id, project_id, target_branch, commit_sha, pushed, created_at) VALUES (?, ?, 'main', 'feed42', 'pushed', ?)`,
 		retro, e.project, "2000-01-01T00:00:00Z")
 	e.exec("UPDATE retro_offers SET applied_commit = 'feed42' WHERE retro_task_id = ?", retro)
@@ -180,12 +188,13 @@ func TestRetroEffectLines(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Every seeded task was created after 2000: the offered one settled
-	// and flagged, the retro itself landed and is never flagged.
+	// and flagged, the one with discoveries alone settled unflagged, the
+	// retro itself landed and is never flagged.
 	if len(effects) != 1 || effects[0].Commit != "feed42" || len(effects[0].Texts) != 1 || effects[0].Texts[0] != "docs" ||
-		effects[0].Settled != 2 || effects[0].Flagged != 1 {
-		t.Errorf("effects = %+v, want feed42 with docs, 2 settled and 1 flagged (task %d)", effects, ids[0])
+		effects[0].Settled != 3 || effects[0].Flagged != 1 {
+		t.Errorf("effects = %+v, want feed42 with docs, 3 settled and 1 flagged (task %d)", effects, ids[0])
 	}
-	if !strings.Contains(ev, "- retro feed42 changed docs; of the tasks created since: 2 settled, 1 flagged") {
+	if !strings.Contains(ev, "- retro feed42 changed docs; of the tasks created since: 3 settled, 1 flagged") {
 		t.Errorf("evidence lacks the effect line: %q", ev)
 	}
 }

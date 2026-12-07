@@ -501,9 +501,23 @@ func wakeEventText(kind, payload string) string {
 		text += stoppedWorkNote(p)
 	}
 	if kind == evRetroOffered {
-		text += retroAnswerNote()
+		text += retroLeftOutNote(p) + retroAnswerNote()
 	}
 	return text
+}
+
+// retroLeftOutNote names how many older flagged tasks a retro_offered
+// event's offer leaves out (§14.1): the flagged tasks it counts less the
+// ones it offers. An offer that holds them all names none.
+func retroLeftOutNote(p eventPayload) string {
+	older := p.Count - int64(len(p.Tasks))
+	switch {
+	case older <= 0:
+		return ""
+	case older == 1:
+		return "\n1 older flagged task is left out of this offer; a retro answering it passes that task over."
+	}
+	return fmt.Sprintf("\n%d older flagged tasks are left out of this offer; a retro answering it passes them over.", older)
 }
 
 // retroAnswerNote tells the foreman how to answer a retro_offered line
