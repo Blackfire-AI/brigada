@@ -49,7 +49,7 @@ tasks:
     tier: heavy
     effort: medium
     refs: [335]
-    state: running
+    state: reviewing
     branch: "brigada/task-661"
     rounds: 1
   - id: 662
