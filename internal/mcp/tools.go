@@ -458,6 +458,16 @@ var tools = []Tool{
 		Call: callAskUser,
 	},
 	{
+		Name:        "retro_decline",
+		Description: "Decline this project's open retro offer, the one a retro_offered event made and status shows, when you will run no retro on it. The offered tasks, and the older flagged ones the offer left out, are never offered again, and the next offer waits for new flagged tasks. The reason is required and reaches the project's history. To take the offer instead, call plan_create with one task with retro set. Refused when no offer is open or the offer already has a task.",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"reason": map[string]any{"type": "string", "description": "why no retro runs on the offered tasks; recorded with the project's history"}},
+			"required":   []string{"reason"},
+		},
+		Call: callRetroDecline,
+	},
+	{
 		Name:        "status",
 		Description: "The engine's own state: which process it is, up how long, the jobs by status — plus the running jobs with each worker's latest event, the plans with their tasks and the \"needs you\" queue: tasks parked at needs_foreman or needs_user, and plans awaiting approval, each with its reason. The plans list keeps every live plan and the three most recently finished ones; the older finished plans are counted in one summary line — pass all=true to list every finished plan. A `paused:` line per dispatch pause that stands (the engine's or your project's) gives its start, its origin when a drain, the jobs still draining and the queued jobs it holds: those jobs wait for the user's resume, not for a slot, and you have no tool to pause or resume. A pause is not a needs-you entry. Your token scopes the view to your project. Each role shows its instruction state, size, digest and known generation provenance; skills show their description, digest and usage. Pass `instructions` to read the role texts as data.",
 		InputSchema: map[string]any{

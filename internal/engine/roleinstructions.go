@@ -526,7 +526,7 @@ func (e *Engine) SetRoleInstruction(ctx context.Context, repoURL, role, text str
 			return err
 		}
 		if _, err := appendEventTx(tx, evRoleInstructionSet, project, 0, 0,
-			eventPayload{Reason: fmt.Sprintf("%s instructions set, %d bytes", role, len(text))}, now); err != nil {
+			eventPayload{Reason: fmt.Sprintf("%s instructions set, %d bytes", role, len(text)), TextDigest: instructionsDigest(text)}, now); err != nil {
 			return err
 		}
 		v, err := roleInstructionTx(tx, project, shownRepo, role)
@@ -797,7 +797,7 @@ func (e *Engine) importRoleFileTx(tx *sql.Tx, repoURL, canon, role, text string)
 		return nil, err
 	}
 	if _, err := appendEventTx(tx, evRoleInstructionSet, project, 0, 0,
-		eventPayload{Reason: fmt.Sprintf("%s instructions imported, %d bytes", role, len(text))}, now); err != nil {
+		eventPayload{Reason: fmt.Sprintf("%s instructions imported, %d bytes", role, len(text)), TextDigest: instructionsDigest(text)}, now); err != nil {
 		return nil, err
 	}
 	v, err := roleInstructionTx(tx, project, shownRepo, role)

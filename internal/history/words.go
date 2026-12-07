@@ -130,7 +130,7 @@ func EventWords(it Item, clock func(stamp string) string) (string, bool) {
 	case "foreman_turn_moved":
 		return "foreman turn #" + strconv.FormatInt(it.JobID, 10) + " moved " +
 			p.FromHarness + "/" + p.FromModel + " to " + p.Harness + "/" + p.Model, true
-	case "retro_offered", "retro_lapsed", "retro_applied", "retro_apply_failed":
+	case "retro_offered", "retro_lapsed", "retro_declined", "retro_applied", "retro_apply_failed":
 		cols, _ := retroColumns(it.Kind, p)
 		return joinWords("retro "+cols.What, cols.Subject), true
 	}
@@ -221,7 +221,7 @@ func EventColumns(it Item, clock func(stamp string) string) (EventCols, bool) {
 	case "foreman_turn_moved":
 		return EventCols{Kind: "foreman", What: "turn moved",
 			Subject: p.FromHarness + "/" + p.FromModel + " to " + p.Harness + "/" + p.Model}, true
-	case "retro_offered", "retro_lapsed", "retro_applied", "retro_apply_failed":
+	case "retro_offered", "retro_lapsed", "retro_declined", "retro_applied", "retro_apply_failed":
 		return retroColumns(it.Kind, p)
 	}
 	return EventCols{}, false
@@ -237,10 +237,11 @@ func coolingName(p wordsPayload) string {
 }
 
 // retroColumns words a retro event of the project's timeline (§14.5): an
-// offer with its tasks and their flags, a lapse with its tasks, an
-// application with its commit and the texts it changed, a failed one
-// with its commit. The full payload — the offer's lines, the digests,
-// the failure's reason — is the readable and raw views' text.
+// offer with its tasks and their flags, a lapse with its tasks, a decline
+// with its tasks and the foreman's reason on one line, an application
+// with its commit and the texts it changed, a failed one with its commit.
+// The full payload — the offer's lines, the digests, the failure's
+// reason — is the readable and raw views' text.
 func retroColumns(kind string, p wordsPayload) (EventCols, bool) {
 	commit := p.Commit
 	if r := []rune(commit); len(r) > 7 {
@@ -251,6 +252,14 @@ func retroColumns(kind string, p wordsPayload) (EventCols, bool) {
 		return EventCols{Kind: "retro", What: "offered", Subject: offeredTasks(p)}, true
 	case "retro_lapsed":
 		return EventCols{Kind: "retro", What: "lapsed", Subject: taskIDs(p.Tasks)}, true
+	case "retro_declined":
+		subject := taskIDs(p.Tasks)
+		reason := strings.Join(strings.Fields(p.Reason), " ")
+		if subject != "" && reason != "" {
+			subject += ": "
+		}
+		subject += reason
+		return EventCols{Kind: "retro", What: "declined", Subject: subject}, true
 	case "retro_applied":
 		keys := make([]string, 0, len(p.RetroTexts))
 		for _, t := range p.RetroTexts {

@@ -501,17 +501,33 @@ func wakeEventText(kind, payload string) string {
 		text += stoppedWorkNote(p)
 	}
 	if kind == evRetroOffered {
-		text += retroAnswerNote()
+		text += retroLeftOutNote(p) + retroAnswerNote()
 	}
 	return text
 }
 
+// retroLeftOutNote names how many older flagged tasks a retro_offered
+// event's offer leaves out (§14.1): the flagged tasks it counts less the
+// ones it offers. An offer that holds them all names none.
+func retroLeftOutNote(p eventPayload) string {
+	older := p.Count - int64(len(p.Tasks))
+	switch {
+	case older <= 0:
+		return ""
+	case older == 1:
+		return "\n1 older flagged task is left out of this offer; a retro answering it passes that task over."
+	}
+	return fmt.Sprintf("\n%d older flagged tasks are left out of this offer; a retro answering it passes them over.", older)
+}
+
 // retroAnswerNote tells the foreman how to answer a retro_offered line
-// (#303): one plan holding one retro task, or nothing at all.
+// (#303): a plan_create holding one retro task, a retro_decline with a
+// reason, or nothing at all.
 func retroAnswerNote() string {
 	return "\nTo answer: plan_create a plan holding exactly one task with retro set and only a spec" +
 		" (no check, deps, skills, extra repositories or tool grants, and no other task in that plan);" +
-		" or do nothing: an unanswered offer lapses at the next plan's close and its tasks are offered again."
+		" retro_decline with a reason: its tasks, and the older flagged ones the offer left out, are never offered again;" +
+		" or do nothing: the offer lapses at the next plan's close and returns only on new flagged tasks."
 }
 
 // stoppedWorkNote names a stopped run's pushed work on its task_failed

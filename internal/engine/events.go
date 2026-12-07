@@ -15,7 +15,7 @@ import (
 const (
 	evProjectArchived         = "project_archived"           // removal retains history but closes the work gate
 	evProjectSettingSet       = "project_setting_set"        // a project setting changed — `brigada project set` or an approve that stops asking (§6.3); Reason lists key=value
-	evRoleInstructionSet      = "role_instruction_set"       // a role's instruction text was set (§5.9); Reason names the role and the size
+	evRoleInstructionSet      = "role_instruction_set"       // a role's instruction text was set (§5.9); Reason names the role and the size; TextDigest the digest of the text stored, absent on a removal
 	evPlanCancelled           = "plan_cancelled"             // removal cancelled an unfinished plan
 	evPlanCreated             = "plan_created"               // CreatePlan: a plan now exists (§6.2)
 	evPlanDone                = "plan_done"                  // the plan's last open task finished (§6.2); a retro plan's sets Retro and names in RetroChanged the texts its retro changed (§14.5)
@@ -119,8 +119,9 @@ const (
 	evEngineSuspended         = "engine_suspended"           // the engine's host slept; the sweep restarted every wall-clock deadline (§13)
 	evDispatchPaused          = "dispatch_paused"            // dispatch was paused for the engine or one project (§8.3); Origin names who set it — user or drain — Caller who asked; a plain log record, in no inbox, waking no turn
 	evDispatchResumed         = "dispatch_resumed"           // a pause was lifted (§8.3): Origin the lifted pause's, Caller who asked; a plain log record, in no inbox, waking no turn
-	evRetroOffered            = "retro_offered"              // a closing plan found enough flagged tasks no retro has taken (§14.1): Plan the closing plan, Tasks the offered ids in the order they settled, Count the flagged tasks after the cursor, Reason one line per task — id, title, skills and flags. A judgment event: it lands in the inbox and wakes the foreman
+	evRetroOffered            = "retro_offered"              // a closing plan found enough flagged tasks no retro has taken (§14.1): Plan the closing plan, Tasks the offered ids in the order they settled, Count the flagged tasks after the cursor, those the offer leaves out included, Reason one line per task — id, title, skills and flags. A judgment event: it lands in the inbox and wakes the foreman
 	evRetroLapsed             = "retro_lapsed"               // an offer no retro task was bound to lapsed at the next plan's close (§14.1): Plan the closing plan, Tasks the lapsed offer's; the cursor stays. A plain log record, waking no turn
+	evRetroDeclined           = "retro_declined"             // the foreman declined the open offer with retro_decline (§14.1): Tasks the declined offer's in the order they settled, Reason the foreman's; the cursor moved to the offer's last task. A plain log record, waking no turn
 	evRetroApplied            = "retro_applied"              // a landed retro's texts were stored once its commit was published (§14.4): Commit the landed commit, RetroTexts each text changed with its old and new digest, Reason the keys. A plain log record, waking no turn
 	evRetroApplyFailed        = "retro_apply_failed"         // a landed retro's texts were not applied at its publication (§14.4) — one failed validation, or the landing carried none — and the store kept every text it had: Commit the landed commit, Reason why. A judgment event: it lands in the inbox and wakes the foreman
 )
@@ -221,6 +222,10 @@ type eventPayload struct {
 	// RetroTexts are the texts a retro_applied event's application
 	// changed, each with its old and new digest (§14.4, §14.5).
 	RetroTexts []retroTextDigest `json:"retro_texts,omitempty"`
+	// TextDigest is, on role_instruction_set, the digest of the text the
+	// set or import stored; absent on a removal. It tells a change from a
+	// re-set of the same text, which the comparison's windows need (§14.5).
+	TextDigest string `json:"text_digest,omitempty"`
 	// Retro marks a plan_done of a retro plan, and RetroChanged names
 	// the paths of the texts its landed commit changed (§14.5, §10).
 	Retro        bool     `json:"retro,omitempty"`

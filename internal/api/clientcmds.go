@@ -466,6 +466,18 @@ func (c *Client) CreatePlan(ctx context.Context, p PlanCreate, idemKey string) (
 	return res, nil
 }
 
+// DeclineRetroOffer declines the open retro offer of the foreman
+// token's project with a reason (§12.2, §14.1) and returns the declined
+// tasks. idemKey is the call's idempotency key (§12.1): a repeat under it
+// replays the first answer and declines nothing more.
+func (c *Client) DeclineRetroOffer(ctx context.Context, reason, idemKey string) ([]int64, error) {
+	var out retroDeclineResponse
+	if err := c.callKeyed(ctx, http.MethodPost, "/v1/foreman/retro-decline", idemKey, retroDeclineRequest{Reason: reason}, &out); err != nil {
+		return nil, err
+	}
+	return out.Tasks, nil
+}
+
 // PlanAmend is a plan_amend call as the bridge sends it (§12.2): tasks to
 // add, tasks to cancel, and waiting tasks whose dependencies are
 // re-pointed, tier or effort changes for waiting or parked tasks, and spec

@@ -66,7 +66,8 @@ func assertRetroPrompt(t *testing.T, name, p string, tasks []int64) {
 // are composed from the retro templates with the evidence the record of
 // the offered tasks holds — the spec, the changes findings, the failed
 // check as its fix round got it, the question and its answer, the
-// discoveries and the restart's reason — and carry none of the project's
+// discoveries, which flag nothing themselves, and the restart's reason —
+// and carry none of the project's
 // role texts and no skill, which an ordinary task's prompt does (§14.2).
 func TestRetroPromptsCarryTheEvidence(t *testing.T) {
 	e := newEnv(t)
@@ -86,6 +87,11 @@ func TestRetroPromptsCarryTheEvidence(t *testing.T) {
 		tasks = append(tasks, id)
 	}
 	e.retroClose()
+	for _, id := range tasks {
+		if got := strings.Join(e.flagsOf(id), ","); got != flagRestarted+","+flagNeedsHelp {
+			t.Errorf("flags of task %d = %q, want none for its discoveries", id, got)
+		}
+	}
 
 	res := e.createPlan([]PlanTask{retroTask()})
 	task := res.Tasks[0].TaskID
@@ -154,38 +160,327 @@ func TestRetroPromptsCarryTheEvidence(t *testing.T) {
 	}
 }
 
-// TestRetroEffectLines: an applied retro's effect line names its commit,
-// the texts the store holds from it and the counts of the tasks created
-// since its landing (§14.2).
-func TestRetroEffectLines(t *testing.T) {
-	e := newEnv(t)
-	ids := e.offerOpen(1)
-	res := e.createPlan([]PlanTask{retroTask()})
-	retro := res.Tasks[0].TaskID
-	e.exec(`INSERT INTO landings (task_id, project_id, target_branch, commit_sha, pushed, created_at) VALUES (?, ?, 'main', 'feed42', 'pushed', ?)`,
-		retro, e.project, "2000-01-01T00:00:00Z")
-	e.exec("UPDATE retro_offers SET applied_commit = 'feed42' WHERE retro_task_id = ?", retro)
-	e.importSkills(Skill{Name: "docs", Text: "docs skill"})
-	e.exec("UPDATE skills SET source = 'retro', retro_commit = 'feed42' WHERE project_id = ? AND name = 'docs'", e.project)
+// comparedSeed is one task the comparison tests seed: when it was
+// created, how it ended, the worker text and skills it recorded, and the
+// events of its record.
+type comparedSeed struct {
+	created time.Time
+	state   string // taskDone (landed), taskRetired, or an open state
+	class   string // "" for implement
+	worker  string
+	skills  string // the recorded skills column, "" for none
+	events  []seedEvent
+}
 
-	var effects []prompt.RetroEffect
-	var ev string
-	if err := e.st.Update(e.ctx, func(tx *sql.Tx) (err error) {
-		if effects, err = retroEffectsTx(tx, e.project); err != nil {
+// seedCompared adds a task to the fixture's plan as comparedSeed says.
+func (e *env) seedCompared(c comparedSeed) int64 {
+	e.t.Helper()
+	if c.class == "" {
+		c.class = "implement"
+	}
+	var id int64
+	err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		var settled any
+		if c.state == taskRetired || c.state == taskCancelled {
+			settled = fmtTime(c.created.Add(time.Minute))
+		}
+		res, err := tx.Exec(`INSERT INTO tasks (plan_id, title, spec, check_cmd, class, state, base_ref, caps, skills, instructions, settled_at, created_at, updated_at)
+			VALUES (?, 'compared work', 'the spec', 'go test ./...', ?, ?, 'main', '{}', ?, ?, ?, ?, ?)`,
+			e.plan, c.class, c.state, c.skills, c.worker, settled, fmtTime(c.created), fmtTime(c.created))
+		if err != nil {
 			return err
 		}
+		if id, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		if c.state == taskDone {
+			if _, err := tx.Exec(`INSERT INTO landings (task_id, project_id, target_branch, commit_sha, pushed, created_at)
+				VALUES (?, ?, 'main', 'abc123', 'pushed', ?)`, id, e.project, fmtTime(c.created.Add(time.Minute))); err != nil {
+				return err
+			}
+		}
+		for _, s := range c.events {
+			if _, err := appendEventTx(tx, s.kind, e.project, id, 0, s.p, c.created); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		e.t.Fatalf("seed a compared task: %v", err)
+	}
+	return id
+}
+
+// seedApplied records a retro applied at at: its task, its offer with
+// the applied commit, and the retro_applied event naming the texts.
+func (e *env) seedApplied(commit string, at time.Time, texts ...retroTextDigest) int64 {
+	e.t.Helper()
+	var id int64
+	err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`INSERT INTO tasks (plan_id, title, spec, check_cmd, class, state, base_ref, caps, retro, created_at, updated_at)
+			VALUES (?, 'retro', 'the spec', '', 'implement', ?, 'main', '{}', 1, ?, ?)`, e.plan, taskDone, fmtTime(at), fmtTime(at))
+		if err != nil {
+			return err
+		}
+		if id, err = res.LastInsertId(); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO retro_offers (project_id, tasks, offered_at, retro_task_id, applied_commit) VALUES (?, '[]', ?, ?, ?)`,
+			e.project, fmtTime(at), id, commit); err != nil {
+			return err
+		}
+		_, err = appendEventTx(tx, evRetroApplied, e.project, id, 0, eventPayload{Commit: commit, RetroTexts: texts}, at)
+		return err
+	})
+	if err != nil {
+		e.t.Fatalf("seed an applied retro: %v", err)
+	}
+	return id
+}
+
+// storeRetroRole stores a role's text as retro commit applied it.
+func (e *env) storeRetroRole(role, text, commit string) {
+	e.t.Helper()
+	if err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		return setRoleRetroTx(tx, e.project, role, text, commit, "", e.clock.Now())
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// effectOf reads one retro's comparison.
+func (e *env) effectOf(retro int64) prompt.RetroEffect {
+	e.t.Helper()
+	var out prompt.RetroEffect
+	if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+		var ok bool
+		var err error
+		out, ok, err = retroEffectTx(tx, e.project, retro)
+		if err == nil && !ok {
+			err = fmt.Errorf("retro task %d has no application", retro)
+		}
+		return err
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+	return out
+}
+
+// TestRetroComparisonCounts: the comparison of a text a retro changed
+// counts, against a hand-built record, the settled implement tasks that
+// ran with the retro's text and the last 30 that resolved the text
+// before its application — retros, other classes and open tasks
+// excluded — with the flagged ones, the fix rounds, the needs_help
+// questions and the failed landings the work caused; a skill counts the
+// tasks that name it, and one the retro added has none before it
+// (§14.5). The effect line in the evidence carries it (§14.2).
+func TestRetroComparisonCounts(t *testing.T) {
+	e := newEnv(t)
+	base := e.clock.Now().Add(time.Hour)
+	at := base.Add(100 * time.Minute)
+	oldDigest, newText := instructionsDigest("old rules"), "the retro's rules"
+	newDigest := instructionsDigest(newText)
+	docs := func(digest string) string { return `[{"name":"docs","digest":"` + digest + `"}]` }
+
+	// Before: 32 settled tasks; the oldest two carry a needs_help each,
+	// which the 30-task window leaves out. Of the last 30, one ran two
+	// fix rounds (flagged), one failed its landing and one had its
+	// landing failed by the environment (no flag, no count). Five name
+	// the docs skill, which the retro then changed.
+	for i := 0; i < 32; i++ {
+		c := comparedSeed{created: base.Add(time.Duration(i) * time.Minute), state: taskRetired, worker: "old rules"}
+		switch i {
+		case 0, 1:
+			c.events = []seedEvent{ev(evTaskNeedsHelp)}
+		case 10:
+			c.events = []seedEvent{ev(evTaskFixRound), ev(evTaskFixRound)}
+		case 11:
+			c.state = taskDone
+			c.events = []seedEvent{ev(evTaskLandFailed)}
+		case 12:
+			c.events = []seedEvent{{evTaskLandFailed, eventPayload{Cause: "infra"}}}
+		}
+		if i >= 27 {
+			c.skills = docs("old-docs")
+		}
+		e.seedCompared(c)
+	}
+	// Excluded before the application: an open task, a non-implement
+	// one; neither is settled implement work.
+	e.seedCompared(comparedSeed{created: at.Add(-time.Second), state: taskRunning, worker: "old rules"})
+	e.seedCompared(comparedSeed{created: at.Add(-time.Second), state: taskRetired, class: "research", worker: "old rules"})
+
+	retro := e.seedApplied("feed42", at,
+		retroTextDigest{Key: "instructions.worker", Old: oldDigest, New: newDigest},
+		retroTextDigest{Key: "skill.docs", Old: "old-docs", New: "new-docs"},
+		retroTextDigest{Key: "skill.lint", New: "lint-1"})
+	e.storeRetroRole(RoleWorker, newText, "feed42")
+
+	// With: four settled tasks recorded the retro's text. One needs_help
+	// and one fix round (no flag at one round); one with two needs_help
+	// that also names the new docs and lint; one plain naming the old
+	// docs (a skill text it did not run with).
+	after := func(n int) time.Time { return at.Add(time.Duration(n) * time.Minute) }
+	e.seedCompared(comparedSeed{created: after(1), state: taskDone, worker: newText,
+		events: []seedEvent{ev(evTaskNeedsHelp), ev(evTaskFixRound)}})
+	e.seedCompared(comparedSeed{created: after(2), state: taskRetired, worker: newText,
+		skills: `[{"name":"docs","digest":"new-docs"},{"name":"lint","digest":"lint-1"}]`,
+		events: []seedEvent{ev(evTaskNeedsHelp), ev(evTaskNeedsHelp)}})
+	e.seedCompared(comparedSeed{created: after(3), state: taskRetired, worker: newText, skills: docs("old-docs")})
+	e.seedCompared(comparedSeed{created: after(4), state: taskRetired, worker: newText})
+	// Excluded: open with the text, and a task whose worker text is
+	// another (a local edit).
+	e.seedCompared(comparedSeed{created: after(5), state: taskRunning, worker: newText})
+	e.seedCompared(comparedSeed{created: after(6), state: taskRetired, worker: "something else"})
+
+	got := e.effectOf(retro)
+	want := prompt.RetroEffect{Commit: "feed42", Texts: []prompt.RetroTextEffect{
+		{Text: "instructions.worker", State: prompt.RetroInEffect,
+			With:   prompt.RetroWindow{Tasks: 4, Flagged: 2, FixRounds: 1, NeedsHelp: 3},
+			Before: prompt.RetroWindow{Tasks: 30, Flagged: 2, FixRounds: 2, FailedLandings: 1}},
+		{Text: "skill.docs", State: prompt.RetroRemoved,
+			With:   prompt.RetroWindow{Tasks: 1, Flagged: 1, NeedsHelp: 2},
+			Before: prompt.RetroWindow{Tasks: 5}},
+		{Text: "skill.lint", State: prompt.RetroRemoved,
+			With:   prompt.RetroWindow{Tasks: 1, Flagged: 1, NeedsHelp: 2},
+			Before: prompt.RetroWindow{None: true}},
+	}}
+	if fmt.Sprintf("%+v", got) != fmt.Sprintf("%+v", want) {
+		t.Errorf("comparison =\n%+v\nwant\n%+v", got, want)
+	}
+
+	var ev string
+	if err := e.st.View(e.ctx, func(tx *sql.Tx) (err error) {
 		ev, err = retroEvidenceTx(tx, retro)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Every seeded task was created after 2000: the offered one settled
-	// and flagged, the retro itself landed and is never flagged.
-	if len(effects) != 1 || effects[0].Commit != "feed42" || len(effects[0].Texts) != 1 || effects[0].Texts[0] != "docs" ||
-		effects[0].Settled != 2 || effects[0].Flagged != 1 {
-		t.Errorf("effects = %+v, want feed42 with docs, 2 settled and 1 flagged (task %d)", effects, ids[0])
+	for _, line := range []string{
+		"- retro feed42 changed instructions.worker, in effect: with it 4 tasks (too few to compare), 2 flagged, 1 fix rounds, 3 needs_help, 0 failed landings; " +
+			"before it 30 tasks, 2 flagged, 2 fix rounds, 0 needs_help, 1 failed landings",
+		"- retro feed42 changed skill.lint, removed: with it 1 tasks (too few to compare), 1 flagged, 0 fix rounds, 2 needs_help, 0 failed landings; " +
+			"before it no tasks: the retro added the text",
+	} {
+		if !strings.Contains(ev, line) {
+			t.Errorf("evidence lacks the effect line %q:\n%s", line, ev)
+		}
 	}
-	if !strings.Contains(ev, "- retro feed42 changed docs; of the tasks created since: 2 settled, 1 flagged") {
-		t.Errorf("evidence lacks the effect line: %q", ev)
+}
+
+// TestRetroComparisonCloseRetros: two retros applied a minute apart each
+// compare over their own tasks — the worker text by the digest each
+// task recorded, the foreman's, which no task records, by the tasks
+// created while each retro's text was stored — and the earlier's text
+// reads replaced by the later retro (§14.5).
+func TestRetroComparisonCloseRetros(t *testing.T) {
+	e := newEnv(t)
+	t0 := e.clock.Now().Add(time.Hour)
+	tA, tB := t0.Add(10*time.Minute), t0.Add(11*time.Minute)
+	e.seedCompared(comparedSeed{created: t0, state: taskRetired, worker: "old"})
+
+	a := e.seedApplied("aaaa", tA,
+		retroTextDigest{Key: "instructions.worker", Old: instructionsDigest("old"), New: instructionsDigest("A")},
+		retroTextDigest{Key: "instructions.foreman", New: instructionsDigest("FA")})
+	e.storeRetroRole(RoleWorker, "A", "aaaa")
+	e.storeRetroRole(RoleForeman, "FA", "aaaa")
+	for i := 1; i <= 2; i++ {
+		e.seedCompared(comparedSeed{created: tA.Add(time.Duration(i) * time.Second), state: taskRetired, worker: "A",
+			events: []seedEvent{ev(evTaskNeedsHelp)}})
+	}
+	b := e.seedApplied("bbbb", tB,
+		retroTextDigest{Key: "instructions.worker", Old: instructionsDigest("A"), New: instructionsDigest("B")},
+		retroTextDigest{Key: "instructions.foreman", Old: instructionsDigest("FA"), New: instructionsDigest("FB")})
+	e.storeRetroRole(RoleWorker, "B", "bbbb")
+	e.storeRetroRole(RoleForeman, "FB", "bbbb")
+	for i := 1; i <= 3; i++ {
+		e.seedCompared(comparedSeed{created: tB.Add(time.Duration(i) * time.Second), state: taskRetired, worker: "B",
+			events: []seedEvent{ev(evTaskFixRound)}})
+	}
+
+	ea, eb := e.effectOf(a), e.effectOf(b)
+	withA := prompt.RetroWindow{Tasks: 2, Flagged: 2, NeedsHelp: 2}
+	beforeA := prompt.RetroWindow{Tasks: 1}
+	withB := prompt.RetroWindow{Tasks: 3, FixRounds: 3}
+	beforeB := prompt.RetroWindow{Tasks: 3, Flagged: 2, NeedsHelp: 2}
+	for _, c := range []struct {
+		name   string
+		got    prompt.RetroTextEffect
+		state  string
+		with   prompt.RetroWindow
+		before prompt.RetroWindow
+	}{
+		{"A worker", ea.Texts[0], "replaced by retro bbbb", withA, beforeA},
+		{"A foreman", ea.Texts[1], "replaced by retro bbbb", withA, beforeA},
+		{"B worker", eb.Texts[0], prompt.RetroInEffect, withB, beforeB},
+		{"B foreman", eb.Texts[1], prompt.RetroInEffect, withB, beforeB},
+	} {
+		if c.got.State != c.state || c.got.With != c.with || c.got.Before != c.before {
+			t.Errorf("%s = %+v, want state %q, with %+v, before %+v", c.name, c.got, c.state, c.with, c.before)
+		}
+		if !c.got.With.TooFew() || !c.got.Before.TooFew() {
+			t.Errorf("%s: sides of %d and %d tasks not too few to compare", c.name, c.got.With.Tasks, c.got.Before.Tasks)
+		}
+	}
+
+	var effects []prompt.RetroEffect
+	if err := e.st.View(e.ctx, func(tx *sql.Tx) (err error) {
+		effects, err = retroEffectsTx(tx, e.project)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(effects) != 2 || effects[0].Commit != "aaaa" || effects[1].Commit != "bbbb" {
+		t.Errorf("effects = %+v, want aaaa then bbbb, oldest first", effects)
+	}
+}
+
+// TestRetroComparisonForemanReplacedAndRestored: the foreman's text, which
+// no task records, counts the tasks created while the retro's text was the
+// stored one (§14.5). An import of another text ends the window, and the
+// text reads replaced by an import; an import that restores the retro's
+// text reopens it, so the tasks of the other text's interval never count,
+// and a re-import of the same text keeps the window open.
+func TestRetroComparisonForemanReplacedAndRestored(t *testing.T) {
+	e := newEnv(t)
+	tA := e.clock.Now().Add(time.Hour)
+	at := func(m int) time.Time { return tA.Add(time.Duration(m) * time.Minute) }
+	e.seedCompared(comparedSeed{created: at(-5), state: taskRetired})
+	retro := e.seedApplied("aaaa", tA, retroTextDigest{Key: "instructions.foreman", New: instructionsDigest("FA")})
+	e.storeRetroRole(RoleForeman, "FA", "aaaa")
+	importAt := func(m int, text string) {
+		t.Helper()
+		e.clock.Advance(at(m).Sub(e.clock.Now()))
+		if _, err := e.importRole(RoleForeman, text); err != nil {
+			t.Fatalf("import the foreman text at +%dm: %v", m, err)
+		}
+	}
+	// With FA: created at +1m and +2m.
+	e.seedCompared(comparedSeed{created: at(1), state: taskRetired, events: []seedEvent{ev(evTaskNeedsHelp)}})
+	e.seedCompared(comparedSeed{created: at(2), state: taskRetired})
+	// FB imported at +10m: its tasks at +11m and +12m are not A's.
+	importAt(10, "FB")
+	e.seedCompared(comparedSeed{created: at(11), state: taskRetired, events: []seedEvent{ev(evTaskFixRound)}})
+	e.seedCompared(comparedSeed{created: at(12), state: taskRetired, events: []seedEvent{ev(evTaskFixRound)}})
+
+	got := e.effectOf(retro).Texts[0]
+	if want := (prompt.RetroWindow{Tasks: 2, Flagged: 1, NeedsHelp: 1}); got.State != prompt.RetroReplacedImport || got.With != want {
+		t.Errorf("after the FB import = %+v, want state %q and with %+v", got, prompt.RetroReplacedImport, want)
+	}
+
+	// FA restored at +20m and imported again unchanged at +25m: the
+	// tasks at +21m and +26m are A's again, the FB ones still not.
+	importAt(20, "FA")
+	e.seedCompared(comparedSeed{created: at(21), state: taskRetired})
+	importAt(25, "FA")
+	e.seedCompared(comparedSeed{created: at(26), state: taskRetired, events: []seedEvent{ev(evTaskNeedsHelp)}})
+
+	got = e.effectOf(retro).Texts[0]
+	if want := (prompt.RetroWindow{Tasks: 4, Flagged: 2, NeedsHelp: 2}); got.State != prompt.RetroInEffect || got.With != want {
+		t.Errorf("after the restore = %+v, want state %q and with %+v", got, prompt.RetroInEffect, want)
+	}
+	if want := (prompt.RetroWindow{Tasks: 1}); got.Before != want {
+		t.Errorf("before = %+v, want %+v", got.Before, want)
 	}
 }

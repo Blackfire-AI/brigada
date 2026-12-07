@@ -670,3 +670,18 @@ func TestPlanRetroRoundTrip(t *testing.T) {
 		t.Errorf("retro plan_amend = %v, want it refused", err)
 	}
 }
+
+// TestRetroDeclineRoute: the decline is the foreman's alone (§12.2) — a
+// client token is a 403 — and the engine's refusal is a 400 with its
+// words.
+func TestRetroDeclineRoute(t *testing.T) {
+	e := newEnv(t)
+	body := []byte(`{"reason":"not worth a retro"}`)
+	if code, _, data := e.do(http.MethodPost, "/v1/foreman/retro-decline", "alice", "k1", body); code != http.StatusForbidden {
+		t.Errorf("client decline = %d %s, want 403", code, data)
+	}
+	code, _, data := e.do(http.MethodPost, "/v1/foreman/retro-decline", "foreman1", "k2", body)
+	if code != http.StatusBadRequest || !strings.Contains(string(data), "no retro offer is open") {
+		t.Errorf("decline with no offer = %d %s, want 400 naming it", code, data)
+	}
+}

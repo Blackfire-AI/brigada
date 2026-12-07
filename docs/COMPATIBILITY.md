@@ -6,7 +6,7 @@ What brigada 1.0 promises until 2.0.
 
 ## What is covered
 
-**The CLI commands and their subcommands.** The top-level commands are `init`, `doctor`, `remove`, `instructions`, `attach`, `ask`, `review`, `engine`, `runner`, `start`, `pause`, `resume`, `config`, `stop`, `mcp`, `status`, `wait`, `report`, `task`, `project`, `history`, `stats`, `capacity`, `top`, `cancel`, `agent`, `agents`, `plan`, `budget`, `recover`, `diff`, `land`, `push`, `logs`, `version` and `help`. The subcommands are `instructions convert`, `instructions diff` and `instructions show` (`instructions convert` and `instructions show` are experimental); `task submit` and `task restart` and `task retire`; `project foreman`, `project list`, `project set`, `project show` and `project import`; `agent reset`; `agents add`, `agents remove`, `agents update` and `agents reset`; `plan approve` and `plan reject`; `land approve` and `land reject`; `push approve`; and `hold yield` and `hold confirm`, which stay as no-ops that always exit 0. A bare `brigada` is `attach`. Their names and subcommand names keep working.
+**The CLI commands and their subcommands.** The top-level commands are `init`, `doctor`, `remove`, `instructions`, `attach`, `ask`, `review`, `engine`, `runner`, `start`, `pause`, `resume`, `config`, `stop`, `mcp`, `status`, `wait`, `report`, `task`, `project`, `history`, `stats`, `retro` (experimental), `capacity`, `top`, `cancel`, `agent`, `agents`, `plan`, `budget`, `recover`, `diff`, `land`, `push`, `logs`, `version` and `help`. The subcommands are `instructions convert`, `instructions diff` and `instructions show` (`instructions convert` and `instructions show` are experimental); `task submit` and `task restart` and `task retire`; `project foreman`, `project list`, `project set`, `project show` and `project import`; `agent reset`; `agents add`, `agents remove`, `agents update` and `agents reset`; `plan approve` and `plan reject`; `land approve` and `land reject`; `push approve`; and `hold yield` and `hold confirm`, which stay as no-ops that always exit 0. A bare `brigada` is `attach`. Their names and subcommand names keep working.
 
 **Experimental: `doctor`.** `brigada doctor` is there, with the common `--state-dir` and `--config` and no other flags, but what it prints will evolve. It writes no local files; its probe pushes a scratch ref to the remote and deletes it again.
 
@@ -36,6 +36,7 @@ What brigada 1.0 promises until 2.0.
 - `project import`: `--repo`, `--file`, `--yes`, `--no-start`.
 - `history`: `--plan`, `--task`, `--job`, `--limit`, `--all`, `--raw`, `--no-start`.
 - `stats`: `--no-start`.
+- `retro` (experimental): `--repo`, `--json`, `--no-start`.
 - `capacity`: `--project`, `--no-start`.
 - `top`: `--interval`, `--project`, `--no-start`.
 - `cancel`: `--no-start`.
@@ -81,6 +82,7 @@ Within schema 1, new keys are added as optional keys. A file that worked before 
 - `land_retry` (experimental): `task` (required).
 - `check_log` (experimental): `job` (required), `offset` and `limit`.
 - `ask_user`: `text` (required).
+- `retro_decline` (experimental): `reason` (required). It declines the project's open retro offer, and is refused when no offer is open or the offer already has a task.
 - `status`: `instructions`, `all` and `json`, all booleans, and `plan`, a plan id.
 - `history`: `plan`, `task` and `limit`.
 - `issue_read` (experimental): `number` (required) and `comments`, a boolean; it reads the project's own repository alone, never one the call names.
@@ -107,7 +109,7 @@ Within schema 1, new keys are added as optional keys. A file that worked before 
 
 **Quota scope.** Migration 0085 adds `agents.quota_scope` and backfills it — `opencode/<provider>` for opencode agents (the model's first path segment; `opencode/default` for the CLI default) and the account label for every other harness — and clears inherited cooling on an opencode account whose providers split the old account-wide pool. An older runner's advertisement that carries no `quota_scope` keeps the agent's stored scope, so a mixed-version fleet does not flip an agent's cooling group; an agent with an empty scope cools with its account, as before.
 
-**Retro.** The retro (issue #295) is experimental, with `retro_min_tasks` and the task field `retro`. It adds the runner capability `retro`, advertised at registration and recorded in `runners.capabilities` (migration 0098): a retro's work, fix, review and land jobs lease only to a runner that advertises it, and wait held with none, so an older runner never takes one. It adds migrations 0096 and 0097 (the `retro` mark on tasks, the `retro_offers` and `retro_cursors` tables, and the source `retro` on role texts and skills with their landed commit and replaced digest), 0098 (`runners.capabilities` and `role_instructions.path`) and 0099 (`landings.retro_texts` and `.retro_pending`); an older binary refuses a store they have migrated. The history events `retro_offered`, `retro_lapsed`, `retro_applied` and `retro_apply_failed` are new, and `task_restarted` carries its caller.
+**Retro.** The retro (issue #295) is experimental, with `retro_min_tasks`, the task field `retro`, the foreman tool `retro_decline` and the command `brigada retro [<task-id>]` (`--repo URL`, `--json`, `--no-start`) with the read-only engine API behind it (`GET /v1/retros` and `/v1/retros/{id}`). The command lists one project's offers, newest first, or shows one retro whole; with no `--repo` it takes the working directory's origin, else the engine's only project. What it prints, as text and as JSON, may change. It adds the runner capability `retro`, advertised at registration and recorded in `runners.capabilities` (migration 0098): a retro's work, fix, review and land jobs lease only to a runner that advertises it, and wait held with none, so an older runner never takes one. It adds migrations 0096 and 0097 (the `retro` mark on tasks, the `retro_offers` and `retro_cursors` tables, and the source `retro` on role texts and skills with their landed commit and replaced digest), 0098 (`runners.capabilities` and `role_instructions.path`), 0099 (`landings.retro_texts` and `.retro_pending`) and 0104 (`retro_offers.declined_at` and `.decline_reason`); an older binary refuses a store they have migrated. The history events `retro_offered`, `retro_lapsed`, `retro_declined`, `retro_applied` and `retro_apply_failed` are new, and `task_restarted` carries its caller.
 
 ## What is not covered
 
