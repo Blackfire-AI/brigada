@@ -5,9 +5,9 @@
 plan: 100
 title: "#329: retro offers, decline, comparison, contract lines, brigada retro"
 repo: "github.com/Blackfire-AI/brigada"
-state: needs_foreman
+state: reviewing
 created: 2026-12-07T09:56:02.395249833Z
-updated: 2026-12-07T10:12:14.326352904Z
+updated: 2026-12-07T10:14:14.02657971Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -55,8 +55,8 @@ tasks:
     name: "comparison"
     title: "Retro comparison and effect lines: retro's tasks vs the last 30 before it (Refs #329)"
     class: "implement"
-    deps: ["flags-offer"]
-    base: "flags-offer"
+    deps: ["decline"]
+    base: "decline"
     tier: heavy
     effort: medium
     refs: [329]
@@ -69,6 +69,7 @@ tasks:
     class: "implement"
     deps: ["comparison"]
     base: "comparison"
+    continue: "comparison"
     tier: light
     effort: low
     refs: [329]
@@ -79,7 +80,7 @@ tasks:
     name: "cli"
     title: "brigada retro: list, one-retro view, --json, retros API group (Refs #329)"
     class: "implement"
-    deps: ["decline", "comparison"]
+    deps: ["contract", "decline-surfaces"]
     base: ""
     effort: medium
     skills: ["surface-parity", "cli-flag"]
@@ -91,12 +92,38 @@ tasks:
     name: "docs"
     title: "Retro docs close-out: Not built paragraph, GUIDE, CHANGELOG (Closes #329)"
     class: "implement"
-    deps: ["contract", "cli"]
+    deps: ["cli", "decline-defaults"]
     base: ""
     tier: light
     effort: low
     skills: ["docs-change"]
     closes: [329]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 631
+    name: "decline-surfaces"
+    title: "retro_decline surfaces: MCP tool, engine API, client, history, status, COMPATIBILITY (Refs #329)"
+    class: "implement"
+    deps: ["decline"]
+    base: "decline"
+    continue: "decline"
+    effort: medium
+    skills: ["surface-parity"]
+    refs: [329]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 632
+    name: "decline-defaults"
+    title: "Shipped foreman default and operator skill: decline and the lapse rule (Refs #329)"
+    class: "implement"
+    deps: ["decline-surfaces"]
+    base: "decline-surfaces"
+    tier: light
+    effort: low
+    skills: ["docs-change"]
+    refs: [329]
     state: pending
     branch: ""
     rounds: 0
