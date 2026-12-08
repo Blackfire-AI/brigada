@@ -66,17 +66,45 @@ func startStopHelper(t *testing.T, role, state string) int {
 	}
 	cmd := exec.Command(self, "-test.run=^TestStopHelperProcess$")
 	cmd.Env = append(os.Environ(), "BRIGADA_STOP_HELPER="+role, "BRIGADA_STOP_STATE="+state)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	exited := make(chan struct{})
-	go func() { cmd.Wait(); close(exited) }()
+	go func() {
+		cmd.Wait()
+		close(exited)
+	}()
 	t.Cleanup(func() {
 		cmd.Process.Kill()
 		<-exited
 	})
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
+
+	// 60s holds on a loaded race runner; a test deadline caps it, minus a
+	// small margin so this loop can still observe the helper exiting.
+	bound := 60 * time.Second
+	if d, ok := t.Deadline(); ok {
+		const margin = time.Second
+		if rem := time.Until(d); rem < bound {
+			bound = rem - margin
+		}
+	}
+	if bound < 0 {
+		bound = 0
+	}
+	stopAt := time.Now().Add(bound)
+
+	start := time.Now()
+	poll := 10 * time.Millisecond
+	for {
+		// A helper that dies before taking its lock fails at once.
+		select {
+		case <-exited:
+			t.Fatalf("%s helper exited before taking its lock: %v; output:\n%s", role, cmd.ProcessState, out.String())
+		default:
+		}
 		switch role {
 		case "runner":
 			if rec, running, _ := runnerstate.Running(filepath.Join(state, "runner")); running && rec.PID == cmd.Process.Pid && fileExists(filepath.Join(state, "runner", "runner.json")) {
@@ -87,10 +115,15 @@ func startStopHelper(t *testing.T, role, state string) int {
 				return cmd.Process.Pid
 			}
 		}
-		time.Sleep(10 * time.Millisecond)
+		if !time.Now().Before(stopAt) {
+			// Kill and reap first: the buffer is only safe to read
+			// after exited closes.
+			cmd.Process.Kill()
+			<-exited
+			t.Fatalf("%s helper did not take its lock within %v; output:\n%s", role, time.Since(start), out.String())
+		}
+		time.Sleep(poll)
 	}
-	t.Fatalf("%s helper did not take its lock", role)
-	return 0
 }
 
 func fileExists(path string) bool {
