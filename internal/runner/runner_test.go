@@ -127,12 +127,37 @@ func (e *testEnv) stopAPI() {
 }
 
 // update runs fn in one store write transaction, as the test's seeding
-// does, riding out a busy store with the engine's own bounded retry: a
-// sweep or lease of the running engine can hold the write lock past the
-// busy timeout under -race. A busy attempt rolled back, so fn re-runs
-// clean.
+// does. It waits out a busy store longer than the engine's own bound:
+// a sweep or lease of the running engine can hold the write lock past
+// store.RetryBusy's five attempts under -race, so a round that comes
+// back busy is re-run until a test-side deadline about 30s from the
+// call (a test's own deadline caps it, less a margin), sleeping
+// between rounds and stopping early if the context is done. A
+// non-busy error or a success returns at once; a busy attempt rolled
+// back, so fn re-runs clean. Giving up returns the last busy error
+// wrapped with how long the helper waited.
 func (e *testEnv) update(fn func(tx *sql.Tx) error) error {
-	return store.RetryBusy(e.ctx, func() error { return e.st.Update(e.ctx, fn) })
+	start := time.Now()
+	deadline := start.Add(30 * time.Second)
+	if d, ok := e.t.Deadline(); ok {
+		if by := d.Add(-2 * time.Second); by.Before(deadline) {
+			deadline = by
+		}
+	}
+	for {
+		err := store.RetryBusy(e.ctx, func() error { return e.st.Update(e.ctx, fn) })
+		if err == nil || !store.IsBusy(err) {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("update still busy after %v: %w", time.Since(start), err)
+		}
+		select {
+		case <-e.ctx.Done():
+			return fmt.Errorf("update still busy after %v: %w", time.Since(start), err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 // seedProject makes a project over the given repo URL, the task's
