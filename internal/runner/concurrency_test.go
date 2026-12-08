@@ -264,7 +264,7 @@ func TestFollowUpWaitsForTheAuthorsWorktree(t *testing.T) {
 					t.Fatalf("the %s's set-up after the author's removal: %v", kind, r.err)
 				}
 				defer r.ws.remove(ctx)
-				if out := git(t, r.ws.dir, "log", "--oneline", "-1"); !strings.Contains(out, "work") {
+				if out := git(t, r.ws.dir, "log", "--oneline", "-2"); !strings.Contains(out, "work") { // under the runner's Brigada-Run stamp
 					t.Errorf("the %s does not sit on the author's work: %q", kind, out)
 				}
 			case <-time.After(10 * time.Second):

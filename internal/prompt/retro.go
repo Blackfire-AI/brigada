@@ -143,7 +143,13 @@ type RetroTextEffect struct {
 	State  string      `json:"state"`
 	With   RetroWindow `json:"with"`
 	Before RetroWindow `json:"before"`
+	// Uncertain marks a comparison whose With side may count tasks of
+	// another text: an event does not say which text it stored.
+	Uncertain bool `json:"uncertain,omitempty"`
 }
+
+// RetroUncertain follows the With side of an uncertain comparison.
+const RetroUncertain = " (uncertain: an older event does not say which text it stored)"
 
 // RetroWindow is one side of the comparison (§14.5): the settled
 // implement tasks it counts, the flagged ones among them, and the fix
@@ -287,8 +293,12 @@ func retroEffectLine(commit string, t RetroTextEffect) string {
 	if t.Before.None {
 		before = "before it no tasks: the retro added the text"
 	}
+	with := RetroWindowText(t.With)
+	if t.Uncertain {
+		with += RetroUncertain
+	}
 	return cutBytes(fmt.Sprintf("- retro %s changed %s, %s: with it %s; %s",
-		commit, oneLineData(t.Text), oneLineData(t.State), RetroWindowText(t.With), before), RetroEffectBound)
+		commit, oneLineData(t.Text), oneLineData(t.State), with, before), RetroEffectBound)
 }
 
 // retroWindowText renders one side's counts, marked when too few.

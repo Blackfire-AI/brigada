@@ -489,3 +489,59 @@ func TestRetroComparisonForemanReplacedAndRestored(t *testing.T) {
 		t.Errorf("before = %+v, want %+v", got.Before, want)
 	}
 }
+
+// TestRetroComparisonOlderSetEventKeepsWindow: a set or import of the
+// foreman's or the plan reviewer's text with no text_digest, as older
+// engines recorded it, does not end the window and marks the comparison
+// uncertain; one that carries the text is compared by it. A digest-bearing
+// event still ends the window for another text and keeps it open for the
+// same one, and a removal ends it (§14.5).
+func TestRetroComparisonOlderSetEventKeepsWindow(t *testing.T) {
+	digest := instructionsDigest("A")
+	for _, role := range []string{RoleForeman, RolePlanReview} {
+		set := role + " instructions imported, 1 bytes"
+		for _, c := range []struct {
+			name      string
+			event     eventPayload
+			with      int
+			uncertain bool
+		}{
+			{"older event", eventPayload{Reason: set}, 2, true},
+			{"older event with the same text", eventPayload{Reason: set, Text: "A"}, 2, false},
+			{"older event with another text", eventPayload{Reason: set, Text: "B"}, 1, false},
+			{"same digest", eventPayload{Reason: set, TextDigest: digest}, 2, false},
+			{"another digest", eventPayload{Reason: set, TextDigest: instructionsDigest("B")}, 1, false},
+			{"removal", eventPayload{Reason: role + " instructions removed, key gone from the imported file"}, 1, false},
+		} {
+			t.Run(role+"/"+c.name, func(t *testing.T) {
+				e := newEnv(t)
+				at := e.clock.Now().Add(time.Hour)
+				retro := e.seedApplied("aaaa", at, retroTextDigest{Key: "instructions." + role, New: digest})
+				e.storeRetroRole(role, "A", "aaaa")
+				e.seedCompared(comparedSeed{created: at.Add(time.Minute), state: taskRetired})
+				if err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+					_, err := appendEventTx(tx, evRoleInstructionSet, e.project, 0, 0, c.event, at.Add(2*time.Minute))
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				e.seedCompared(comparedSeed{created: at.Add(3 * time.Minute), state: taskRetired})
+
+				got := e.effectOf(retro).Texts[0]
+				if got.With.Tasks != c.with || got.Uncertain != c.uncertain {
+					t.Errorf("with %d tasks, uncertain %t; want %d, %t", got.With.Tasks, got.Uncertain, c.with, c.uncertain)
+				}
+				var view *RetroViewApplied
+				if err := e.st.View(e.ctx, func(tx *sql.Tx) (err error) {
+					view, err = retroViewAppliedTx(tx, e.project, retro)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if view.Texts[0].Uncertain != c.uncertain {
+					t.Errorf("view uncertain = %t, want %t", view.Texts[0].Uncertain, c.uncertain)
+				}
+			})
+		}
+	}
+}

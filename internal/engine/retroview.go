@@ -68,10 +68,11 @@ type RetroViewApplied struct {
 // RetroViewText is one text a retro changed (§14.5), as the effect lines
 // compare it.
 type RetroViewText struct {
-	Text   string        `json:"text"`
-	State  string        `json:"state"`
-	With   RetroViewSide `json:"with"`
-	Before RetroViewSide `json:"before"`
+	Text      string        `json:"text"`
+	State     string        `json:"state"`
+	With      RetroViewSide `json:"with"`
+	Before    RetroViewSide `json:"before"`
+	Uncertain bool          `json:"uncertain,omitempty"`
 }
 
 // RetroViewSide is one side of the comparison with its too few to
@@ -235,7 +236,7 @@ func retroViewAppliedTx(tx *sql.Tx, project, retroTask int64) (*RetroViewApplied
 		return RetroViewSide{RetroWindow: w, TooFewToCompare: !w.None && w.TooFew()}
 	}
 	for _, t := range effect.Texts {
-		out.Texts = append(out.Texts, RetroViewText{Text: t.Text, State: t.State, With: side(t.With), Before: side(t.Before)})
+		out.Texts = append(out.Texts, RetroViewText{Text: t.Text, State: t.State, With: side(t.With), Before: side(t.Before), Uncertain: t.Uncertain})
 	}
 	return out, nil
 }

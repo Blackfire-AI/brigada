@@ -180,6 +180,53 @@ func TestIdempotencyConcurrent(t *testing.T) {
 	}
 }
 
+// TestIdempotencyWaitsOutBusy: a held write transaction blocks the keyed
+// call's lookup with SQLITE_BUSY, and RetryBusy waits it out instead of
+// answering 500 'internal: idempotency lookup failed' (issue #332).
+func TestIdempotencyWaitsOutBusy(t *testing.T) {
+	e := newEnv(t)
+	body := fmt.Sprintf(`{"key":"task:%d","project_id":%d,"task_id":%d,"kind":"work","mode":"fresh","prompt":"first"}`,
+		e.task, e.project1, e.task)
+
+	// Hold a write transaction on the store: while it is open, no other
+	// writer can take the write lock. The hold outlasts the store's busy
+	// timeout (5s, store.busyTimeout), so SQLite's own busy handler gives
+	// up and the lookup meets SQLITE_BUSY; without the retry that is a 500.
+	holdFor := 6 * time.Second
+	holding := make(chan struct{})
+	go func() {
+		_ = e.st.Update(e.ctx, func(tx *sql.Tx) error {
+			close(holding) // the write lock is held
+			time.Sleep(holdFor)
+			return nil
+		})
+	}()
+	<-holding // wait until the write lock is held
+
+	// Start the keyed call; its lookup waits on the busy store.
+	result := make(chan int, 1)
+	go func() {
+		code, _, _ := e.do(http.MethodPost, "/v1/jobs", "root", "busy-key", []byte(body))
+		result <- code
+	}()
+
+	// Let the hold run out, releasing the lock; the bounded retry after
+	// the busy timeout then acquires it and the call completes.
+	time.Sleep(holdFor)
+
+	select {
+	case code := <-result:
+		if code == http.StatusInternalServerError {
+			t.Fatalf("keyed call answered 500 while the store was busy: idempotency lookup failed")
+		}
+		if code != http.StatusOK {
+			t.Fatalf("keyed call = %d, want 200: the lookup must wait out a busy store", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("keyed call did not return: the lookup is stuck waiting on the store")
+	}
+}
+
 // count reads one integer from the store.
 func (e *env) count(t *testing.T, query string) int {
 	t.Helper()

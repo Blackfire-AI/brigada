@@ -862,6 +862,9 @@ func (e *Engine) amendPlanTx(tx *sql.Tx, project, plan int64, am PlanAmendment, 
 			nodes[i].spec, taskState, nowStr, nodes[i].id); err != nil {
 			return AmendPlanResult{}, fmt.Errorf("respec %s: %w", nodes[i].label(), err)
 		}
+		if err := recordTaskSpecTx(tx, proj, nodes[i].id, nodes[i].spec, now); err != nil {
+			return AmendPlanResult{}, err
+		}
 		if respecHold[i] != "" {
 			if _, err := appendEventTx(tx, evTaskPlanHeld, proj, nodes[i].id, 0,
 				eventPayload{Status: taskNeedsForeman, Reason: respecHold[i]}, now); err != nil {
@@ -912,6 +915,9 @@ func (e *Engine) amendPlanTx(tx *sql.Tx, project, plan int64, am PlanAmendment, 
 		}
 		if nodes[i].id, err = r.LastInsertId(); err != nil {
 			return AmendPlanResult{}, fmt.Errorf("create the task: last insert id: %w", err)
+		}
+		if err := recordTaskSpecTx(tx, proj, nodes[i].id, nodes[i].spec, now); err != nil {
+			return AmendPlanResult{}, err
 		}
 		if err := recordTaskInstructionsTx(tx, nodes[i].id, addSnaps[k], now); err != nil {
 			return AmendPlanResult{}, err

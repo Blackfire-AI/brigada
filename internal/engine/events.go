@@ -71,6 +71,7 @@ const (
 	evTaskFailed              = "task_failed"                // the run failed or said nothing usable; the foreman decides (§3)
 	evTaskRetired             = "task_retired"               // a task that will not land was retired (§6.2); Reason carries the caller's words verbatim, Caller who asked — foreman or user
 	evTaskCancelledByAmend    = "task_cancelled_by_amend"    // a plan_amend newly cancelled the task (§6.2); Plan names the plan, Reason carries the caller's words verbatim, "no reason given" when blank, Caller who asked — foreman or user
+	evTaskSpecRecorded        = "task_spec_recorded"         // a plan task was created or respecified (§9); the task_spec message it carries holds the spec
 	evTaskNoteSet             = "task_note_set"              // a plan_amend set, replaced or cleared the task's pending note (§6.2); Note carries it verbatim ('' = cleared), Caller who asked — foreman or user
 	evTaskLoop                = "task_loop"                  // the worker repeats itself: the same check failure across fix rounds, or the same tool call in a window; the foreman decides (§5.6)
 	evReviewChanges           = "review_changes"             // the reviewer wants changes; a fix round answers them (§3, §7)

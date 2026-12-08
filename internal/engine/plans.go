@@ -114,8 +114,8 @@ type CreatePlanResult struct {
 // of them is done. The graph is validated whole before anything is
 // written: a dependency naming no task of the plan, a self-dependency
 // or a cycle refuses the plan. Plan, tasks, edges, jobs, the
-// plan_created event and the task_spec messages land in one
-// transaction, so a caller never sees a plan half made.
+// plan_created event, each task's task_spec_recorded event and the
+// task_spec messages land in one transaction, so a caller never sees a plan half made.
 func (e *Engine) CreatePlan(ctx context.Context, project int64, title string, tasks []PlanTask) (CreatePlanResult, error) {
 	var res CreatePlanResult
 	err := e.store.Update(ctx, func(tx *sql.Tx) error {
@@ -451,6 +451,9 @@ func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []P
 		taskID, err := r.LastInsertId()
 		if err != nil {
 			return CreatePlanResult{}, fmt.Errorf("create the task: last insert id: %w", err)
+		}
+		if err := recordTaskSpecTx(tx, project, taskID, t.Spec, now); err != nil {
+			return CreatePlanResult{}, err
 		}
 		if err := recordTaskInstructionsTx(tx, taskID, snaps[i], now); err != nil {
 			return CreatePlanResult{}, err
