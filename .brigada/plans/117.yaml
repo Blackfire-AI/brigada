@@ -36,8 +36,8 @@ tasks:
     effort: low
     skills: ["bugfix"]
     closes: [339]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-705"
     rounds: 0
   - id: 706
     name: "helper-wait"
