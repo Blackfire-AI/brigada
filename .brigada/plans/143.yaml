@@ -46,7 +46,7 @@ tasks:
     base: "clone-removal-unlocked"
     effort: medium
     refs: [344]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 809
