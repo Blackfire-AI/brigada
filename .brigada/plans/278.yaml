@@ -36,8 +36,8 @@ tasks:
     skills: ["bugfix"]
     refs: [342]
     state: running
-    branch: ""
-    rounds: 0
+    branch: "brigada/task-1237-r1"
+    rounds: 1
   - id: 1238
     name: "runner_clone_cleanup"
     title: "#342 runner: delete landing clones on push, sweep terminal ones at start-up and periodically"
