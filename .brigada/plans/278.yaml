@@ -35,7 +35,7 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     refs: [342]
-    state: running
+    state: ready
     branch: ""
     rounds: 0
   - id: 1238
