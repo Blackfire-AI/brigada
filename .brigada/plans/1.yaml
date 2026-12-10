@@ -5,9 +5,9 @@
 plan: 1
 title: "Pre-public fixes: contributor instructions, plan-file push, gitleaks, rc prerelease"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
+state: active
 created: 2026-10-19T14:30:54.31574Z
-updated: 2026-10-19T15:04:50.243689Z
+updated: 2026-12-10T09:39:14.343991Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
