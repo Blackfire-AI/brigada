@@ -46,9 +46,9 @@ tasks:
     base: "clone-removal-unlocked"
     effort: medium
     refs: [344]
-    state: reviewing
+    state: running
     branch: "brigada/task-808"
-    rounds: 0
+    rounds: 1
   - id: 809
     name: "mirror-cut-concurrency-docs"
     title: "Mirror-cut landing clone: concurrency test and docs"
