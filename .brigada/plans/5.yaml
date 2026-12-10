@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 5
-title: "Issue #259 first slice (re-created): landing barrier, plan monitoring, amendment envelope, guidance"
+title: "1.0 repository hygiene: SECURITY.md, issue templates, CONTRIBUTING.md, Dependabot (#2, #3, #4, #6)"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-11-26T20:28:37.793635647Z
-updated: 2026-11-27T20:23:58.351717245Z
+state: active
+created: 2026-10-19T21:27:47.72639Z
+updated: 2026-12-10T09:39:14.343991Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -21,115 +21,41 @@ updated: 2026-11-27T20:23:58.351717245Z
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
 # skills name the project's skills the task carries, in order (§5.10);
 # tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
 # wait_landed holds a dependent pending until its implement deps have
-# actually landed on the target, not merely been done (§6.1).
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 9
-    name: "barrier"
-    title: "Landing-aware wait_landed barrier task field"
+  - id: 19
+    name: "security"
+    title: "SECURITY.md and issue templates (#2, #4)"
     class: "implement"
     deps: []
     base: ""
-    effort: high
-    review_tier: standard
-    review_effort: medium
-    skills: ["schema-migration"]
-    state: cancelled
-    branch: ""
-    rounds: 0
-  - id: 10
-    name: "monitoring"
-    title: "Plan-scoped history/status monitoring with --plan and --json"
-    class: "implement"
-    deps: []
-    base: ""
-    effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["cli-flag", "surface-parity"]
-    state: cancelled
-    branch: ""
-    rounds: 0
-  - id: 11
-    name: "envelope"
-    title: "Amendment task-count envelope and structural preflight summary"
-    class: "implement"
-    deps: []
-    base: ""
-    effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["config-setting"]
-    state: cancelled
-    branch: ""
-    rounds: 0
-  - id: 12
-    name: "guidance"
-    title: "Anti-fragmentation guidance and early-verification skill"
-    class: "implement"
-    deps: ["amend-envelope", "wl-release-v2"]
-    base: ""
-    effort: medium
-    review_tier: standard
-    review_effort: medium
+    tier: light
+    effort: low
     state: done
-    branch: "brigada/task-12-r2"
-    rounds: 0
-  - id: 50
-    name: "wl-field"
-    title: "wait_landed task field: migration and every read/write surface (Refs #259)"
-    class: "implement"
-    deps: []
-    base: ""
-    tier: heavy
-    effort: medium
-    skills: ["schema-migration", "surface-parity"]
-    state: done
-    branch: "brigada/task-50-r3"
-    rounds: 0
-  - id: 51
-    name: "wl-release"
-    title: "wait_landed release rule, re-evaluation wiring and frozen-head prompt (Refs #259)"
-    class: "implement"
-    deps: ["wl-field"]
-    base: "wl-field"
-    continue: "wl-field"
-    tier: heavy
-    effort: high
-    state: cancelled
-    branch: ""
-    rounds: 0
-  - id: 52
-    name: "plan-monitoring"
-    title: "Plan-scoped history/status monitoring with --plan and --json (Refs #259)"
-    class: "implement"
-    deps: ["wl-field"]
-    base: "wl-field"
-    effort: medium
-    skills: ["cli-flag", "surface-parity"]
-    state: done
-    branch: "brigada/task-52-r1"
-    rounds: 0
-  - id: 53
-    name: "amend-envelope"
-    title: "Amendment task-count envelope and structural preflight summary (Refs #259)"
-    class: "implement"
-    deps: ["wl-field"]
-    base: "wl-field"
-    effort: medium
-    skills: ["config-setting"]
-    state: done
-    branch: "brigada/task-53-r1"
-    rounds: 0
-  - id: 69
-    name: "wl-release-v2"
-    title: "wait_landed release rule, re-evaluation wiring and frozen-head prompt (Refs #259)"
-    class: "implement"
-    deps: ["wl-field"]
-    base: "wl-field"
-    tier: heavy
-    effort: medium
-    caps: {restart: 5}
-    state: done
-    branch: "brigada/task-69-r4"
+    branch: "brigada/task-19"
     rounds: 1
+  - id: 20
+    name: "contributing"
+    title: "CONTRIBUTING.md (#3)"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: light
+    effort: medium
+    state: done
+    branch: "brigada/task-20"
+    rounds: 0
+  - id: 21
+    name: "dependabot"
+    title: "Dependabot for Go modules and GitHub Actions (#6)"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: light
+    effort: low
+    state: done
+    branch: "brigada/task-21"
+    rounds: 0
