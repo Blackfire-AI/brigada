@@ -975,7 +975,9 @@ func (r *jobRun) finishLand(ctx context.Context, rec any) {
 // directory (§7.1): one per task, and it lives as long as the job that
 // uses it — each land, land-batch or push-phase job creates it and
 // removes it when the job ends (holdLandClone), so no later job, push
-// phase or retry finds it. Never the user's own worktree.
+// phase or retry finds it. Cut from the runner's mirror when there is
+// one (prepareLandClone), with origin the real remote. Never the user's
+// own worktree.
 func landCloneDir(stateDir string, grant *api.JobGrant) string {
 	return filepath.Join(stateDir, "lands", fmt.Sprintf("task-%d", grant.TaskID))
 }
@@ -1138,7 +1140,10 @@ func sweepLandClones(ctx context.Context, stateDir string, log *slog.Logger) {
 // build — reach the next attempt, and no branch checked out, so the
 // fetches never move a ref under a checkout. The caller holds the
 // clone first (holdLandClone) and removes it when its job ends, so a
-// job, a push phase or a retry normally clones the target in full.
+// job, a push phase or a retry normally makes a fresh clone: cut from
+// the runner's mirror of the repo when it has one (a hardlinked local
+// clone, so the job costs about a working tree), otherwise cloned in
+// full from the remote. Either way origin is the real remote.
 func (r *jobRun) prepareLandClone(ctx context.Context, dir, repoURL string) error {
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
 		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
@@ -1147,12 +1152,20 @@ func (r *jobRun) prepareLandClone(ctx context.Context, dir, repoURL string) erro
 		// A clone cut short must not leave a half clone a job would
 		// take for a whole one.
 		_ = os.RemoveAll(dir)
-		out, err := r.landGit(ctx, filepath.Dir(dir), "clone", "--quiet", repoURL, dir)
+		fromMirror, err := r.cloneLandDir(ctx, dir, repoURL)
 		if err != nil {
-			return fmt.Errorf("clone %s: %v", redactURL(repoURL), trimCmdError(out, err))
+			_ = os.RemoveAll(dir)
+			return err
 		}
 		if out, err := r.landGit(ctx, dir, "checkout", "--quiet", "--detach"); err != nil {
+			_ = os.RemoveAll(dir)
 			return fmt.Errorf("detach the landing clone: %v", trimCmdError(out, err))
+		}
+		if fromMirror {
+			if err := r.dropClonedRefs(ctx, dir); err != nil {
+				_ = os.RemoveAll(dir)
+				return err
+			}
 		}
 	}
 	// The squash commits in this clone: a host with no identity of its
@@ -1474,4 +1487,77 @@ func (r *jobRun) landText(ctx context.Context, dir string, args ...string) (stri
 		return "", trimCmdError(out, err)
 	}
 	return string(out), nil
+}
+
+// cloneLandDir makes the landing clone at dir and reports whether it
+// was cut from the runner's mirror. With the mirror present it takes
+// the mirror's lock for the length of one `git clone --local`, which
+// hardlinks the object files (no alternates: a later fetch, gc or
+// re-clone of the mirror cannot take away objects the clone uses), then
+// points origin at the real remote. With no mirror — a runner that has
+// run no work job for this repo — it clones the remote in full; the
+// landing never creates a mirror.
+func (r *jobRun) cloneLandDir(ctx context.Context, dir, repoURL string) (bool, error) {
+	mirror := mirrorPath(r.cfg.StateDir, repoURL)
+	release, err := lockMirror(ctx, mirror)
+	if err != nil {
+		return false, err
+	}
+	fromMirror := false
+	var out []byte
+	if _, serr := os.Stat(mirror); serr == nil {
+		fromMirror = true
+		out, err = r.landGit(ctx, filepath.Dir(dir), "clone", "--quiet", "--local", "--no-checkout", mirror, dir)
+		if err == nil {
+			// The mirror's HEAD can dangle (the remote renamed or
+			// deleted its default branch and the pruning fetch dropped
+			// it): the clone is then unborn and cannot be detached.
+			// Take the full clone from the remote instead.
+			if _, perr := r.landGit(ctx, dir, "rev-parse", "--verify", "-q", "HEAD^{commit}"); perr != nil {
+				fromMirror = false
+				_ = os.RemoveAll(dir)
+			}
+		}
+	}
+	release()
+	if !fromMirror {
+		out, err = r.landGit(ctx, filepath.Dir(dir), "clone", "--quiet", repoURL, dir)
+	}
+	if err != nil {
+		return false, fmt.Errorf("clone %s: %v", redactURL(repoURL), trimCmdError(out, err))
+	}
+	if fromMirror {
+		if out, err := r.landGit(ctx, dir, "remote", "set-url", "origin", repoURL); err != nil {
+			return false, fmt.Errorf("point the landing clone at %s: %v", redactURL(repoURL), trimCmdError(out, err))
+		}
+		// Absent is fine (exit 5): the mirror's own pushurl is not copied.
+		_, _ = r.landGit(ctx, dir, "config", "--unset-all", "remote.origin.pushurl")
+	}
+	return fromMirror, nil
+}
+
+// dropClonedRefs deletes every ref the local clone copied from the
+// mirror — its branches, tags, refs/brigada/* and remote-tracking refs —
+// from the clone (never the mirror), so every ref the landing reads is
+// one it fetched from the real remote itself, or an exact SHA. HEAD is
+// detached by now. Only the clone's own ref store is touched.
+func (r *jobRun) dropClonedRefs(ctx context.Context, dir string) error {
+	// The symbolic origin/HEAD goes first: update-ref would otherwise
+	// see it and its target as two updates of one ref.
+	_, _ = r.landGit(ctx, dir, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+	out, err := r.landGit(ctx, dir, "for-each-ref", "--format=delete %(refname)")
+	if err != nil {
+		return fmt.Errorf("list the landing clone's refs: %v", trimCmdError(out, err))
+	}
+	if strings.TrimSpace(string(out)) == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "update-ref", "--stdin")
+	cmd.Dir = dir
+	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0"), r.cfg.GitEnv...)
+	cmd.Stdin = strings.NewReader(string(out))
+	if o, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("drop the refs the landing clone copied: %v", trimCmdError(o, err))
+	}
+	return nil
 }
