@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 1
-title: "Issue #259 first slice: guidance, plan monitoring, landing barrier, amendment envelope, done-report actuals"
+title: "Pre-public fixes: contributor instructions, plan-file push, gitleaks, rc prerelease"
 repo: "github.com/Blackfire-AI/brigada"
 state: done
-created: 2026-11-26T16:13:28.485100341Z
-updated: 2026-11-26T21:07:40.938192772Z
+created: 2026-10-19T14:30:54.31574Z
+updated: 2026-10-19T15:04:50.243689Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,62 +19,47 @@ updated: 2026-11-26T21:07:40.938192772Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
   - id: 1
-    name: "barrier"
-    title: "Landing-aware wait_landed barrier task field"
+    name: "agents-md"
+    title: "Contributor instructions: AGENTS.md and CLAUDE.md (#1)"
     class: "implement"
     deps: []
     base: ""
-    effort: high
-    caps: {restart: 9}
-    skills: ["schema-migration"]
-    state: cancelled
-    branch: ""
+    state: done
+    branch: "brigada/task-1"
     rounds: 0
   - id: 2
-    name: "monitoring"
-    title: "Plan-scoped history/status monitoring with JSON output"
+    name: "planfile-remote"
+    title: "Plan-file pushes through a named remote (#10)"
     class: "implement"
-    deps: ["barrier"]
-    base: "barrier"
-    effort: medium
-    review_tier: standard
-    skills: ["cli-flag", "surface-parity"]
-    state: cancelled
-    branch: ""
+    deps: ["agents-md"]
+    base: "agents-md"
+    state: done
+    branch: "brigada/task-2"
     rounds: 0
   - id: 3
-    name: "envelope"
-    title: "Amendment task-count envelope and structural preflight"
+    name: "gitleaks-ci"
+    title: "CI: secret scanning with gitleaks (#5)"
     class: "implement"
-    deps: ["barrier"]
-    base: "barrier"
-    continue: "barrier"
-    effort: medium
-    review_tier: standard
-    state: cancelled
-    branch: ""
-    rounds: 0
-  - id: 4
-    name: "actuals"
-    title: "Done-report actual per-plan cost"
-    class: "implement"
-    deps: []
-    base: ""
-    effort: medium
-    caps: {restart: 6}
+    deps: ["agents-md"]
+    base: "agents-md"
     state: done
-    branch: "brigada/task-4-r5"
-    rounds: 0
-  - id: 5
-    name: "guidance"
-    title: "Anti-fragmentation guidance and early-verification skill"
+    branch: "brigada/task-3-r1"
+    rounds: 2
+  - id: 4
+    name: "rc-prerelease"
+    title: "Release workflow: mark tags with a '-' as prereleases (#24)"
     class: "implement"
-    deps: ["barrier"]
-    base: "barrier"
-    effort: medium
-    state: cancelled
-    branch: ""
+    deps: ["agents-md"]
+    base: "agents-md"
+    tier: light
+    state: done
+    branch: "brigada/task-4"
     rounds: 0
