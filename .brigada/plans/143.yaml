@@ -35,9 +35,9 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     refs: [344]
-    state: reviewing
+    state: running
     branch: "brigada/task-807-r1"
-    rounds: 0
+    rounds: 1
   - id: 808
     name: "mirror-cut-clone"
     title: "Cut the landing clone from the runner's mirror instead of a full clone"
