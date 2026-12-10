@@ -45,7 +45,7 @@ tasks:
     base: ""
     tier: light
     effort: medium
-    state: done
+    state: retired
     branch: "brigada/task-20"
     rounds: 0
   - id: 21
