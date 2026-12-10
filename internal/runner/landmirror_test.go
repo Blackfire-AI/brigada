@@ -190,3 +190,66 @@ func TestLandWithMirrorWhoseHeadDangles(t *testing.T) {
 		t.Errorf("trunk's a.txt = %q, want the landed a", got)
 	}
 }
+
+// TestLiveLandCloneSurvivesMirrorMaintenance: a work job's fetch and
+// gc --prune=now of the mirror, or a re-clone of it, while a landing
+// clone is live leaves the clone sound and the land lands, without the
+// land moving the mirror's refs.
+func TestLiveLandCloneSurvivesMirrorMaintenance(t *testing.T) {
+	for _, name := range []string{"fetch and gc", "re-clone"} {
+		t.Run(name, func(t *testing.T) {
+			remote := newRemote(t)
+			bare := strings.TrimPrefix(remote, "file://")
+			m := batchMember(t, remote, 1, "main", nil, map[string]string{"a.txt": "a\n"})
+			state := t.TempDir()
+			mirror := makeMirror(t, state, remote)
+			r, rec := cloneRun(t, state, remote, engine.GateAuto, "", false, m)
+			dir := landCloneDir(state, r.grant)
+			landClones.hold(dir)
+			if err := r.prepareLandClone(context.Background(), dir, remote); err != nil {
+				t.Fatal(err)
+			}
+			pushToMain(t, remote, "b.txt", "b\n")
+			if name == "re-clone" {
+				if err := os.RemoveAll(mirror); err != nil {
+					t.Fatal(err)
+				}
+				git(t, "", "clone", "--quiet", "--mirror", remote, mirror)
+			} else {
+				git(t, "", "--git-dir", mirror, "fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*")
+				git(t, "", "--git-dir", mirror, "reflog", "expire", "--expire=now", "--all")
+				git(t, "", "--git-dir", mirror, "gc", "--prune=now", "--quiet")
+			}
+			git(t, dir, "fsck", "--full")
+			before := git(t, "", "--git-dir", mirror, "for-each-ref")
+			runCloneJob(context.Background(), r)
+			wantReported(t, rec, `\"pushed\":\"pushed\"`)
+			if got := git(t, "", "--git-dir", bare, "show", "main:a.txt"); got != "a\n" {
+				t.Errorf("main's a.txt = %q, want the landed a", got)
+			}
+			if got := git(t, "", "--git-dir", mirror, "for-each-ref"); got != before {
+				t.Errorf("the land moved the mirror's refs:\n%s\nwas\n%s", got, before)
+			}
+			_, _ = landClones.release(dir)
+		})
+	}
+}
+
+// TestLandWithCorruptMirrorClonesInFull: a mirror git cannot clone from
+// does not fail the landing; it clones the remote in full and lands.
+func TestLandWithCorruptMirrorClonesInFull(t *testing.T) {
+	remote := newRemote(t)
+	bare := strings.TrimPrefix(remote, "file://")
+	state := t.TempDir()
+	mirror := makeMirror(t, state, remote)
+	if err := os.WriteFile(filepath.Join(mirror, "HEAD"), []byte("garbage\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := batchMember(t, remote, 1, "main", nil, map[string]string{"a.txt": "a\n"})
+	r, rec := cloneRun(t, state, remote, engine.GateAuto, "", false, m)
+	runCloneJob(context.Background(), r)
+	wantReported(t, rec, `\"pushed\":\"pushed\"`)
+	if got := git(t, "", "--git-dir", bare, "show", "main:a.txt"); got != "a\n" {
+		t.Errorf("main's a.txt = %q, want the landed a", got)
+	}
+}

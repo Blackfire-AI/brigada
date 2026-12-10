@@ -1508,7 +1508,14 @@ func (r *jobRun) cloneLandDir(ctx context.Context, dir, repoURL string) (bool, e
 	if _, serr := os.Stat(mirror); serr == nil {
 		fromMirror = true
 		out, err = r.landGit(ctx, filepath.Dir(dir), "clone", "--quiet", "--local", "--no-checkout", mirror, dir)
-		if err == nil {
+		if err != nil {
+			// An unreadable or corrupt mirror: the remote is the
+			// source, unless the run itself was cut short.
+			if ctx.Err() == nil {
+				fromMirror = false
+				_ = os.RemoveAll(dir)
+			}
+		} else {
 			// The mirror's HEAD can dangle (the remote renamed or
 			// deleted its default branch and the pruning fetch dropped
 			// it): the clone is then unborn and cannot be detached.
