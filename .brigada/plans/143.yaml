@@ -59,6 +59,6 @@ tasks:
     effort: medium
     skills: ["docs-change"]
     closes: [344]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
