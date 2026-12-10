@@ -35,7 +35,7 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     refs: [344]
-    state: reviewing
+    state: done
     branch: "brigada/task-807-r1"
     rounds: 1
   - id: 808
@@ -46,7 +46,7 @@ tasks:
     base: "clone-removal-unlocked"
     effort: medium
     refs: [344]
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
   - id: 809
