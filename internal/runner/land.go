@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -779,8 +780,8 @@ func (r *jobRun) runLandPushPhase(ctx context.Context) {
 	// The recorded commit, exactly (§7.1): verified present, checked
 	// out, pushed.
 	if out, err := r.landGit(ctx, dir, "cat-file", "-e", grant.LandCommit+"^{commit}"); err != nil {
-		r.finishWithError(ctx, fmt.Sprintf("the recorded landing commit %s is neither on %s nor in this runner's landing clone: %v",
-			grant.LandCommit, landWaitRef(grant.LandTarget), trimCmdError(out, err)))
+		r.finishWithError(ctx, fmt.Sprintf("the recorded landing commit %s is not on the target branch %s nor on its waiting ref %s on the remote: %v",
+			grant.LandCommit, grant.LandTarget, landWaitRef(grant.LandTarget), trimCmdError(out, err)))
 		return
 	}
 	if out, err := r.landGit(ctx, dir, "checkout", "--quiet", "--force", "--detach", grant.LandCommit); err != nil {
@@ -974,15 +975,20 @@ func (r *jobRun) finishLand(ctx context.Context, rec any) {
 // directory (§7.1): one per task, and it lives as long as the job that
 // uses it — each land, land-batch or push-phase job creates it and
 // removes it when the job ends (holdLandClone), so no later job, push
-// phase or retry finds it. Never the user's own worktree.
+// phase or retry finds it. Cut from the runner's mirror when there is
+// one (prepareLandClone), with origin the real remote. Never the user's
+// own worktree.
 func landCloneDir(stateDir string, grant *api.JobGrant) string {
 	return filepath.Join(stateDir, "lands", fmt.Sprintf("task-%d", grant.TaskID))
 }
 
 // landCloneHolds is the registry of the landing clones this process's
 // running jobs hold (§7.1): a clone is removed only when no live job
-// holds it. The removal runs under the registry's lock, so a job that
-// takes a hold never clones into a directory on its way out.
+// holds it. The lock covers the decision and the rename of the
+// directory aside (removeAside) — so a job that takes a hold never
+// clones into a directory on its way out — but not the deletion, which
+// runs after the unlock, so a large clone's removal never stalls
+// another job's hold.
 type landCloneHolds struct {
 	mu   sync.Mutex
 	held map[string]int
@@ -1000,27 +1006,75 @@ func (h *landCloneHolds) hold(dir string) {
 	h.held[dir]++
 }
 
+// Seams for the tests: the rename that moves a clone aside and the
+// deletion of the renamed directory.
+var (
+	landRenameDir = os.Rename
+	landRemoveDir = removeAllWritableErr
+)
+
+// landRemovingMark separates a clone's name from the random suffix of
+// its aside name: task-<id>.removing-<random>, which still starts with
+// task- so the start sweep collects one a crash leaves.
+const landRemovingMark = ".removing-"
+
+// removeAside renames dir to a unique sibling and returns its name, ""
+// for a dir that is missing. The caller holds h.mu.
+func removeAside(dir string) (string, error) {
+	aside := fmt.Sprintf("%s%s%016x", dir, landRemovingMark, rand.Uint64())
+	if err := landRenameDir(dir, aside); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	return aside, nil
+}
+
+// removeRenamed deletes the aside dir, outside the lock.
+func removeRenamed(aside string) error {
+	if aside == "" {
+		return nil
+	}
+	return landRemoveDir(aside)
+}
+
 // release drops one job's hold on dir and removes the clone when no
-// other live job holds it; removed says whether it went.
+// other live job holds it. removed is false while another job holds it
+// (nil error) and when the rename aside fails (that error; the dir stays
+// where it was and the hold is dropped); otherwise true — with the
+// delete's error when the renamed dir could not be deleted, left for the
+// start sweep. A missing dir is true, nil.
 func (h *landCloneHolds) release(dir string) (removed bool, err error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.held[dir] > 1 {
 		h.held[dir]--
+		h.mu.Unlock()
 		return false, nil
 	}
 	delete(h.held, dir)
-	return true, removeAllWritableErr(dir)
+	aside, err := removeAside(dir)
+	h.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return true, removeRenamed(aside)
 }
 
-// removeUnheld removes dir unless a live job holds it.
+// removeUnheld removes dir unless a live job holds it, with release's
+// (removed, err) meaning.
 func (h *landCloneHolds) removeUnheld(dir string) (removed bool, err error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.held[dir] > 0 {
+		h.mu.Unlock()
 		return false, nil
 	}
-	return true, removeAllWritableErr(dir)
+	aside, err := removeAside(dir)
+	h.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return true, removeRenamed(aside)
 }
 
 // holdLandClone takes the job's hold on its landing clone, before the
@@ -1056,6 +1110,15 @@ func sweepLandClones(ctx context.Context, stateDir string, log *slog.Logger) {
 			continue
 		}
 		dir := filepath.Join(root, e.Name())
+		// An aside dir a crash left names no holder: delete it as it is.
+		if strings.Contains(e.Name(), landRemovingMark) {
+			if err := landRemoveDir(dir); err != nil {
+				log.WarnContext(ctx, "sweep a landing clone a dead runner left", "dir", dir, "err", err)
+				continue
+			}
+			swept++
+			continue
+		}
 		removed, err := landClones.removeUnheld(dir)
 		if err != nil {
 			log.WarnContext(ctx, "sweep a landing clone a dead runner left", "dir", dir, "err", err)
@@ -1077,7 +1140,10 @@ func sweepLandClones(ctx context.Context, stateDir string, log *slog.Logger) {
 // build — reach the next attempt, and no branch checked out, so the
 // fetches never move a ref under a checkout. The caller holds the
 // clone first (holdLandClone) and removes it when its job ends, so a
-// job, a push phase or a retry normally clones the target in full.
+// job, a push phase or a retry normally makes a fresh clone: cut from
+// the runner's mirror of the repo when it has one (a hardlinked local
+// clone, so the job costs about a working tree), otherwise cloned in
+// full from the remote. Either way origin is the real remote.
 func (r *jobRun) prepareLandClone(ctx context.Context, dir, repoURL string) error {
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
 		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
@@ -1086,12 +1152,20 @@ func (r *jobRun) prepareLandClone(ctx context.Context, dir, repoURL string) erro
 		// A clone cut short must not leave a half clone a job would
 		// take for a whole one.
 		_ = os.RemoveAll(dir)
-		out, err := r.landGit(ctx, filepath.Dir(dir), "clone", "--quiet", repoURL, dir)
+		fromMirror, err := r.cloneLandDir(ctx, dir, repoURL)
 		if err != nil {
-			return fmt.Errorf("clone %s: %v", redactURL(repoURL), trimCmdError(out, err))
+			_ = os.RemoveAll(dir)
+			return err
 		}
 		if out, err := r.landGit(ctx, dir, "checkout", "--quiet", "--detach"); err != nil {
+			_ = os.RemoveAll(dir)
 			return fmt.Errorf("detach the landing clone: %v", trimCmdError(out, err))
+		}
+		if fromMirror {
+			if err := r.dropClonedRefs(ctx, dir); err != nil {
+				_ = os.RemoveAll(dir)
+				return err
+			}
 		}
 	}
 	// The squash commits in this clone: a host with no identity of its
@@ -1413,4 +1487,84 @@ func (r *jobRun) landText(ctx context.Context, dir string, args ...string) (stri
 		return "", trimCmdError(out, err)
 	}
 	return string(out), nil
+}
+
+// cloneLandDir makes the landing clone at dir and reports whether it
+// was cut from the runner's mirror. With the mirror present it takes
+// the mirror's lock for the length of one `git clone --local`, which
+// hardlinks the object files (no alternates: a later fetch, gc or
+// re-clone of the mirror cannot take away objects the clone uses), then
+// points origin at the real remote. With no mirror — a runner that has
+// run no work job for this repo — it clones the remote in full; the
+// landing never creates a mirror.
+func (r *jobRun) cloneLandDir(ctx context.Context, dir, repoURL string) (bool, error) {
+	mirror := mirrorPath(r.cfg.StateDir, repoURL)
+	release, err := lockMirror(ctx, mirror)
+	if err != nil {
+		return false, err
+	}
+	fromMirror := false
+	var out []byte
+	if _, serr := os.Stat(mirror); serr == nil {
+		fromMirror = true
+		out, err = r.landGit(ctx, filepath.Dir(dir), "clone", "--quiet", "--local", "--no-checkout", mirror, dir)
+		if err != nil {
+			// An unreadable or corrupt mirror: the remote is the
+			// source, unless the run itself was cut short.
+			if ctx.Err() == nil {
+				fromMirror = false
+				_ = os.RemoveAll(dir)
+			}
+		} else {
+			// The mirror's HEAD can dangle (the remote renamed or
+			// deleted its default branch and the pruning fetch dropped
+			// it): the clone is then unborn and cannot be detached.
+			// Take the full clone from the remote instead.
+			if _, perr := r.landGit(ctx, dir, "rev-parse", "--verify", "-q", "HEAD^{commit}"); perr != nil {
+				fromMirror = false
+				_ = os.RemoveAll(dir)
+			}
+		}
+	}
+	release()
+	if !fromMirror {
+		out, err = r.landGit(ctx, filepath.Dir(dir), "clone", "--quiet", repoURL, dir)
+	}
+	if err != nil {
+		return false, fmt.Errorf("clone %s: %v", redactURL(repoURL), trimCmdError(out, err))
+	}
+	if fromMirror {
+		if out, err := r.landGit(ctx, dir, "remote", "set-url", "origin", repoURL); err != nil {
+			return false, fmt.Errorf("point the landing clone at %s: %v", redactURL(repoURL), trimCmdError(out, err))
+		}
+		// Absent is fine (exit 5): the mirror's own pushurl is not copied.
+		_, _ = r.landGit(ctx, dir, "config", "--unset-all", "remote.origin.pushurl")
+	}
+	return fromMirror, nil
+}
+
+// dropClonedRefs deletes every ref the local clone copied from the
+// mirror — its branches, tags, refs/brigada/* and remote-tracking refs —
+// from the clone (never the mirror), so every ref the landing reads is
+// one it fetched from the real remote itself, or an exact SHA. HEAD is
+// detached by now. Only the clone's own ref store is touched.
+func (r *jobRun) dropClonedRefs(ctx context.Context, dir string) error {
+	// The symbolic origin/HEAD goes first: update-ref would otherwise
+	// see it and its target as two updates of one ref.
+	_, _ = r.landGit(ctx, dir, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+	out, err := r.landGit(ctx, dir, "for-each-ref", "--format=delete %(refname)")
+	if err != nil {
+		return fmt.Errorf("list the landing clone's refs: %v", trimCmdError(out, err))
+	}
+	if strings.TrimSpace(string(out)) == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "update-ref", "--stdin")
+	cmd.Dir = dir
+	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0"), r.cfg.GitEnv...)
+	cmd.Stdin = strings.NewReader(string(out))
+	if o, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("drop the refs the landing clone copied: %v", trimCmdError(o, err))
+	}
+	return nil
 }

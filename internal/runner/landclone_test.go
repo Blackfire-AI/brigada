@@ -2,11 +2,13 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -379,4 +381,203 @@ func TestRunnerStartSweepsStaleLandClones(t *testing.T) {
 		_, err := os.Stat(own)
 		return os.IsNotExist(err)
 	})
+}
+
+// withLandSeams swaps the rename and delete seams for one test.
+func withLandSeams(t *testing.T, rename func(a, b string) error, remove func(string) error) {
+	t.Helper()
+	or, od := landRenameDir, landRemoveDir
+	if rename != nil {
+		landRenameDir = rename
+	}
+	if remove != nil {
+		landRemoveDir = remove
+	}
+	t.Cleanup(func() { landRenameDir, landRemoveDir = or, od })
+}
+
+func mkClone(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLandCloneRemovalDoesNotBlockOtherHolds proves the lock is dropped
+// before the delete: while one release's delete is stuck, a hold and a
+// release on another dir return, and the stuck dir was already renamed
+// aside to a task-*.removing-* sibling.
+func TestLandCloneRemovalDoesNotBlockOtherHolds(t *testing.T) {
+	lands := filepath.Join(t.TempDir(), "lands")
+	a, b := filepath.Join(lands, "task-1"), filepath.Join(lands, "task-2")
+	mkClone(t, a)
+	mkClone(t, b)
+	started, unblock := make(chan string), make(chan struct{})
+	withLandSeams(t, nil, func(p string) error {
+		if strings.Contains(p, "task-1") {
+			started <- p
+			<-unblock
+		}
+		return removeAllWritableErr(p)
+	})
+	landClones.hold(a)
+	done := make(chan struct{})
+	go func() { landClones.release(a); close(done) }()
+	aside := <-started
+	if _, err := os.Stat(a); !os.IsNotExist(err) {
+		t.Errorf("the clone was not renamed aside before the delete (stat: %v)", err)
+	}
+	if filepath.Dir(aside) != lands || !strings.HasPrefix(filepath.Base(aside), "task-1.removing-") {
+		t.Errorf("aside name = %s", aside)
+	}
+	ok := make(chan struct{})
+	go func() {
+		landClones.hold(b)
+		landClones.release(b)
+		close(ok)
+	}()
+	select {
+	case <-ok:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a hold on another dir blocked behind a removal in progress")
+	}
+	close(unblock)
+	<-done
+	if _, err := os.Stat(aside); !os.IsNotExist(err) {
+		t.Errorf("the aside dir survived (stat: %v)", err)
+	}
+}
+
+// TestLandCloneHoldDuringReleaseKeepsFreshClone proves a hold taken on
+// the same dir while a release's delete runs clones into a fresh dir
+// that the delete never touches.
+func TestLandCloneHoldDuringReleaseKeepsFreshClone(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "lands", "task-5")
+	mkClone(t, dir)
+	started, unblock := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	withLandSeams(t, nil, func(p string) error {
+		once.Do(func() { close(started); <-unblock })
+		return removeAllWritableErr(p)
+	})
+	landClones.hold(dir)
+	done := make(chan struct{})
+	go func() { landClones.release(dir); close(done) }()
+	<-started
+	landClones.hold(dir)
+	mkClone(t, dir) // the new holder's fresh clone
+	close(unblock)
+	<-done
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		t.Fatalf("the fresh clone was removed by the earlier release: %v", err)
+	}
+	landClones.mu.Lock()
+	n := landClones.held[dir]
+	landClones.mu.Unlock()
+	if n != 1 {
+		t.Errorf("holds = %d, want 1", n)
+	}
+	landClones.release(dir)
+}
+
+// TestLandCloneRemovalContract pins (removed, err): held by another job
+// false,nil; removed true,nil; missing dir true,nil; delete fails after
+// the rename true,err with the aside dir left for the sweep; rename
+// fails false,err with the dir where it was.
+func TestLandCloneRemovalContract(t *testing.T) {
+	lands := filepath.Join(t.TempDir(), "lands")
+	dir := filepath.Join(lands, "task-9")
+
+	mkClone(t, dir)
+	landClones.hold(dir)
+	landClones.hold(dir)
+	if rm, err := landClones.release(dir); rm || err != nil {
+		t.Errorf("release while held = %v, %v; want false, nil", rm, err)
+	}
+	if rm, err := landClones.removeUnheld(dir); rm || err != nil {
+		t.Errorf("removeUnheld while held = %v, %v; want false, nil", rm, err)
+	}
+	if rm, err := landClones.release(dir); !rm || err != nil {
+		t.Errorf("last release = %v, %v; want true, nil", rm, err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("clone survived (stat: %v)", err)
+	}
+	if rm, err := landClones.removeUnheld(dir); !rm || err != nil {
+		t.Errorf("missing dir removeUnheld = %v, %v; want true, nil", rm, err)
+	}
+
+	// Delete fails after the rename.
+	for _, viaRelease := range []bool{true, false} {
+		mkClone(t, dir)
+		boom := errors.New("delete boom")
+		withLandSeams(t, nil, func(string) error { return boom })
+		var rm bool
+		var err error
+		if viaRelease {
+			landClones.hold(dir)
+			rm, err = landClones.release(dir)
+		} else {
+			rm, err = landClones.removeUnheld(dir)
+		}
+		if !rm || !errors.Is(err, boom) {
+			t.Errorf("delete failure (release=%v) = %v, %v; want true, boom", viaRelease, rm, err)
+		}
+		left, _ := filepath.Glob(dir + ".removing-*")
+		if len(left) != 1 {
+			t.Fatalf("leftover aside dirs = %v, want one", left)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("the original dir is still there (stat: %v)", err)
+		}
+		if err := os.RemoveAll(left[0]); err != nil {
+			t.Fatal(err)
+		}
+		landRenameDir, landRemoveDir = os.Rename, removeAllWritableErr
+	}
+
+	// Rename fails.
+	for _, viaRelease := range []bool{true, false} {
+		mkClone(t, dir)
+		boom := errors.New("rename boom")
+		withLandSeams(t, func(a, b string) error { return boom }, nil)
+		var rm bool
+		var err error
+		if viaRelease {
+			landClones.hold(dir)
+			rm, err = landClones.release(dir)
+		} else {
+			rm, err = landClones.removeUnheld(dir)
+		}
+		if rm || !errors.Is(err, boom) {
+			t.Errorf("rename failure (release=%v) = %v, %v; want false, boom", viaRelease, rm, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+			t.Errorf("the dir moved or went despite the failed rename: %v", err)
+		}
+		landRenameDir = os.Rename
+		os.RemoveAll(dir)
+	}
+}
+
+// TestSweepLandClonesRemovesAsideDirs proves the sweep collects a
+// task-<id>.removing-* dir a crash left, and still keeps a held exact dir.
+func TestSweepLandClonesRemovesAsideDirs(t *testing.T) {
+	state := t.TempDir()
+	lands := filepath.Join(state, "lands")
+	for _, d := range []string{"task-4.removing-00ab", "task-6", "task-6.removing-ff"} {
+		mkClone(t, filepath.Join(lands, d))
+	}
+	held := filepath.Join(lands, "task-6")
+	landClones.hold(held)
+	defer landClones.release(held)
+	sweepLandClones(context.Background(), state, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	for _, gone := range []string{"task-4.removing-00ab", "task-6.removing-ff"} {
+		if _, err := os.Stat(filepath.Join(lands, gone)); !os.IsNotExist(err) {
+			t.Errorf("%s survived the sweep (stat: %v)", gone, err)
+		}
+	}
+	if _, err := os.Stat(held); err != nil {
+		t.Errorf("the held dir was removed: %v", err)
+	}
 }
