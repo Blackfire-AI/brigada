@@ -5,9 +5,9 @@
 plan: 143
 title: "Landing clone cut from the runner's mirror (#344)"
 repo: "github.com/Blackfire-AI/brigada"
-state: needs_foreman
+state: reviewing
 created: 2026-12-10T13:58:58.975437925Z
-updated: 2026-12-10T14:00:07.670076518Z
+updated: 2026-12-10T14:01:15.735849294Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -48,6 +48,19 @@ tasks:
     tier: heavy
     effort: medium
     skills: ["bugfix"]
+    refs: [344]
+    state: pending
+    branch: ""
+    rounds: 0
+  - id: 809
+    name: "mirror-cut-concurrency-docs"
+    title: "Mirror-cut landing clone: concurrency test and docs"
+    class: "implement"
+    deps: ["mirror-cut-clone"]
+    base: "mirror-cut-clone"
+    continue: "mirror-cut-clone"
+    effort: medium
+    skills: ["docs-change"]
     closes: [344]
     state: pending
     branch: ""
