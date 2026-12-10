@@ -5,9 +5,9 @@
 plan: 140
 title: "Fix landing-clone test probe on macOS (#342)"
 repo: "github.com/Blackfire-AI/brigada"
-state: reviewing
+state: active
 created: 2026-12-10T11:55:48.254453068Z
-updated: 2026-12-10T11:55:48.254453068Z
+updated: 2026-12-10T11:56:25.786514573Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -36,6 +36,6 @@ tasks:
     effort: low
     skills: ["bugfix"]
     refs: [342]
-    state: pending
+    state: ready
     branch: ""
     rounds: 0
