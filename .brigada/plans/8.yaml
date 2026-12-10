@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 8
-title: "Fix #249: plan review renders cancelled tasks as live"
+title: "1.0 docs and review robustness: drop Alpha, CHANGELOG, product brief v3, review-retry fallback (#21, #23, #8, #33)"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-11-26T20:42:36.058715453Z
-updated: 2026-11-26T22:09:09.422051249Z
+state: active
+created: 2026-10-20T08:01:57.940787Z
+updated: 2026-12-10T09:39:14.343991Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,18 +19,72 @@ updated: 2026-11-26T22:09:09.422051249Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 15
-    name: "t249"
-    title: "Carry task state into the plan-review input (Closes #249)"
+  - id: 30
+    name: "review-fallback"
+    title: "Review retry falls back to the excluded reviewer when no other is available (#33)"
     class: "implement"
     deps: []
     base: ""
     effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["bugfix"]
     state: done
-    branch: "brigada/task-15"
+    branch: "brigada/task-30"
+    rounds: 0
+  - id: 31
+    name: "alpha"
+    title: "Drop the Alpha label for 1.0 (#21)"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: light
+    effort: low
+    state: done
+    branch: "brigada/task-31"
+    rounds: 0
+  - id: 32
+    name: "changelog"
+    title: "CHANGELOG.md with the 1.0.0 entry (#23)"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: light
+    effort: medium
+    state: done
+    branch: "brigada/task-32"
+    rounds: 0
+  - id: 33
+    name: "brief"
+    title: "Product brief v3 (#8)"
+    class: "implement"
+    deps: []
+    base: ""
+    effort: medium
+    state: done
+    branch: "brigada/task-33"
+    rounds: 0
+  - id: 34
+    name: "restart-cap"
+    title: "Default restart cap 3, and round caps in the config file"
+    class: "implement"
+    deps: []
+    base: ""
+    effort: medium
+    state: done
+    branch: "brigada/task-34"
+    rounds: 1
+  - id: 35
+    name: "task-caps"
+    title: "Per-task round caps in plan_create and plan_amend"
+    class: "implement"
+    deps: []
+    base: ""
+    effort: medium
+    state: done
+    branch: "brigada/task-35"
     rounds: 0
