@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 12
-title: "Fix #161: probe the push path at init and brigada doctor"
+title: "Fewer headless foreman wakes while an interactive session is active"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-11-26T20:46:37.083219715Z
-updated: 2026-11-27T20:51:57.122979271Z
+state: active
+created: 2026-10-20T12:18:12.362113Z
+updated: 2026-12-10T09:39:14.343991Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -21,69 +21,18 @@ updated: 2026-11-27T20:51:57.122979271Z
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
 # skills name the project's skills the task carries, in order (§5.10);
 # tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
 # wait_landed holds a dependent pending until its implement deps have
-# actually landed on the target, not merely been done (§6.1).
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 24
-    name: "t161"
-    title: "Init push probe + brigada doctor (Closes #161)"
+  - id: 47
+    name: "quiet-wakes"
+    title: "Hold headless foreman wakes while the interactive foreman was recently active"
     class: "implement"
     deps: []
     base: ""
-    effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["cli-flag"]
-    state: cancelled
-    branch: ""
-    rounds: 0
-  - id: 41
-    name: "probe-161"
-    title: "Init push probe with diagnosis and the restated no-push invariant (Refs #161)"
-    class: "implement"
-    deps: []
-    base: ""
-    tier: heavy
-    effort: medium
-    skills: ["surface-parity"]
-    state: cancelled
-    branch: ""
-    rounds: 0
-  - id: 42
-    name: "doctor-161"
-    title: "brigada doctor: the same probe on demand (Closes #161)"
-    class: "implement"
-    deps: ["probe-161v2"]
-    base: "probe-161v2"
-    continue: "probe-161v2"
-    effort: medium
-    skills: ["cli-flag", "surface-parity"]
+    effort: high
     state: done
-    branch: "brigada/task-42-r2"
-    rounds: 1
-  - id: 43
-    name: "changelog-161"
-    title: "CHANGELOG entry for the push probe and doctor (#161)"
-    class: "implement"
-    deps: ["doctor-161"]
-    base: "doctor-161"
-    tier: light
-    effort: low
-    caps: {restart: 10}
-    skills: ["docs-change"]
-    state: done
-    branch: "brigada/task-43-r6"
-    rounds: 0
-  - id: 55
-    name: "probe-161v2"
-    title: "Init push probe with diagnosis and the restated no-push invariant (Refs #161)"
-    class: "implement"
-    deps: []
-    base: ""
-    tier: heavy
-    effort: medium
-    caps: {restart: 10}
-    skills: ["surface-parity"]
-    state: done
-    branch: "brigada/task-55-r10"
+    branch: "brigada/task-47"
     rounds: 0
