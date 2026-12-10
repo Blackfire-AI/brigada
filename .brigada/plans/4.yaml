@@ -75,6 +75,6 @@ tasks:
     base: ""
     tier: light
     effort: medium
-    state: done
+    state: retired
     branch: "brigada/task-29-r1"
     rounds: 0
