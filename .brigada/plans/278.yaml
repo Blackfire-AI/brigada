@@ -5,9 +5,9 @@
 plan: 278
 title: "#342 Runner removes per-task landing clones once the task can no longer land"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: done
 created: 2026-12-10T10:12:25.963497Z
-updated: 2026-12-10T10:16:31.297354Z
+updated: 2026-12-10T10:41:44.213236Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -35,7 +35,7 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     refs: [342]
-    state: reviewing
+    state: retired
     branch: "brigada/task-1237-r1"
     rounds: 1
   - id: 1238
@@ -50,6 +50,6 @@ tasks:
     review_tier: heavy
     skills: ["bugfix"]
     closes: [342]
-    state: pending
+    state: retired
     branch: ""
     rounds: 0
