@@ -36,6 +36,6 @@ tasks:
     effort: low
     skills: ["bugfix"]
     refs: [342]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-795"
     rounds: 0
