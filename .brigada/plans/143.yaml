@@ -5,9 +5,9 @@
 plan: 143
 title: "Landing clone cut from the runner's mirror (#344)"
 repo: "github.com/Blackfire-AI/brigada"
-state: needs_foreman
+state: reviewing
 created: 2026-12-10T13:58:58.975437925Z
-updated: 2026-12-10T14:12:59.85044189Z
+updated: 2026-12-10T14:13:32.522045113Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -45,7 +45,6 @@ tasks:
     class: "implement"
     deps: ["clone-removal-unlocked"]
     base: "clone-removal-unlocked"
-    tier: heavy
     effort: medium
     refs: [344]
     state: pending
