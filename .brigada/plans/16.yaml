@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 16
-title: "Fix #53: redirect a running task without cancelling its dependents"
+title: "One foreman, one memory: attach is the door; retire mode A (interactive hold, quiet window, init wiring)"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-11-26T20:46:37.185268399Z
-updated: 2026-11-27T19:30:44.511270658Z
+state: active
+created: 2026-10-20T15:04:59.234039Z
+updated: 2026-12-10T09:39:14.343991Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,72 +19,62 @@ updated: 2026-11-27T19:30:44.511270658Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 29
-    name: "t53"
-    title: "Note-to-next-job and stop_running restart (Closes #53)"
+  - id: 52
+    name: "attach-home"
+    title: "Attach and headless foreman turns run in the foreman checkout with the user's own harness config"
     class: "implement"
     deps: []
     base: ""
-    effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["schema-migration"]
+    effort: high
     state: cancelled
-    branch: ""
+    branch: "brigada/task-52"
     rounds: 0
-  - id: 36
-    name: "note-to-next-job"
-    title: "Note-to-next-job: tasks.note via plan_amend, delivered to the next job (Refs #53)"
+  - id: 53
+    name: "drop-mode-a-core"
+    title: "Retire mode A in engine, API, MCP bridge and CLI: interactive hold, quiet window, decision_note, hold command"
     class: "implement"
     deps: []
     base: ""
-    effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["schema-migration", "surface-parity"]
-    state: cancelled
-    branch: ""
-    rounds: 0
-  - id: 37
-    name: "stop-running-restart"
-    title: "stop_running restart: stop keeping the branch, fresh attempt seeded from it (Closes #53)"
-    class: "implement"
-    deps: ["note-delivery"]
-    base: "note-delivery"
-    continue: "note-delivery"
     tier: heavy
     effort: medium
-    review_tier: standard
-    review_effort: medium
-    caps: {restart: 10}
-    skills: ["schema-migration", "surface-parity"]
     state: done
-    branch: "brigada/task-37-r6"
+    branch: "brigada/task-53-r3"
     rounds: 0
-  - id: 38
-    name: "changelog-53"
-    title: "CHANGELOG entry for the #53 redirect work"
-    class: "implement"
-    deps: ["stop-running-restart"]
-    base: "stop-running-restart"
-    tier: light
-    effort: low
-    skills: ["docs-change"]
-    state: done
-    branch: "brigada/task-38-r3"
-    rounds: 0
-  - id: 49
-    name: "note-delivery"
-    title: "Note-to-next-job: tasks.note via plan_amend, delivered to the next job (Refs #53)"
+  - id: 54
+    name: "drop-mode-a-init"
+    title: "brigada init writes no harness wiring: no router block, foreman.md, .mcp.json bridge, hook or Codex table; remove this repo's own wiring"
     class: "implement"
     deps: []
     base: ""
     effort: medium
-    review_tier: standard
-    caps: {restart: 9}
-    skills: ["schema-migration", "surface-parity"]
+    state: retired
+    branch: "brigada/task-54-r1"
+    rounds: 0
+  - id: 55
+    name: "docs-one-foreman"
+    title: "Docs: attach is the interactive foreman; mode A retired with its reasons"
+    class: "implement"
+    deps: ["drop-mode-a-core", "drop-mode-a-init"]
+    base: "drop-mode-a-init"
+    effort: medium
+    state: retired
+    branch: "brigada/task-55"
+    rounds: 0
+  - id: 58
+    name: "hold-noop"
+    title: "Keep `brigada hold yield` and `hold confirm` as do-nothing commands for old hooks"
+    class: "implement"
+    deps: ["drop-mode-a-core"]
+    base: "drop-mode-a-core"
+    tier: light
+    effort: low
     state: done
-    branch: "brigada/task-49-r9"
-    rounds: 1
+    branch: "brigada/task-58"
+    rounds: 0
