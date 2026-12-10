@@ -35,7 +35,7 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     refs: [344]
-    state: running
+    state: reviewing
     branch: "brigada/task-807-r1"
     rounds: 1
   - id: 808
