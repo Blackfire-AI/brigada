@@ -72,9 +72,13 @@ func wantReported(t *testing.T, rec *bodyRecorder, want string) {
 }
 
 // cloneProbe is a check that proves the job ran in the task's landing
-// clone: it passes only when its working directory is that clone.
+// clone: it passes only when its working directory is that clone. Both
+// sides are resolved to physical paths, because a textual one does not
+// compare equal across a symlink: a temp state directory sits under
+// /var/folders on macOS, a symlink to /private/var/folders, and the
+// shell's working directory is the physical path.
 func cloneProbe(stateDir string, task int64) string {
-	return `test "$PWD" = '` + landCloneDir(stateDir, &api.JobGrant{TaskID: task}) + `'`
+	return `test "$(pwd -P)" = "$(cd '` + landCloneDir(stateDir, &api.JobGrant{TaskID: task}) + `' && pwd -P)"`
 }
 
 // TestLandJobRemovesItsCloneWhenItEnds (§7.1): a land job — single or a
