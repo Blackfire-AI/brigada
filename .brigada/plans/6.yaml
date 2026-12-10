@@ -5,9 +5,9 @@
 plan: 6
 title: "Unblock reviews and quota handling: Codex reset time, long-cooling tier fallback, opencode permission exits"
 repo: "github.com/Blackfire-AI/brigada"
-state: active
+state: done
 created: 2026-10-19T22:53:38.233855Z
-updated: 2026-12-10T09:39:14.343991Z
+updated: 2026-12-10T10:08:10.913779Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -33,7 +33,7 @@ tasks:
     deps: []
     base: ""
     effort: medium
-    state: done
+    state: retired
     branch: "brigada/task-22"
     rounds: 0
   - id: 23
@@ -43,7 +43,7 @@ tasks:
     deps: []
     base: ""
     effort: high
-    state: done
+    state: retired
     branch: "brigada/task-23"
     rounds: 1
   - id: 24
@@ -53,6 +53,6 @@ tasks:
     deps: []
     base: ""
     effort: medium
-    state: done
+    state: retired
     branch: "brigada/task-24"
     rounds: 0
