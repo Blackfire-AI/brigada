@@ -37,6 +37,6 @@ tasks:
     review_tier: standard
     skills: ["bugfix"]
     closes: [342]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-786"
     rounds: 0
