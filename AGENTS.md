@@ -78,7 +78,7 @@ A commit that completes a GitHub issue ends its body with a line of its own, `Cl
 
 Every change is reviewed by another model: one from a different family than its author's when one is available (`review.family=prefer`), else another agent of the author's family, or the author's own agent in a fresh session. `brigada review --branch <branch>`.
 
-A design change starts with an issue, then amends `docs/design/` or `docs/product.md` on a branch, is reviewed as above and goes to main in a pull request before any implementation is asked for.
+A design change starts with an issue, then amends `docs/design/` or `docs/product.md` on a branch, is reviewed as above and goes to main in a pull request before any implementation is asked for. A bug or a small feature needs only an issue number or a one-paragraph statement.
 
 ## Bug severity
 
@@ -99,7 +99,7 @@ Do not tag while an open bug blocks the release (Bug severity, above): `gh issue
 
 ## Handing work to the foreman
 
-A coding session outside brigada that hands work to the foreman, or follows it, uses the brigada-operator skill (`skills/brigada-operator/SKILL.md`), whatever its agent CLI. This project lands through the `brigada/landed` staging branch, and `.brigada/after-land.sh` opens the pull request to main.
+A coding session outside brigada that hands work to the foreman, or follows it, uses the brigada-operator skill (`skills/brigada-operator/SKILL.md`), whatever its agent CLI. This project lands through the `brigada/landed` staging branch, and `.brigada/after-land.sh` opens or refreshes the pull request to main.
 
 ## Public repository
 
