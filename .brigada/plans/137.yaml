@@ -37,6 +37,6 @@ tasks:
     review_tier: standard
     skills: ["bugfix"]
     closes: [342]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
