@@ -35,8 +35,8 @@ tasks:
     effort: medium
     skills: ["bugfix"]
     refs: [344]
-    state: running
-    branch: ""
+    state: reviewing
+    branch: "brigada/task-807-r1"
     rounds: 0
   - id: 808
     name: "mirror-cut-clone"
