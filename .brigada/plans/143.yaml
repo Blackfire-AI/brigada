@@ -46,7 +46,7 @@ tasks:
     base: "clone-removal-unlocked"
     effort: medium
     refs: [344]
-    state: running
+    state: reviewing
     branch: "brigada/task-808"
     rounds: 1
   - id: 809
