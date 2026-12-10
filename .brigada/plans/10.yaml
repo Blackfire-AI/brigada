@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 10
-title: "Fix #264: quota-scope cooling for multi-provider opencode"
+title: "Experimental DeepSeek Harness (dsh) adapter: worker and reviewer (#37)"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-11-26T20:42:36.102423361Z
-updated: 2026-11-27T14:37:52.560265041Z
+state: active
+created: 2026-10-20T08:49:34.581969Z
+updated: 2026-12-10T09:39:14.343991Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,45 +19,41 @@ updated: 2026-11-27T14:37:52.560265041Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 17
-    name: "scope-identity"
-    title: "Quota-scope identity: agent key, advert, migration and inherited-cooling reset (Refs #264)"
+  - id: 38
+    name: "dsh-adapter"
+    title: "dsh adapter: headless work, fix and review runs (#37)"
     class: "implement"
     deps: []
     base: ""
-    tier: heavy
-    effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["schema-migration", "bugfix"]
+    effort: high
     state: done
-    branch: "brigada/task-17-r3"
+    branch: "brigada/task-38-r2"
     rounds: 0
-  - id: 18
-    name: "scope-cooling"
-    title: "coolUntilTx groups by quota scope; cooling events and renderers name it (Closes #264)"
+  - id: 39
+    name: "dsh-init"
+    title: "brigada init offers dsh agents (#37)"
     class: "implement"
-    deps: ["scope-identity"]
-    base: "scope-identity"
-    continue: "scope-identity"
+    deps: ["dsh-adapter"]
+    base: "dsh-adapter"
     effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["bugfix", "surface-parity"]
-    state: done
-    branch: "brigada/task-18"
+    state: cancelled
+    branch: ""
     rounds: 0
-  - id: 34
-    name: "changelog-264"
-    title: "CHANGELOG entry for quota-scope cooling (#264)"
+  - id: 46
+    name: "dsh-init-2"
+    title: "brigada init offers dsh agents (#37), finish from task 39"
     class: "implement"
-    deps: ["scope-cooling"]
-    base: "scope-cooling"
-    tier: light
-    effort: low
-    skills: ["docs-change"]
+    deps: []
+    base: ""
+    effort: medium
     state: done
-    branch: "brigada/task-34-r1"
-    rounds: 1
+    branch: "brigada/task-46-r1"
+    rounds: 0
+    extra_repos: [["prior", "github.com/Blackfire-AI/brigada", "brigada/task-39"]]
