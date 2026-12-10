@@ -36,7 +36,7 @@ tasks:
     effort: low
     skills: ["bugfix"]
     refs: [344]
-    state: ready
+    state: running
     branch: ""
     rounds: 0
   - id: 808
