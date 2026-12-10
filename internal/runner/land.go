@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -192,6 +195,9 @@ func (r *jobRun) runLandSquashPhase(ctx context.Context) {
 		return
 	}
 	dir := landCloneDir(r.cfg.StateDir, grant)
+	// The clone lives as long as this job (§7.1): held before it is
+	// made, removed after everything that runs in it.
+	defer r.holdLandClone(ctx, dir)()
 	if err := r.prepareLandClone(ctx, dir, grant.RepoURL); err != nil {
 		r.finishWithError(ctx, err.Error())
 		return
@@ -740,7 +746,7 @@ func (r *jobRun) landCheckReuse(ctx context.Context, dir, approvedHead string, c
 // landing (§7.1): the push gate was released, and the runner pushes
 // the recorded commit — no new squash — then runs after_land. The
 // commit waits on the remote's waiting ref (landWaitRef), so whichever
-// runner leases the phase fetches it there, its own clone fresh or not;
+// runner leases the phase fetches it there into the fresh clone it makes;
 // a commit found on neither is reported, never re-made. The waiting
 // landings form one stack, so pushing a later one pushes the earlier
 // ones with it: a commit the target already holds is pushed already.
@@ -755,6 +761,9 @@ func (r *jobRun) runLandPushPhase(ctx context.Context) {
 		return
 	}
 	dir := landCloneDir(r.cfg.StateDir, grant)
+	// The clone lives as long as this job (§7.1): held before it is
+	// made, removed after everything that runs in it.
+	defer r.holdLandClone(ctx, dir)()
 	if err := r.prepareLandClone(ctx, dir, grant.RepoURL); err != nil {
 		r.finishWithError(ctx, err.Error())
 		return
@@ -962,24 +971,120 @@ func (r *jobRun) finishLand(ctx context.Context, rec any) {
 }
 
 // landCloneDir names the task's landing clone under the runner's state
-// directory (§7.1): one per task, created by its landing and reused by
-// its push phase and any retry. Never the user's own worktree.
+// directory (§7.1): one per task, and it lives as long as the job that
+// uses it — each land, land-batch or push-phase job creates it and
+// removes it when the job ends (holdLandClone), so no later job, push
+// phase or retry finds it. Never the user's own worktree.
 func landCloneDir(stateDir string, grant *api.JobGrant) string {
 	return filepath.Join(stateDir, "lands", fmt.Sprintf("task-%d", grant.TaskID))
 }
 
-// prepareLandClone creates or reuses the task's landing clone (§7.1)
-// and leaves it clean and detached: a hard reset and a clean, so no
+// landCloneHolds is the registry of the landing clones this process's
+// running jobs hold (§7.1): a clone is removed only when no live job
+// holds it. The removal runs under the registry's lock, so a job that
+// takes a hold never clones into a directory on its way out.
+type landCloneHolds struct {
+	mu   sync.Mutex
+	held map[string]int
+}
+
+// landClones is the process's registry, keyed by the clone's path: the
+// state directory is one runner's own (lockStateDir), so a path names
+// one runner's clone.
+var landClones = &landCloneHolds{held: map[string]int{}}
+
+// hold records one more live job on dir.
+func (h *landCloneHolds) hold(dir string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.held[dir]++
+}
+
+// release drops one job's hold on dir and removes the clone when no
+// other live job holds it; removed says whether it went.
+func (h *landCloneHolds) release(dir string) (removed bool, err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.held[dir] > 1 {
+		h.held[dir]--
+		return false, nil
+	}
+	delete(h.held, dir)
+	return true, removeAllWritableErr(dir)
+}
+
+// removeUnheld removes dir unless a live job holds it.
+func (h *landCloneHolds) removeUnheld(dir string) (removed bool, err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.held[dir] > 0 {
+		return false, nil
+	}
+	return true, removeAllWritableErr(dir)
+}
+
+// holdLandClone takes the job's hold on its landing clone, before the
+// clone is prepared, and returns the job's end: the hold released and
+// the clone removed, whatever the job's outcome, unless another live
+// job still holds it (§7.1). A removal that fails is logged and is
+// never the job's failure; the runner's next start sweeps what is left.
+func (r *jobRun) holdLandClone(ctx context.Context, dir string) func() {
+	landClones.hold(dir)
+	return func() {
+		if _, err := landClones.release(dir); err != nil {
+			r.cfg.Log.WarnContext(ctx, "remove the landing clone", "job_id", r.grant.JobID, "dir", dir, "err", err)
+		}
+	}
+}
+
+// sweepLandClones removes the task landing clones a dead runner left
+// under the state directory (§7.1): every lands/task-* directory no
+// live job holds. The sync clones beside them (lands/sync-*) and any
+// other name stay.
+func sweepLandClones(ctx context.Context, stateDir string, log *slog.Logger) {
+	root := filepath.Join(stateDir, "lands")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			log.WarnContext(ctx, "sweep the landing clones a dead runner left", "dir", root, "err", err)
+		}
+		return
+	}
+	swept := 0
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "task-") {
+			continue
+		}
+		dir := filepath.Join(root, e.Name())
+		removed, err := landClones.removeUnheld(dir)
+		if err != nil {
+			log.WarnContext(ctx, "sweep a landing clone a dead runner left", "dir", dir, "err", err)
+			continue
+		}
+		if removed {
+			swept++
+		}
+	}
+	if swept > 0 {
+		log.InfoContext(ctx, "swept the landing clones a dead runner left", "removed", swept)
+	}
+}
+
+// prepareLandClone creates the task's landing clone (§7.1) — or, when
+// another live job of this runner holds it, takes it as it stands — and
+// leaves it clean and detached: a hard reset and a clean, so no
 // attempt's leftovers — conflict markers, staged files, a check's
-// build — reach the next job, and no branch checked out, so the
-// fetches never move a ref under a checkout.
+// build — reach the next attempt, and no branch checked out, so the
+// fetches never move a ref under a checkout. The caller holds the
+// clone first (holdLandClone) and removes it when its job ends, so a
+// job, a push phase or a retry normally clones the target in full.
 func (r *jobRun) prepareLandClone(ctx context.Context, dir, repoURL string) error {
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
 		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 			return fmt.Errorf("create the landing clones directory: %w", err)
 		}
-		// A clone cut short must not leave a half clone the next job
-		// would treat as reused.
+		// A clone cut short must not leave a half clone a job would
+		// take for a whole one.
 		_ = os.RemoveAll(dir)
 		out, err := r.landGit(ctx, filepath.Dir(dir), "clone", "--quiet", repoURL, dir)
 		if err != nil {

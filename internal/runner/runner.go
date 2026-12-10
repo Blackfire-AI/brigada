@@ -421,6 +421,9 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	// Likewise the jobs' private setup cache copies (§5.7).
 	removeAllWritable(setupJobsRoot(cfg.StateDir))
+	// And the task landing clones (§7.1): each lives as long as its job,
+	// so one found now is a dead runner's. The sync clones stay.
+	sweepLandClones(ctx, cfg.StateDir, cfg.Log)
 	client := api.NewClient(cfg.Socket, cfg.Token)
 	registered := false
 	backoff := cfg.BackoffMin

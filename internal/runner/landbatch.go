@@ -177,6 +177,9 @@ func (r *jobRun) runLandBatch(ctx context.Context) {
 		}
 	}
 	dir := landCloneDir(r.cfg.StateDir, grant)
+	// The clone lives as long as this job (§7.1): held before it is
+	// made, removed after everything that runs in it.
+	defer r.holdLandClone(ctx, dir)()
 	if err := r.prepareLandClone(ctx, dir, grant.RepoURL); err != nil {
 		r.finishWithError(ctx, err.Error())
 		return
