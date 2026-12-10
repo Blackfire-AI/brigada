@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 2
-title: "Fix #260: opencode adapter effort as #variant model suffix"
+title: "#26 Mode A: the session in the repo is the foreman after brigada init"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-11-26T16:40:06.252574689Z
-updated: 2026-11-26T17:06:41.564772376Z
+state: active
+created: 2026-10-19T15:23:19.367636Z
+updated: 2026-12-10T09:39:14.343991Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,18 +19,79 @@ updated: 2026-11-26T17:06:41.564772376Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 6
-    name: "variant-fix"
-    title: "opencode adapter: effort as #variant model suffix (Closes #260)"
+  - id: 5
+    name: "router"
+    title: "Router block in AGENTS.md, rules in .brigada/foreman.md, retire the skill (#26 items 1, 2, 4)"
     class: "implement"
     deps: []
     base: ""
-    effort: medium
-    review_tier: light
-    caps: {review_rounds: 2}
-    skills: ["bugfix"]
+    tier: heavy
     state: cancelled
+    branch: "brigada/task-5-r1"
+    rounds: 2
+  - id: 6
+    name: "codex"
+    title: "Codex parity: foreman bridge in Codex project config (#26 item 3)"
+    class: "implement"
+    deps: ["router-4"]
+    base: "router-4"
+    state: done
     branch: "brigada/task-6"
     rounds: 0
+  - id: 7
+    name: "docs"
+    title: "Docs for mode A wiring (#26 item 5)"
+    class: "implement"
+    deps: ["codex"]
+    base: "codex"
+    state: done
+    branch: "brigada/task-7"
+    rounds: 0
+  - id: 8
+    name: "release-check"
+    title: "Scripted release check for mode A (#26 tests)"
+    class: "implement"
+    deps: ["codex"]
+    base: "codex"
+    state: done
+    branch: "brigada/task-8-r2"
+    rounds: 0
+  - id: 12
+    name: "router-2"
+    title: "Router block in AGENTS.md, rules in .brigada/foreman.md, retire the skill (#26 items 1, 2, 4), always-import design"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: heavy
+    state: cancelled
+    branch: "brigada/task-12"
+    rounds: 2
+  - id: 13
+    name: "router-3"
+    title: "Router block in AGENTS.md, rules in .brigada/foreman.md, retire the skill (#26 items 1, 2, 4), finish from task 12"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: heavy
+    state: cancelled
+    branch: ""
+    rounds: 0
+    extra_repos: [["prior", "github.com/Blackfire-AI/brigada", "brigada/task-12"]]
+  - id: 14
+    name: "router-4"
+    title: "Router block in AGENTS.md, rules in .brigada/foreman.md, retire the skill (#26 items 1, 2, 4), finish from task 12"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: heavy
+    state: done
+    branch: "brigada/task-14"
+    rounds: 0
+    extra_repos: [["prior", "github.com/Blackfire-AI/brigada", "7bb722ae55919880567e2dbd770fb2253509a76e"]]
