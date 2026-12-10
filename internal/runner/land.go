@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -779,8 +780,8 @@ func (r *jobRun) runLandPushPhase(ctx context.Context) {
 	// The recorded commit, exactly (§7.1): verified present, checked
 	// out, pushed.
 	if out, err := r.landGit(ctx, dir, "cat-file", "-e", grant.LandCommit+"^{commit}"); err != nil {
-		r.finishWithError(ctx, fmt.Sprintf("the recorded landing commit %s is neither on %s nor in this runner's landing clone: %v",
-			grant.LandCommit, landWaitRef(grant.LandTarget), trimCmdError(out, err)))
+		r.finishWithError(ctx, fmt.Sprintf("the recorded landing commit %s is not on the target branch %s nor on its waiting ref %s on the remote: %v",
+			grant.LandCommit, grant.LandTarget, landWaitRef(grant.LandTarget), trimCmdError(out, err)))
 		return
 	}
 	if out, err := r.landGit(ctx, dir, "checkout", "--quiet", "--force", "--detach", grant.LandCommit); err != nil {
@@ -981,8 +982,11 @@ func landCloneDir(stateDir string, grant *api.JobGrant) string {
 
 // landCloneHolds is the registry of the landing clones this process's
 // running jobs hold (§7.1): a clone is removed only when no live job
-// holds it. The removal runs under the registry's lock, so a job that
-// takes a hold never clones into a directory on its way out.
+// holds it. The lock covers the decision and the rename of the
+// directory aside (removeAside) — so a job that takes a hold never
+// clones into a directory on its way out — but not the deletion, which
+// runs after the unlock, so a large clone's removal never stalls
+// another job's hold.
 type landCloneHolds struct {
 	mu   sync.Mutex
 	held map[string]int
@@ -1000,27 +1004,75 @@ func (h *landCloneHolds) hold(dir string) {
 	h.held[dir]++
 }
 
+// Seams for the tests: the rename that moves a clone aside and the
+// deletion of the renamed directory.
+var (
+	landRenameDir = os.Rename
+	landRemoveDir = removeAllWritableErr
+)
+
+// landRemovingMark separates a clone's name from the random suffix of
+// its aside name: task-<id>.removing-<random>, which still starts with
+// task- so the start sweep collects one a crash leaves.
+const landRemovingMark = ".removing-"
+
+// removeAside renames dir to a unique sibling and returns its name, ""
+// for a dir that is missing. The caller holds h.mu.
+func removeAside(dir string) (string, error) {
+	aside := fmt.Sprintf("%s%s%016x", dir, landRemovingMark, rand.Uint64())
+	if err := landRenameDir(dir, aside); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	return aside, nil
+}
+
+// removeRenamed deletes the aside dir, outside the lock.
+func removeRenamed(aside string) error {
+	if aside == "" {
+		return nil
+	}
+	return landRemoveDir(aside)
+}
+
 // release drops one job's hold on dir and removes the clone when no
-// other live job holds it; removed says whether it went.
+// other live job holds it. removed is false while another job holds it
+// (nil error) and when the rename aside fails (that error; the dir stays
+// where it was and the hold is dropped); otherwise true — with the
+// delete's error when the renamed dir could not be deleted, left for the
+// start sweep. A missing dir is true, nil.
 func (h *landCloneHolds) release(dir string) (removed bool, err error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.held[dir] > 1 {
 		h.held[dir]--
+		h.mu.Unlock()
 		return false, nil
 	}
 	delete(h.held, dir)
-	return true, removeAllWritableErr(dir)
+	aside, err := removeAside(dir)
+	h.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return true, removeRenamed(aside)
 }
 
-// removeUnheld removes dir unless a live job holds it.
+// removeUnheld removes dir unless a live job holds it, with release's
+// (removed, err) meaning.
 func (h *landCloneHolds) removeUnheld(dir string) (removed bool, err error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.held[dir] > 0 {
+		h.mu.Unlock()
 		return false, nil
 	}
-	return true, removeAllWritableErr(dir)
+	aside, err := removeAside(dir)
+	h.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return true, removeRenamed(aside)
 }
 
 // holdLandClone takes the job's hold on its landing clone, before the
@@ -1056,6 +1108,15 @@ func sweepLandClones(ctx context.Context, stateDir string, log *slog.Logger) {
 			continue
 		}
 		dir := filepath.Join(root, e.Name())
+		// An aside dir a crash left names no holder: delete it as it is.
+		if strings.Contains(e.Name(), landRemovingMark) {
+			if err := landRemoveDir(dir); err != nil {
+				log.WarnContext(ctx, "sweep a landing clone a dead runner left", "dir", dir, "err", err)
+				continue
+			}
+			swept++
+			continue
+		}
 		removed, err := landClones.removeUnheld(dir)
 		if err != nil {
 			log.WarnContext(ctx, "sweep a landing clone a dead runner left", "dir", dir, "err", err)
