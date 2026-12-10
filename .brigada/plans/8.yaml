@@ -33,7 +33,7 @@ tasks:
     deps: []
     base: ""
     effort: medium
-    state: done
+    state: retired
     branch: "brigada/task-30"
     rounds: 0
   - id: 31
@@ -44,7 +44,7 @@ tasks:
     base: ""
     tier: light
     effort: low
-    state: done
+    state: retired
     branch: "brigada/task-31"
     rounds: 0
   - id: 32
@@ -55,7 +55,7 @@ tasks:
     base: ""
     tier: light
     effort: medium
-    state: done
+    state: retired
     branch: "brigada/task-32"
     rounds: 0
   - id: 33
