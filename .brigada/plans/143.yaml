@@ -59,6 +59,6 @@ tasks:
     effort: medium
     skills: ["docs-change"]
     closes: [344]
-    state: reviewing
+    state: running
     branch: "brigada/task-809"
-    rounds: 0
+    rounds: 1
