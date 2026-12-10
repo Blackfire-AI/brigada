@@ -3,11 +3,11 @@
 # here are overwritten. It holds the graph, the task states, the branches
 # and the open questions — never transcripts.
 plan: 4
-title: "Fix #262: headroom-zeroed account counts as cap-0 for task jobs (held until #261 is live)"
+title: "#29 Optimal model and effort: usage, cost-aware Thompson ranking, effort ladder, foreman rules"
 repo: "github.com/Blackfire-AI/brigada"
-state: done
-created: 2026-11-26T19:37:47.592978568Z
-updated: 2026-11-27T11:13:49.958234233Z
+state: active
+created: 2026-10-19T21:14:17.910958Z
+updated: 2026-12-10T09:39:14.343991Z
 # §6.1: the graph. A task waits (pending) until every task named in deps is
 # done; its work starts from the branch of base, one of deps — the continued
 # dep when base is empty and continue is set, else the default branch; merge a
@@ -19,113 +19,62 @@ updated: 2026-11-27T11:13:49.958234233Z
 # describe the model needed and how hard it should think (§6.1);
 # review_tier and review_effort do the same for its reviews (§7, §8); caps
 # override the task's fix_rounds, review_rounds and restart budgets (§6.1);
-# skills name the project's skills the task carries, in order (§5.10).
+# skills name the project's skills the task carries, in order (§5.10);
+# tool_grants name the permission patterns its worker is granted (§6.1);
+# closes and refs name the issues its work finishes and does part of (§6.1);
+# wait_landed holds a dependent pending until its implement deps have
+# actually landed on the target, not merely been done (§6.1); retro marks
+# a retro task (§14).
 tasks:
-  - id: 8
-    name: "fix-262"
-    title: "Dispatch: headroom-zeroed account counts as cap-0 for task jobs (Closes #262)"
+  - id: 15
+    name: "usage"
+    title: "Record usage per job and show cost per success in stats (#29 item 1)"
     class: "implement"
     deps: []
     base: ""
-    tier: heavy
     effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["bugfix"]
     state: done
-    branch: "brigada/task-8"
+    branch: "brigada/task-15"
     rounds: 0
-  - id: 19
-    name: "placement-pipeline"
-    title: "Unified placement pipeline with capability floors (Refs #263)"
+  - id: 16
+    name: "ranking"
+    title: "Rank agents by expected cost with Thompson sampling; medium effort default; cap-0 tiers (#29 items 2, 3, 5)"
     class: "implement"
-    deps: ["fix-262"]
-    base: "fix-262"
-    continue: "fix-262"
-    tier: heavy
-    effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["bugfix"]
+    deps: []
+    base: ""
+    effort: high
     state: done
-    branch: "brigada/task-19-r1"
-    rounds: 0
-  - id: 20
-    name: "placement-outcomes"
-    title: "Per-attempt exclusions, representative outcome accounting, bounded retries, placement observability (Refs #263)"
-    class: "implement"
-    deps: ["placement-pipeline"]
-    base: "placement-pipeline"
-    continue: "placement-pipeline"
-    tier: heavy
-    effort: medium
-    review_tier: standard
-    review_effort: medium
-    skills: ["bugfix"]
-    state: cancelled
-    branch: ""
-    rounds: 0
-  - id: 30
-    name: "attempt-exclusions"
-    title: "Per-attempt exclusion sets and bounded stage retries (Refs #263)"
-    class: "implement"
-    deps: ["placement-pipeline"]
-    base: "placement-pipeline"
-    continue: "placement-pipeline"
-    tier: heavy
-    effort: medium
-    skills: ["schema-migration"]
-    state: done
-    branch: "brigada/task-30-r2"
-    rounds: 0
-  - id: 31
-    name: "outcome-accounting"
-    title: "Representative outcome accounting and class-scoped reliability cooldown (Refs #263)"
-    class: "implement"
-    deps: ["attempt-exclusions"]
-    base: "attempt-exclusions"
-    continue: "attempt-exclusions"
-    tier: heavy
-    effort: medium
-    skills: ["schema-migration"]
-    state: done
-    branch: "brigada/task-31-r1"
-    rounds: 0
-  - id: 32
-    name: "waiting-terminal"
-    title: "Bounded waiting and terminal placement behavior (Refs #263)"
-    class: "implement"
-    deps: ["outcome-accounting"]
-    base: "outcome-accounting"
-    continue: "outcome-accounting"
-    tier: heavy
-    effort: medium
-    skills: ["refactor"]
-    state: done
-    branch: "brigada/task-32-r2"
-    rounds: 0
-  - id: 33
-    name: "placement-observability"
-    title: "Placement observability and the acceptance sweep (Refs #263)"
-    class: "implement"
-    deps: ["waiting-terminal"]
-    base: "waiting-terminal"
-    continue: "waiting-terminal"
-    tier: heavy
-    effort: medium
-    skills: ["surface-parity"]
-    state: done
-    branch: "brigada/task-33"
-    rounds: 0
-  - id: 35
-    name: "changelog-263"
-    title: "CHANGELOG entry for the placement rework (#262, #263)"
-    class: "implement"
-    deps: ["placement-observability"]
-    base: "placement-observability"
-    tier: light
-    effort: low
-    skills: ["docs-change"]
-    state: done
-    branch: "brigada/task-35-r1"
+    branch: "brigada/task-16-r1"
     rounds: 1
+  - id: 17
+    name: "ladder"
+    title: "Escalation ladder: effort first, then tier; no-result retries before a bump (#29 item 4)"
+    class: "implement"
+    deps: ["ranking"]
+    base: "ranking"
+    effort: medium
+    state: done
+    branch: "brigada/task-17-r1"
+    rounds: 0
+  - id: 18
+    name: "foreman-rules"
+    title: "Foreman rules for choosing tier and effort; effort in capacity (#29 item 6)"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: light
+    effort: medium
+    state: cancelled
+    branch: "brigada/task-18"
+    rounds: 0
+  - id: 29
+    name: "foreman-rules-2"
+    title: "Foreman rules for choosing tier and effort; effort in capacity (#29 item 6)"
+    class: "implement"
+    deps: []
+    base: ""
+    tier: light
+    effort: medium
+    state: done
+    branch: "brigada/task-29-r1"
+    rounds: 0
