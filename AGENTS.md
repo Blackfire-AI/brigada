@@ -78,6 +78,8 @@ A commit that completes a GitHub issue ends its body with a line of its own, `Cl
 
 Every change is reviewed by another model: one from a different family than its author's when one is available (`review.family=prefer`), else another agent of the author's family, or the author's own agent in a fresh session. `brigada review --branch <branch>`.
 
+A design change starts with an issue, then amends `docs/design/` or `docs/product.md` on a branch, is reviewed as above and goes to main in a pull request before any implementation is asked for. A bug or a small feature needs only an issue number or a one-paragraph statement.
+
 ## Bug severity
 
 Label a bug `critical` or `major`; no label means minor, which ships when convenient. Severity is for bugs only.
@@ -85,9 +87,19 @@ Label a bug `critical` or `major`; no label means minor, which ships when conven
 - `critical`: data loss, a security hole, or brigada cannot work. Fix it now and release a patch.
 - `major`: a wrong result or a broken view for many users, with no easy way around it. No release until it is fixed.
 
+## Releasing
+
+Before a release tag, close each issue CHANGELOG.md names that is still open and fully shipped, citing its commit (`gh issue close N -c "Landed in <sha>."`); leave partly done ones open, and skip a `#N` the changelog uses only as an example:
+
+    grep -o '#[0-9]\+' CHANGELOG.md | sort -u | tr -d '#' | while read n; do
+      [ "$(gh issue view "$n" --json state -q .state 2>/dev/null)" = OPEN ] && echo "#$n open"
+    done
+
+Do not tag while an open bug blocks the release (Bug severity, above): `gh issue list --search 'label:critical,major'`.
+
 ## Handing work to the foreman
 
-A coding session outside brigada that hands work to the foreman, or follows it, reads `.brigada/handoff.md` first, whatever its agent CLI.
+A coding session outside brigada that hands work to the foreman, or follows it, uses the brigada-operator skill (`skills/brigada-operator/SKILL.md`), whatever its agent CLI. This project lands through the `brigada/landed` staging branch, and `.brigada/after-land.sh` opens or refreshes the pull request to main.
 
 ## Public repository
 
