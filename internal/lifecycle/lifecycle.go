@@ -75,6 +75,13 @@ type Config struct {
 	// by host[:port] (§12.2). The engine resolves one each time it reads
 	// that forge; a reference is never a value.
 	TrackerTokens map[string]string
+	// TrackerWriteTokens are the tracker.<host>.write_token references, as
+	// TrackerTokens; the engine resolves one each time it writes.
+	TrackerWriteTokens map[string]string
+	// TrackerRoleWriteTokens are the tracker.<host>.write_token.<login>
+	// references, by host[:port] then login, both lowercased; the
+	// engine resolves one at the moment it is asked for it.
+	TrackerRoleWriteTokens map[string]map[string]string
 	// IdleTick is how often busyness is checked; zero derives a tick
 	// from Idle, clamped to [200ms, 30s].
 	IdleTick time.Duration
@@ -92,8 +99,21 @@ type Config struct {
 	// Notifier overrides the notifier the notify mode resolves (§10):
 	// the tests inject one; production leaves it nil.
 	Notifier notify.Notifier
+	// Warnings are the config file's notices, logged at start-up.
+	Warnings []string
 	// Log is the engine's logger; nil uses slog's default.
 	Log *slog.Logger
+}
+
+// EngineConfig is the engine.Config Run starts the engine with, from
+// the engine's settings and the machine config's references: each
+// tracker resolver reads its reference at the moment it is called.
+func (c Config) EngineConfig(stateDir string) engine.Config {
+	roundCaps := c.Rounds.Caps()
+	return engine.Config{Now: c.Now, StateDir: stateDir, SweepInterval: c.IdleTick, Caps: c.Caps, PlanFiles: true, SnapshotDir: c.SnapshotDir, Retention: c.Retention, TaskAutoRetry: c.TaskAutoRetry, ForemanWakeBudget: c.ForemanWakeBudget, DefaultReviewer: c.DefaultReviewer, ExactRoundCaps: &roundCaps, ClassCaps: c.TimeCaps.ClassCaps(), HardCaps: c.TimeCaps.HardCaps(), Review: c.Review,
+		TrackerToken: func(host string) (string, bool, error) {
+			return ResolveTrackerToken(c.TrackerTokens, host, nil)
+		}}
 }
 
 func (c *Config) resolve() (Paths, error) {
@@ -145,6 +165,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	log := cfg.Log
+	logConfigWarnings(ctx, log, cfg.Warnings)
 	if err := os.MkdirAll(p.StateDir, 0o700); err != nil {
 		return fmt.Errorf("engine: create the state directory %s: %w", p.StateDir, err)
 	}
@@ -166,11 +187,12 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("engine: %w", err)
 	}
 	defer st.Close()
-	roundCaps := cfg.Rounds.Caps()
-	eng := engine.New(st, engine.Config{Now: cfg.Now, SweepInterval: cfg.IdleTick, Caps: cfg.Caps, PlanFiles: true, SnapshotDir: cfg.SnapshotDir, Retention: cfg.Retention, TaskAutoRetry: cfg.TaskAutoRetry, ForemanWakeBudget: cfg.ForemanWakeBudget, DefaultReviewer: cfg.DefaultReviewer, ExactRoundCaps: &roundCaps, ClassCaps: cfg.TimeCaps.ClassCaps(), HardCaps: cfg.TimeCaps.HardCaps(), Review: cfg.Review,
-		TrackerToken: func(host string) (string, bool, error) {
-			return ResolveTrackerToken(cfg.TrackerTokens, host, nil)
-		}})
+	eng := engine.New(st, cfg.EngineConfig(p.StateDir))
+	legacyWarnings, err := eng.LegacySettingWarnings(startupCtx)
+	if err != nil {
+		return fmt.Errorf("engine: %w", err)
+	}
+	logConfigWarnings(startupCtx, log, legacyWarnings)
 	// Project identities are canonical repo URLs (design §13.1): rows
 	// written in an older form are rewritten once, before anything reads
 	// them. Rows that cannot be, or that name one repository twice, stay
@@ -192,6 +214,9 @@ func Run(ctx context.Context, cfg Config) error {
 	// store closes (defers run last-in first); what it misses stays marked
 	// in the store for the next run's catch-up below.
 	defer eng.WaitPlanFiles()
+	// A CI read still in flight is cut off before the store closes; the
+	// wait is stored, and the next engine goes on with it (§7.1).
+	defer eng.StopReleaseCI()
 	eng.SyncPlanFiles()
 	// A snapshot due since the last run is taken now, before the API
 	// serves; the tick below keeps the daily pace.
@@ -234,6 +259,9 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := eng.RecoverForemanWakes(startupCtx); err != nil {
 		return fmt.Errorf("engine: %w", err)
 	}
+	if err := eng.RefreshQueuedForemanTurns(startupCtx); err != nil {
+		log.WarnContext(startupCtx, "queued foreman turns kept their old prompt", "err", err)
+	}
 	// The remote deletions belong to a runner, whose git holds the push
 	// credentials (§13.2). Start-up computes the deletable tasks and queues
 	// the work only; no remote is contacted in this process.
@@ -274,26 +302,7 @@ func Run(ctx context.Context, cfg Config) error {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Listen(serveCtx, p.Socket) }()
 
-	busy := func() bool {
-		if n, err := eng.LiveJobs(ctx); err != nil {
-			// A store that cannot be read is not an idle engine: stay up
-			// and let the failure surface in the requests it causes.
-			log.WarnContext(ctx, "idle check: count live jobs failed", "err", err)
-			return true
-		} else if n > 0 {
-			return true
-		}
-		// An attached chat is a live session on this engine (§13): its
-		// hold's token and events tool answer here, so the engine of an
-		// attach that is still beating stays up however quiet the chat.
-		if n, err := eng.LiveAttaches(ctx); err != nil {
-			log.WarnContext(ctx, "idle check: count live attach holds failed", "err", err)
-			return true
-		} else if n > 0 {
-			return true
-		}
-		return srv.InFlight() > 0
-	}
+	busy := func() bool { return engineBusy(ctx, log, eng, srv.InFlight) }
 	mon := newIdleMonitor(cfg.Idle, busy, started)
 	ticker := time.NewTicker(cfg.IdleTick)
 	defer ticker.Stop()
@@ -405,6 +414,14 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 }
 
+// logConfigWarnings logs the config file's notices at start-up, one per
+// line of the log.
+func logConfigWarnings(ctx context.Context, log *slog.Logger, warnings []string) {
+	for _, w := range warnings {
+		log.WarnContext(ctx, "config warning", "warning", w)
+	}
+}
+
 // stopEngine takes the listener down and waits for the socket to be
 // removed before returning, so a caller that starts the next engine at
 // once finds no leftover to reason about (§13).
@@ -439,4 +456,44 @@ func (m *idleMonitor) poll(now time.Time) {
 // shouldExit reports whether the engine has now been idle long enough.
 func (m *idleMonitor) shouldExit(now time.Time) bool {
 	return now.Sub(m.lastBusy) >= m.idleAfter
+}
+
+// busyCounts is what the §13 idle rule reads of the engine.
+type busyCounts interface {
+	LiveJobs(context.Context) (int, error)
+	LiveAttaches(context.Context) (int, error)
+	ReleasesAwaitingCI(context.Context) (int, error)
+}
+
+// engineBusy is the §13 idle rule: an engine with a live job, a live
+// attach hold, a release that waits for CI (ReleasesAwaitingCI) or a
+// request in flight is busy. A count that cannot be read is not an idle
+// engine: stay up and log it.
+func engineBusy(ctx context.Context, log *slog.Logger, c busyCounts, inflight func() int) bool {
+	if n, err := c.LiveJobs(ctx); err != nil {
+		// A store that cannot be read is not an idle engine: stay up
+		// and let the failure surface in the requests it causes.
+		log.WarnContext(ctx, "idle check: count live jobs failed", "err", err)
+		return true
+	} else if n > 0 {
+		return true
+	}
+	// An attached chat is a live session on this engine (§13): its
+	// hold's token and events tool answer here, so the engine of an
+	// attach that is still beating stays up however quiet the chat.
+	if n, err := c.LiveAttaches(ctx); err != nil {
+		log.WarnContext(ctx, "idle check: count live attach holds failed", "err", err)
+		return true
+	} else if n > 0 {
+		return true
+	}
+	// A release in ci_wait has no live job (§7.1): the engine itself
+	// reads its CI, so it stays up until the wait ends.
+	if n, err := c.ReleasesAwaitingCI(ctx); err != nil {
+		log.WarnContext(ctx, "idle check: count the releases in ci_wait failed", "err", err)
+		return true
+	} else if n > 0 {
+		return true
+	}
+	return inflight() > 0
 }

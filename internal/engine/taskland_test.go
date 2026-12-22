@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -55,4 +56,49 @@ func TestTaskLandReadsTheRealStore(t *testing.T) {
 	if none, err := e.eng.TaskLand(e.ctx, 99999); err != nil || none != nil {
 		t.Errorf("a missing task reads as nil, got %v, %v", none, err)
 	}
+}
+
+// TestTaskLandTakesTheNewestUsableCommitMessage: the commit message is
+// the newest usable one of any work or fix job, whatever its status
+// (§7.1); the summary stays the last done job's.
+func TestTaskLandTakesTheNewestUsableCommitMessage(t *testing.T) {
+	e := newEnv(t)
+	n := 0
+	job := func(kind, status, summary, message string) {
+		n++
+		block, err := json.Marshal(map[string]string{"status": status, "summary": summary, "commit_message": message})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := json.Marshal(map[string]string{"result": string(block)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.exec(`INSERT INTO jobs (project_id, task_id, kind, key, mode, prompt, status, result, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'fresh', 'p', ?, ?, ?, ?)`,
+			e.project, e.task, kind, fmt.Sprintf("k%d", n), status, string(stored), seedTS, seedTS)
+	}
+	check := func(wantMessage, wantSummary string) {
+		t.Helper()
+		got, err := e.eng.TaskLand(e.ctx, e.task)
+		if err != nil || got == nil {
+			t.Fatalf("TaskLand: %v, %v", got, err)
+		}
+		if got.CommitMessage != wantMessage || got.Summary != wantSummary {
+			t.Errorf("commit message/summary = %q/%q, want %q/%q", got.CommitMessage, got.Summary, wantMessage, wantSummary)
+		}
+	}
+
+	job("work", "done", "first", "")
+	check("", "first")
+	job("fix", "done", "second", "feat: two")
+	job("fix", "done", "third", "")
+	check("feat: two", "third")
+	// A time-capped or failed run whose result parses counts.
+	job("fix", "failed", "capped", "feat: capped")
+	check("feat: capped", "third")
+	job("fix", "done", "fourth", "\n\nno subject")
+	check("feat: capped", "fourth")
+	job("fix", "done", "fifth", "feat: five")
+	check("feat: five", "fifth")
 }

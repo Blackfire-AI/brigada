@@ -88,13 +88,15 @@ func TestApprovalClasses(t *testing.T) {
 		e = newEnv(t)
 		e.assertRuns(e.createPlan([]PlanTask{{Spec: "x", Class: c}}), 1)
 	}
+	// A class left out of approval_classes holds the plan.
 	e = newEnv(t)
-	e.assertAwaits(e.createPlan([]PlanTask{{Spec: "x"}, {Spec: "y", Class: "deploy"}}), "class deploy")
+	e.setSettings(`{"approval_classes": "implement"}`)
+	e.assertAwaits(e.createPlan([]PlanTask{{Spec: "x"}, {Spec: "y", Class: "answer"}}), "class answer")
 
 	// The set is the project's to change.
 	e = newEnv(t)
-	e.setSettings(`{"approval_classes": "implement, deploy"}`)
-	e.assertRuns(e.createPlan([]PlanTask{{Spec: "x", Class: "deploy"}}), 1)
+	e.setSettings(`{"approval_classes": "implement, answer"}`)
+	e.assertRuns(e.createPlan([]PlanTask{{Spec: "x", Class: "answer"}}), 1)
 }
 
 func TestApprovalProtectedPaths(t *testing.T) {
@@ -220,12 +222,12 @@ func TestApprovalLimitZeroAndNegative(t *testing.T) {
 	e.assertRuns(e.createPlan(nTasks(9)), 9)
 
 	e = newEnv(t)
-	e.setSettings(`{"approval_max_tasks": -1, "approval_protected_paths": ["go.mod"]}`)
+	e.setSettings(`{"approval_max_tasks": -1, "approval_protected_paths": ["go.mod"], "approval_classes": "implement"}`)
 	tasks := nTasks(9)
-	tasks[0].Class = "deploy"
+	tasks[0].Class = "answer"
 	tasks[1].Spec = "edit go.mod"
 	res := e.createPlan(tasks)
-	e.assertAwaits(res, "class deploy")
+	e.assertAwaits(res, "class answer")
 	e.assertAwaits(res, "protected paths: go.mod")
 
 	e = newEnv(t)
@@ -356,9 +358,9 @@ func TestRejectPlanCancelsTasks(t *testing.T) {
 
 func TestAwaitingPlanInNeedsYouWithReasons(t *testing.T) {
 	e := newEnv(t)
-	e.setSettings(`{"approval_max_tasks": 5, "approval_protected_paths": ["go.mod"]}`)
+	e.setSettings(`{"approval_max_tasks": 5, "approval_protected_paths": ["go.mod"], "approval_classes": "implement"}`)
 	tasks := nTasks(6)
-	tasks[2].Class = "deploy"
+	tasks[2].Class = "answer"
 	tasks[3].Check = "git diff go.mod"
 	res := e.createPlan(tasks)
 
@@ -373,7 +375,7 @@ func TestAwaitingPlanInNeedsYouWithReasons(t *testing.T) {
 	if got.Kind != "plan" || got.ID != res.PlanID || got.State != planAwaitingApproval {
 		t.Errorf("entry = %+v", got)
 	}
-	for _, want := range []string{"6 tasks, over the limit of 5", "class deploy", "protected paths: go.mod"} {
+	for _, want := range []string{"6 tasks, over the limit of 5", "class answer", "protected paths: go.mod"} {
 		if !strings.Contains(got.Reason, want) {
 			t.Errorf("reason %q lacks %q", got.Reason, want)
 		}
@@ -388,7 +390,7 @@ func TestAwaitingPlanInNeedsYouWithReasons(t *testing.T) {
 	}
 	// The event payload is the source: it carries the structure too.
 	payload := e.str("SELECT payload FROM events WHERE kind = 'plan_awaiting_approval'")
-	for _, want := range []string{`"classes":["deploy"]`, `"paths":["go.mod"]`, fmt.Sprintf(`"plan":%d`, res.PlanID), `"count":6`} {
+	for _, want := range []string{`"classes":["answer"]`, `"paths":["go.mod"]`, fmt.Sprintf(`"plan":%d`, res.PlanID), `"count":6`} {
 		if !strings.Contains(payload, want) {
 			t.Errorf("payload %s lacks %s", payload, want)
 		}
@@ -475,5 +477,82 @@ func TestApprovalRetroAfterPlanReview(t *testing.T) {
 	want := "held by rule approval_retro: a retro of 2 offered tasks"
 	if p, ok := e.eventPayloadOf(evPlanAwaitingApproval); !ok || p.Reason != want {
 		t.Errorf("awaiting event = %+v (%t), want reason %q", p, ok, want)
+	}
+}
+
+// TestApprovePlanReleasesAllRuleHoldsAndRebaselines (§6.3): one approval
+// of an active plan releases every task a rule holds, a check_command hold
+// beside a max_tasks one, and resets the approved-shape baseline to the
+// kept shape for all of them; an approval that releases nothing leaves the
+// baseline as it is. The baseline's three estimate highs are left out when
+// no cohort stands behind the plan, and stored when a cohort of five
+// stands behind each kept class.
+func TestApprovePlanReleasesAllRuleHoldsAndRebaselines(t *testing.T) {
+	cases := []struct {
+		name              string
+		history           bool
+		created, released string
+	}{
+		{"estimates unknown", false, `{"tasks":1,"verification_runs":0}`, `{"tasks":3,"verification_runs":1}`},
+		// One implement task's p85, then two beside one review task's:
+		// each is 500 tokens, 1.25 dollars and 300 wall seconds.
+		{"estimates known", true,
+			`{"tasks":1,"verification_runs":0,"est_tokens_high":500,"est_usd_high":1.25,"est_wall_seconds_high":300}`,
+			`{"tasks":3,"verification_runs":1,"est_tokens_high":1500,"est_usd_high":3.75,"est_wall_seconds_high":900}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			if c.history {
+				f := newCohortFixture(e)
+				f.cohort(classImplement, "standard", 5, theLadder)
+				f.cohort(classReview, "standard", 5, theLadder)
+			}
+			e.setSettings(`{"approval_max_tasks": 2, "default_check": "go test ./..."}`)
+			res := e.createPlan([]PlanTask{{Name: "a", Spec: "a"}})
+			// What assertRuns checks, the work jobs counted over the plan's
+			// own tasks: the seeded history holds work jobs too.
+			if res.State != "active" || len(res.Reasons) != 0 {
+				t.Errorf("plan = %s %v, want active, no reasons", res.State, res.Reasons)
+			}
+			if got := e.int("SELECT COUNT(*) FROM jobs j JOIN tasks t ON t.id = j.task_id WHERE t.plan_id = ? AND j.kind = 'work'", res.PlanID); got != 1 {
+				t.Errorf("the plan's work jobs = %d, want 1", got)
+			}
+			e.wantBaseline(res.PlanID, "after the creation", c.created)
+
+			check := e.amend(res.PlanID, PlanAmendment{Add: []PlanTask{{Name: "b", Spec: "b", Check: "make release"}}})
+			if len(check.Held) != 1 || !strings.Contains(check.Held[0].Reason, "check_command") {
+				t.Fatalf("amendment = %+v, want the task held for its check", check)
+			}
+			count := e.amend(res.PlanID, PlanAmendment{Add: []PlanTask{{Name: "c", Spec: "c", Class: classReview}}})
+			if len(count.Held) != 1 || !strings.Contains(count.Held[0].Reason, "over the limit of 2") {
+				t.Fatalf("amendment = %+v, want the task held for the task count", count)
+			}
+			e.wantBaseline(res.PlanID, "while the tasks are held", c.created)
+
+			if _, err := e.eng.ApprovePlan(e.ctx, 0, res.PlanID); err != nil {
+				t.Fatalf("approve: %v", err)
+			}
+			for _, h := range []HeldTask{check.Held[0], count.Held[0]} {
+				if got := e.taskState(h.TaskID); got != taskReady {
+					t.Errorf("released task %s = %q, want ready", h.Name, got)
+				}
+				if got := e.int("SELECT COUNT(*) FROM events WHERE kind = ? AND task_id = ?", evTaskPlanReleased, h.TaskID); got != 1 {
+					t.Errorf("task_plan_released events of %s = %d, want 1", h.Name, got)
+				}
+			}
+			e.wantBaseline(res.PlanID, "after the release", c.released)
+
+			// The plan grows with nothing held, and the approval has nothing to
+			// release: the baseline stays the released one.
+			e.setSettings(`{"default_check": "go test ./..."}`)
+			if am := e.amend(res.PlanID, PlanAmendment{Add: []PlanTask{{Name: "d", Spec: "d"}}}); len(am.Held) != 0 {
+				t.Fatalf("amendment = %+v, want nothing held", am)
+			}
+			if _, err := e.eng.ApprovePlan(e.ctx, 0, res.PlanID); !errors.Is(err, ErrPlanNotAwaiting) {
+				t.Fatalf("approve with nothing held = %v, want ErrPlanNotAwaiting", err)
+			}
+			e.wantBaseline(res.PlanID, "after an approval that released nothing", c.released)
+		})
 	}
 }

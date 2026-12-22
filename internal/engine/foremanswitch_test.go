@@ -4,16 +4,19 @@ import (
 	"database/sql"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
 // A foreman switch carries every queued turn that has a recorded model to
-// the new pair. The turn keeps its prompt and queue position, and the answer
-// names the moves in job order; an effort-only choice moves nothing.
+// the new pair. The turn keeps its events and queue position, its prompt
+// recomposed with the digest of the fresh session it now opens (§4.2), and
+// the answer names the moves in job order; an effort-only choice moves
+// nothing.
 func TestForemanSwitchCarriesWaitingTurns(t *testing.T) {
 	e := newEnv(t)
 	e.setForeman("claude", "opus")
-	first, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents)
+	first, err := e.submitForemanTurn(e.project, wakeEvents)
 	if err != nil {
 		t.Fatalf("submit the first turn: %v", err)
 	}
@@ -21,7 +24,6 @@ func TestForemanSwitchCarriesWaitingTurns(t *testing.T) {
 		VALUES (?, 'foreman', 'foreman:second', 'session', 'second prompt', 'queued', 'claude', 'opus', ?, ?, ?)`,
 		e.project, seedTS, seedTS, seedTS)
 	second := e.int("SELECT id FROM jobs WHERE key = 'foreman:second'")
-	prompt := e.str("SELECT prompt FROM jobs WHERE id = ?", first.JobID)
 	queuedAt := e.str("SELECT queued_at FROM jobs WHERE id = ?", first.JobID)
 	e.seedAgent(e.runner1, "codex", "codex", "default", "other")
 
@@ -38,8 +40,12 @@ func TestForemanSwitchCarriesWaitingTurns(t *testing.T) {
 	if n := e.int("SELECT COUNT(*) FROM jobs WHERE id IN (?, ?) AND harness = 'codex' AND model = 'default'", first.JobID, second); n != 2 {
 		t.Errorf("turns on the new pair = %d, want 2", n)
 	}
-	if got := e.str("SELECT prompt FROM jobs WHERE id = ?", first.JobID); got != prompt {
-		t.Errorf("the moved turn's prompt = %q, want it unchanged", got)
+	// The turn was submitted with no inbox rows, so the digest is what
+	// its recomposed prompt holds (TestQueuedTurnTakesDigestOnSwitch keeps
+	// a woken turn's events).
+	if got := e.str("SELECT prompt FROM jobs WHERE id = ?", first.JobID); !strings.Contains(got, "<digest>") ||
+		strings.Contains(got, "The previous session was rotated") {
+		t.Errorf("the moved turn's prompt = %q, want the digest of a fresh session", got)
 	}
 	if got := e.str("SELECT queued_at FROM jobs WHERE id = ?", first.JobID); got != queuedAt {
 		t.Errorf("the moved turn's queue stamp = %q, want %q", got, queuedAt)
@@ -79,7 +85,7 @@ func TestForemanSwitchCarriesWaitingTurns(t *testing.T) {
 func TestForemanSwitchToUnservedPairMovesTheHold(t *testing.T) {
 	e := newEnv(t)
 	e.setForeman("claude", "opus")
-	turn, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents)
+	turn, err := e.submitForemanTurn(e.project, wakeEvents)
 	if err != nil {
 		t.Fatalf("submit the turn: %v", err)
 	}
@@ -120,7 +126,7 @@ func TestForemanTurnRequeuedAcrossSwitchTakesTheProjectPair(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
 			e.offerForeman(e.runner1)
-			turn, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents)
+			turn, err := e.submitForemanTurn(e.project, wakeEvents)
 			if err != nil {
 				t.Fatalf("submit the turn: %v", err)
 			}

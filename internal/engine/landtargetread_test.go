@@ -1,6 +1,9 @@
 package engine
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestForemanGrantReadsTheLandTarget: a foreman turn's grant names the
 // land target as its base ref and the default branch beside it (issue
@@ -54,25 +57,42 @@ func TestPlanReviewGrantReadsTheLandTarget(t *testing.T) {
 	}
 }
 
-// TestStandaloneReviewKeepsTheDefaultBranch: a task-less branch review
-// diffs against the default branch even when a land target is set; only
-// the foreman and the plan reviewer read the target.
-func TestStandaloneReviewKeepsTheDefaultBranch(t *testing.T) {
-	e := newEnv(t)
-	e.set(map[string]string{SettingLandTarget: "brigada/landed"})
-	author := e.agented("author", "anthropic", "implement")
-	reviewer := e.agented("reviewer", "openai", "review")
-	branch := e.authored(author)
-	res, err := e.reviewBranch(branch)
-	if err != nil {
-		t.Fatalf("review the branch: %v", err)
-	}
-	g := e.leaseAny(reviewer)
-	if g == nil || g.JobID != res.JobID || g.Kind != KindReview {
-		t.Fatalf("lease = %+v, want the standalone review", g)
-	}
-	if g.BaseRef != "main" || g.DefaultBranch != "" {
-		t.Errorf("standalone review base/default = %q/%q, want main/empty", g.BaseRef, g.DefaultBranch)
+// TestStandaloneReviewReadsTheLandTarget: a task-less branch review
+// diffs against the land target when one is set and against the default
+// branch when none is, and its grant carries the default branch beside
+// the base as the foreman's and the plan reviewer's grants do. The
+// answer names the base.
+func TestStandaloneReviewReadsTheLandTarget(t *testing.T) {
+	for _, tc := range []struct{ name, target, want string }{
+		{"unset", "", "main"},
+		{"set", "brigada/landed", "brigada/landed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			if tc.target != "" {
+				e.set(map[string]string{SettingLandTarget: tc.target})
+			}
+			author := e.agented("author", "anthropic", "implement")
+			reviewer := e.agented("reviewer", "openai", "review")
+			branch := e.authored(author)
+			res, err := e.reviewBranch(branch)
+			if err != nil {
+				t.Fatalf("review the branch: %v", err)
+			}
+			if res.BaseRef != tc.want {
+				t.Errorf("answer base = %q, want %q", res.BaseRef, tc.want)
+			}
+			if p := e.jobPrompt(res.JobID); !strings.Contains(p, "git diff "+tc.want+"..."+branch) {
+				t.Errorf("prompt does not diff %s...%s: %q", tc.want, branch, p)
+			}
+			g := e.leaseAny(reviewer)
+			if g == nil || g.JobID != res.JobID || g.Kind != KindReview {
+				t.Fatalf("lease = %+v, want the standalone review", g)
+			}
+			if g.BaseRef != tc.want || g.DefaultBranch != "main" {
+				t.Errorf("standalone review base/default = %q/%q, want %s/main", g.BaseRef, g.DefaultBranch, tc.want)
+			}
+		})
 	}
 }
 

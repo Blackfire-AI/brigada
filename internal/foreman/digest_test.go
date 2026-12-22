@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// TestComposeTurnPromptDigest covers the rotated session's first prompt
+// TestComposeTurnPromptDigest covers a fresh session's first prompt
 // (§4.2): the digest in its framing and delimiters, before the events,
 // its own tags defused inside the data; an empty digest composes the
 // plain wake prompt.

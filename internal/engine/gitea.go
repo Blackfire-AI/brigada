@@ -38,11 +38,15 @@ func (e *Engine) giteaIssue(ctx context.Context, tracker trackerSetting, repoURL
 		// value, so its reason can be passed on.
 		return nil, fmt.Errorf("%w: the token for %s could not be read: %s", ErrIssueRead, host, boundNote(err.Error()))
 	}
-	client := e.cfg.TrackerHTTP
-	if client == nil {
-		client = defaultGiteaClient
+	return giteaIssueFetch(ctx, e.trackerClient(), tracker.URL, token, repoURL, number, comments)
+}
+
+// trackerClient is the HTTP client the gitea forges are read with.
+func (e *Engine) trackerClient() *http.Client {
+	if e.cfg.TrackerHTTP != nil {
+		return e.cfg.TrackerHTTP
 	}
-	return giteaIssueFetch(ctx, client, tracker.URL, token, repoURL, number, comments)
+	return defaultGiteaClient
 }
 
 // giteaIssueFetch is the Gitea fetch (§12.2): GET requests alone against
@@ -57,7 +61,7 @@ func giteaIssueFetch(ctx context.Context, client *http.Client, base, token, repo
 	if err != nil {
 		return nil, err
 	}
-	g := giteaReader{client: client, base: strings.TrimRight(base, "/"), token: token, host: trackerHost(base)}
+	g := newGiteaReader(client, base, token)
 	path := fmt.Sprintf("/api/v1/repos/%s/%s/issues/%d", url.PathEscape(owner), url.PathEscape(repo), number)
 	data, err := g.get(ctx, path)
 	if err != nil {
@@ -106,13 +110,23 @@ type giteaReader struct {
 	host   string
 }
 
-// get reads one API path and sorts its failures into the reasons §12.2
-// names. No reason quotes the request URL or a header, and the token is
-// scrubbed from anything the forge sends back.
-func (g giteaReader) get(ctx context.Context, path string) ([]byte, error) {
+func newGiteaReader(client *http.Client, base, token string) giteaReader {
+	return giteaReader{client: client, base: strings.TrimRight(base, "/"), token: token, host: trackerHost(base)}
+}
+
+// giteaFault is a read the forge gave no whole answer to: what failed, in
+// words, and the cause, when it says more.
+type giteaFault struct {
+	what  string
+	cause error
+}
+
+// do performs one GET and returns the forge's answer whatever its HTTP
+// status. Neither the request URL nor a header is in a fault.
+func (g giteaReader) do(ctx context.Context, path string) (status int, data []byte, fault *giteaFault) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.base+path, nil)
 	if err != nil {
-		return nil, fmt.Errorf("%w: the request to the forge at %s could not be built", ErrIssueRead, g.host)
+		return 0, nil, &giteaFault{what: "the request to the forge at " + g.host + " could not be built"}
 	}
 	req.Header.Set("Accept", "application/json")
 	if g.token != "" {
@@ -125,23 +139,35 @@ func (g giteaReader) get(ctx context.Context, path string) ([]byte, error) {
 		if errors.As(err, &uerr) {
 			err = uerr.Err
 		}
-		return nil, fmt.Errorf("%w: the forge at %s could not be reached: %s", ErrIssueRead, g.host, g.scrub(err.Error()))
+		return 0, nil, &giteaFault{what: "the forge at " + g.host + " could not be reached", cause: err}
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err = io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("%w: the forge at %s answered unreadably: %s", ErrIssueRead, g.host, g.scrub(err.Error()))
+		return 0, nil, &giteaFault{what: "the forge at " + g.host + " answered unreadably", cause: err}
 	}
+	return resp.StatusCode, data, nil
+}
+
+// get reads one API path and sorts its failures into the reasons §12.2
+// names. No reason quotes the request URL or a header, and the token is
+// scrubbed from anything the forge sends back.
+func (g giteaReader) get(ctx context.Context, path string) ([]byte, error) {
+	status, data, fault := g.do(ctx, path)
 	switch {
-	case resp.StatusCode == http.StatusOK:
+	case fault != nil && fault.cause == nil:
+		return nil, fmt.Errorf("%w: %s", ErrIssueRead, fault.what)
+	case fault != nil:
+		return nil, fmt.Errorf("%w: %s: %s", ErrIssueRead, fault.what, g.scrub(fault.cause.Error()))
+	case status == http.StatusOK:
 		return data, nil
-	case resp.StatusCode == http.StatusNotFound:
+	case status == http.StatusNotFound:
 		return nil, fmt.Errorf("%w (the forge at %s answered 404)", ErrIssueNotFound, g.host)
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		return nil, fmt.Errorf("%w: the forge at %s refused the read (HTTP %d); check the machine config's tracker.%s.token",
-			ErrIssueRead, g.host, resp.StatusCode, g.host)
+			ErrIssueRead, g.host, status, g.host)
 	}
-	reason := "HTTP " + strconv.Itoa(resp.StatusCode)
+	reason := "HTTP " + strconv.Itoa(status)
 	if msg := g.scrub(giteaMessage(data)); msg != "" {
 		reason += ": " + msg
 	}

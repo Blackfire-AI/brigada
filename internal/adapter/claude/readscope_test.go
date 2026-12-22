@@ -110,3 +110,37 @@ func TestReadScopeDeny(t *testing.T) {
 		}
 	}
 }
+
+// TestScopeDenyUnregisteredToolsWords: in the read scope, NotebookRead
+// and MultiEdit are refused as tools this chat does not have, with no
+// mention of the foreman (a role's chat prints it too); any other
+// unjudged tool keeps the read-scope words, and a call with no root or an
+// unreadable payload keeps the general words.
+func TestScopeDenyUnregisteredToolsWords(t *testing.T) {
+	root := t.TempDir()
+	for _, tool := range []string{"NotebookRead", "MultiEdit"} {
+		payload := hookJSON(tool, root, `{"file_path":"a.md"}`)
+		reason, deny := ReadScopeDeny(root, payload)
+		want := "brigada: this chat does not have the " + tool + " tool; refusing the call"
+		if !deny || reason != want {
+			t.Errorf("%s: ReadScopeDeny = (%q, %v), want (%q, true)", tool, reason, deny, want)
+		}
+		reason, deny = ScopeDeny(nil, payload)
+		if want := "brigada: the call cannot be read against the read scope; refusing it"; !deny || reason != want {
+			t.Errorf("%s with no root: ScopeDeny = (%q, %v), want (%q, true)", tool, reason, deny, want)
+		}
+	}
+	// The refusal names the root's resolved path: macOS temp
+	// directories are links.
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reason, deny := ReadScopeDeny(root, hookJSON("Task", root, `{"prompt":"p"}`))
+	if want := "brigada: the Task call's paths cannot be read against the read scope (" + resolved + "); refusing it"; !deny || reason != want {
+		t.Errorf("another unknown tool: ReadScopeDeny = (%q, %v), want (%q, true)", reason, deny, want)
+	}
+	if reason, deny := ReadScopeDeny(root, []byte("not json")); !deny || reason != "brigada: the call cannot be read against the read scope; refusing it" {
+		t.Errorf("unreadable payload: ReadScopeDeny = (%q, %v)", reason, deny)
+	}
+}

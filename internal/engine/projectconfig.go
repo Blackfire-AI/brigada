@@ -104,8 +104,8 @@ type ProjectConfig struct {
 	// to (§5.2): the text of the deprecated worker_tools alias, "" when the
 	// file sets none. Nothing here interprets it.
 	Permission string
-	// Warnings lists the deprecation notices the file earns, one per
-	// deprecated key it uses, each naming the key and its replacement.
+	// Warnings lists the compatibility notices the file earns, one per
+	// deprecated or removed key it uses.
 	Warnings []string
 }
 
@@ -134,20 +134,22 @@ type yamlValue struct {
 var yamlKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // configSettingKeys are the project settings schema 1 of the shared file
-// may carry (§13.1): the approval rules (the task count, the plan budget,
-// the classes, protected paths and pre-approved tool grants), the gates
-// and land rules (§6.3), the default check, the worker tool policy, the
-// environment step (§5.7), the extra repositories (§5.8), the foreman
+// may carry (§13.1): the approval rules (the task count, the
+// amendment-growth allowance, the plan budget, the classes, protected
+// paths and pre-approved tool grants), the gates
+// and land rules (§6.3), the issue requirement (§6.1), the default
+// check, the worker tool policy, the environment step (§5.7), the check's time bound and
+// parallel bound, the extra repositories (§5.8), the foreman
 // session's rotation threshold (§4.2), the retro offer's threshold
-// (§14.1), the branch-retention window (§13.2) and the issue tracker (§12.2: the forge's kind and base URL,
-// never its token), and nothing else. It is its own list, never
+// (§14.1), the branch-retention window (§13.2) and the issue tracker (§12.2: the forge's kind, base URL
+// and public marking, never its token), and nothing else. It is its own list, never
 // SettingKeys: a setting added for the local store (the wake budget, for
 // one) does not become shared-file policy by being editable.
-var configSettingKeys = []string{SettingApprovalMaxTasks, SettingApprovalBudget, SettingApprovalClasses, SettingApprovalProtectedPaths,
-	SettingApprovalToolGrants, SettingGatePlan, SettingGateLand, SettingGatePush, SettingApprovalTiers, SettingApprovalRestarted, SettingApprovalRetro, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
-	SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools, SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingCheckTimeout,
+var configSettingKeys = []string{SettingApprovalMaxTasks, SettingAmendmentGrowthMaxPct, SettingApprovalBudget, SettingApprovalClasses, SettingApprovalProtectedPaths,
+	SettingApprovalToolGrants, SettingRequesterApprovalRules, SettingGatePlan, SettingGateLand, SettingGatePush, SettingApprovalTiers, SettingApprovalRestarted, SettingApprovalRetro, SettingRequireIssue, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax, SettingAfterRelease, SettingReleaseCITimeout, SettingReleaseRequiredCheck,
+	SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools, SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingCheckTimeout, SettingCheckMaxParallel,
 	SettingExtraRepos, SettingForemanRotateTokens, SettingPlanFiles, SettingPlanFileBranch, SettingBranchRetentionDays,
-	SettingTracker, SettingTrackerURL}
+	SettingTracker, SettingTrackerURL, SettingTrackerPublic}
 
 // ParseProjectConfig parses and validates a project.yaml. Anything but
 // schema 1's keys is refused with the key named: an unknown key, an
@@ -297,6 +299,9 @@ func ParseProjectConfig(content []byte) (ProjectConfig, error) {
 			return ProjectConfig{}, configErr("%s: %s", k, strings.TrimPrefix(err.Error(), ErrInvalidSetting.Error()+": "))
 		}
 		cfg.Values[k] = raw
+		if k == SettingRequesterApprovalRules {
+			cfg.Warnings = append(cfg.Warnings, legacySettingWarning(k))
+		}
 	}
 	if raw, ok := cfg.Values[SettingWorkerTools]; ok {
 		// worker_tools is the deprecated project spelling of the permission
@@ -348,14 +353,14 @@ func settingText(key string, v yamlValue) (string, error) {
 		return "", configErr("%s (line %d) has no value; omit the key to leave it at its default", key, v.line)
 	}
 	switch key {
-	case SettingApprovalMaxTasks, SettingSetupTimeout, SettingCheckTimeout, SettingForemanRotateTokens, SettingBranchRetentionDays, SettingLandBatchMax, SettingRetroMinTasks:
+	case SettingApprovalMaxTasks, SettingAmendmentGrowthMaxPct, SettingSetupTimeout, SettingCheckTimeout, SettingCheckMaxParallel, SettingReleaseCITimeout, SettingForemanRotateTokens, SettingBranchRetentionDays, SettingLandBatchMax, SettingRetroMinTasks:
 		if v.isList || v.quoted {
 			return "", configErr("%s (line %d) must be an integer", key, v.line)
 		}
 		return nonEmpty(key, v, v.scalar)
 	case SettingDefaultCheck, SettingWorkerTools, SettingSetup,
-		SettingGatePlan, SettingGateLand, SettingGatePush, SettingApprovalRestarted, SettingApprovalRetro, SettingLandTarget, SettingAfterLand, SettingLandReady,
-		SettingApprovalBudget, SettingPlanFiles, SettingPlanFileBranch, SettingTracker, SettingTrackerURL:
+		SettingGatePlan, SettingGateLand, SettingGatePush, SettingApprovalRestarted, SettingApprovalRetro, SettingRequireIssue, SettingLandTarget, SettingAfterLand, SettingAfterRelease, SettingLandReady,
+		SettingApprovalBudget, SettingPlanFiles, SettingPlanFileBranch, SettingTracker, SettingTrackerURL, SettingTrackerPublic:
 		if v.isList {
 			return "", configErr("%s (line %d) must be a string, not a list", key, v.line)
 		}
@@ -790,10 +795,14 @@ func (e *Engine) ImportProjectConfigWith(ctx context.Context, repoURL string, co
 	if err != nil {
 		return ImportResult{}, err
 	}
+	branch, err := createBranch(ctx, ErrInvalidSetting)
+	if err != nil {
+		return ImportResult{}, err
+	}
 	var res ImportResult
 	err = e.store.Update(ctx, func(tx *sql.Tx) error {
 		var err error
-		res, err = e.importProjectConfigTx(tx, repoURL, imp, accept)
+		res, err = e.importProjectConfigTx(tx, repoURL, branch, imp, accept)
 		return err
 	})
 	if err != nil {
@@ -881,7 +890,7 @@ func parseProjectImport(repoURL string, content []byte, instructions *string) (p
 // one transaction: settings, provenance and the worker row land together
 // with everything else the caller's transaction holds — the whole-project
 // import (ImportProject) shares it — and roll back with it.
-func (e *Engine) importProjectConfigTx(tx *sql.Tx, repoURL string, imp projectImport, accept bool) (ImportResult, error) {
+func (e *Engine) importProjectConfigTx(tx *sql.Tx, repoURL, branch string, imp projectImport, accept bool) (ImportResult, error) {
 	res := ImportResult{Hash: imp.hash}
 	now := e.cfg.Now()
 	if _, err := e.sweepTx(tx, now); err != nil {
@@ -1056,7 +1065,7 @@ func (e *Engine) importProjectConfigTx(tx *sql.Tx, repoURL string, imp projectIm
 		return ImportResult{}, fmt.Errorf("encode the provenance of project %d: %w", project, err)
 	}
 	if born {
-		project, err = createProjectTx(tx, repoURL, setupDefaultBranch, "", "", now)
+		project, err = createProjectTx(tx, repoURL, branch, "", "", now)
 		if err != nil {
 			return ImportResult{}, err
 		}
@@ -1078,6 +1087,18 @@ func (e *Engine) importProjectConfigTx(tx *sql.Tx, repoURL string, imp projectIm
 	if err != nil {
 		return ImportResult{}, err
 	}
+	// require_issue on with no tracker to read is applied with a
+	// warning (§6.1), whichever of the file's keys made it so.
+	if v.Warning, err = requireIssueWarningTx(tx, project); err != nil {
+		return ImportResult{}, err
+	}
+	// gate_release auto or ask with no readable CI is warned of the same
+	// way: the file's tracker keys may have made it so.
+	warn, err := releaseCIWarningTx(tx, project)
+	if err != nil {
+		return ImportResult{}, err
+	}
+	v.Warning = joinWarnings(v.Warning, warn)
 	res.Settings = &v
 	return res, nil
 }

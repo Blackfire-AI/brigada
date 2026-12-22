@@ -9,7 +9,8 @@ import (
 // The event kinds the engine's log can carry that wake the user (§10).
 // The set is the notification vocabulary: a plan finishing, the
 // foreman's report after a headless turn, the foreman's limit and its
-// budget out (§4.4, §4.3), and the reasons a task parks at
+// budget out (§4.4, §4.3), its stop after a stall, an outage or a prompt
+// too big, when the event is marked announced, and the reasons a task parks at
 // needs_foreman — the same kinds the "needs you" queue reads in
 // `brigada status`. Everything else in the log never notifies.
 const (
@@ -23,6 +24,9 @@ const (
 	KindForemanReport          = "foreman_report"            // a done foreman turn's final message, its report to the user (§3, §10)
 	KindForemanLimited         = "foreman_limited"           // the foreman's CLI hit its subscription limit (§4.4, §10)
 	KindForemanWakeBudgetSpent = "foreman_wake_budget_spent" // the day's foreman wake budget is spent (§4.3, §10)
+	KindForemanWakeStalled     = "foreman_wake_stalled"      // failing turns stopped the foreman; notifies when announced (§10)
+	KindForemanOutageSpent     = "foreman_outage_spent"      // an outage outlasted the foreman's retry window; notifies when announced (§10)
+	KindForemanPromptTooBig    = "foreman_prompt_too_big"    // the foreman's prompt was too big for its CLI; notifies when announced (§10)
 	KindAgentBroken            = "agent_broken"              // an agent was marked broken (§8 "Health", §10)
 	KindPlanUnattended         = "plan_unattended"           // a parked plan the foreman does not hold (§10)
 	KindTaskUnattended         = "task_unattended"           // a task parked at needs_foreman that the foreman does not hold (§10)
@@ -32,6 +36,16 @@ const (
 	// KindPlanAwaitingApproval: a plan is over the approval limit and
 	// waits for the user's yes (§6.3, §10).
 	KindPlanAwaitingApproval = "plan_awaiting_approval"
+	// KindDrainAbandoned: the engine's own drain pause stood with nothing
+	// running, its stop gone (§8.3, §10). Once per pause.
+	KindDrainAbandoned = "drain_abandoned"
+	// KindReleaseSettled: a release ended (§7.1, §10). Only the user's own
+	// request wakes the user; a role's is answered in its inbox.
+	KindReleaseSettled = "release_settled"
+	// KindReleaseHeld: a release waits for the user's approve or reject
+	// (§7.1, §10). Every hold notifies, whoever asked; under ask the
+	// user's own request is never held and writes no event.
+	KindReleaseHeld = "release_held"
 )
 
 // title is the notification's bold line: the one name every banner
@@ -53,6 +67,11 @@ func reportPointer(jobID int64) string {
 // bodyLimit bounds a notification's body line: a check's tail or a
 // review's findings can be long; a banner is not the place for them.
 const bodyLimit = 200
+
+// resetCommands begin the end of a broken reason that names its own reset
+// command, as the engine words a refused setting's, a refused harness's
+// or an outdated CLI's.
+var resetCommands = []string{"; fix it, then `brigada agents reset ", "; update it, then `brigada agents reset ", "; once one exists, bring it back with `brigada agents reset "}
 
 // Event is one log row in the shape the mapper needs: the delivery
 // loop resolves the event's references (the task's plan, the title)
@@ -87,6 +106,10 @@ type Event struct {
 	// ParkKind is the kind of the parking event a task_unattended names;
 	// the webhook's text reads it to keep a check's output off the relay.
 	ParkKind string
+	// Harness and Model name the agent an agent_broken event broke, so
+	// the fallback banner's reset command names the real pair.
+	Harness string
+	Model   string
 	// Retro is true on a retro plan's plan_done, and RetroChanged names
 	// the paths of the texts its retro changed (§14.5, §10).
 	Retro        bool
@@ -153,13 +176,14 @@ func Message(ev Event) (t, body string, ok bool) {
 		}
 		return foremanTitle, body, true
 	case ev.Kind == KindForemanLimited:
-		// Reason is the reset time, empty when the error named none: the
-		// user chooses to wait, switch the foreman, or go on without it.
-		when := "reset time unknown"
-		if ev.Reason != "" {
-			when = "until " + ev.Reason
+		// Reason is the reset time: the user chooses to wait, switch the
+		// foreman, or go on without it. It is empty when the error named
+		// none: waiting never ends such a limit, so only the switch frees
+		// the work (§4.4).
+		if ev.Reason == "" {
+			return title, "the foreman hit its limit (reset time unknown): its work does not resume by itself; switch it with `brigada project foreman`", true
 		}
-		return title, oneLine("the foreman hit its limit ("+when+"): wait, or switch it with `brigada project foreman`", bodyLimit), true
+		return title, oneLine("the foreman hit its limit (until "+ev.Reason+"): wait, or switch it with `brigada project foreman`", bodyLimit), true
 	case ev.Kind == KindForemanWakeBudgetSpent:
 		// Reason is "20/20 today, resets <time>" — the budget spent and
 		// the window's end (§4.3). The user raises it, or sends a
@@ -169,15 +193,45 @@ func Message(ev Event) (t, body string, ok bool) {
 			when = ev.Reason
 		}
 		return title, oneLine("the foreman's wake budget is spent ("+when+"); raise it with `brigada budget --wakes N` or send `brigada ask`", bodyLimit), true
+	case ev.Kind == KindForemanWakeStalled || ev.Kind == KindForemanOutageSpent || ev.Kind == KindForemanPromptTooBig:
+		// Reason is the whole fixed text, and empty for an event that
+		// is not announced.
+		return title, ev.Reason, ev.Reason != ""
 	case ev.Kind == KindAgentBroken:
+		// A reason with its own command keeps it whole: the words before
+		// it are cut, from their end, so the setting's name stays too.
+		for _, cmd := range resetCommands {
+			if i := strings.LastIndex(ev.Reason, cmd); i >= 0 {
+				end := ev.Reason[i:]
+				return title, oneLine("agent broken, "+ev.Reason[:i], max(0, bodyLimit-len(end))) + end, true
+			}
+		}
 		// Reason is "harness/model: why": the user fixes the login or
-		// the runner, then resets the agent.
-		return title, oneLine("agent broken, "+ev.Reason+": fix it, then `brigada agent reset <harness>/<model>`", bodyLimit), true
+		// the runner, then resets the agent. The command names the real
+		// pair and stays whole; the reason gives way to the limit.
+		end := fmt.Sprintf(": fix it, then `brigada agent reset %s/%s`", ev.Harness, ev.Model)
+		return title, oneLine("agent broken, "+ev.Reason, max(0, bodyLimit-len(end))) + end, true
+	case ev.Kind == KindDrainAbandoned:
+		// Reason is the needs-you entry's own words, both ways out
+		// included.
+		reason := ev.Reason
+		if reason == "" {
+			reason = ev.Kind
+		}
+		return title, oneLine(reason, bodyLimit), true
+	case ev.Kind == KindReleaseSettled:
+		// Reason is the settlement's words, empty for a role's request.
+		return title, ev.Reason, ev.Reason != ""
+	case ev.Kind == KindReleaseHeld:
+		// Reason is the hold's words: every hold notifies, whoever asked.
+		return title, ev.Reason, true
 	case ev.Kind == KindPlanAwaitingApproval:
 		// Reason is the limit's words (task count, classes, protected
-		// paths); the user answers with approve or reject.
-		return title, oneLine(fmt.Sprintf("plan #%d needs your approval: %s: `brigada plan approve %d` or `brigada plan reject %d`",
-			ev.PlanID, ev.Reason, ev.PlanID, ev.PlanID), bodyLimit), true
+		// paths); the user answers with approve or reject. The commands
+		// stay whole; the reason gives way to the limit.
+		head := fmt.Sprintf("plan #%d needs your approval: ", ev.PlanID)
+		cmds := fmt.Sprintf(": `brigada plan approve %d` or `brigada plan reject %d`", ev.PlanID, ev.PlanID)
+		return title, head + oneLine(ev.Reason, max(0, bodyLimit-len(head)-len(cmds))) + cmds, true
 	case ev.Kind == KindPlanUnattended:
 		reason := ev.Reason
 		if reason == "" {
@@ -198,6 +252,70 @@ func Message(ev Event) (t, body string, ok bool) {
 		return title, oneLine(fmt.Sprintf("task #%d needs you: %s", ev.TaskID, reason), bodyLimit), true
 	}
 	return "", "", false
+}
+
+// releaseWords is the banner of a release the user asked for from the
+// command line, "" when a role asked. An after_release command's own output
+// stays out of it, as a check's does. After a push with no clear answer it
+// says, before any words the cut may take, that the default branch may hold
+// the candidate; a push_refused with that mark is a branch that is gone.
+func releaseWords(p eventPayload) string {
+	if p.Caller != "user" {
+		return ""
+	}
+	short := func(sha string) string { return sha[:min(len(sha), 12)] }
+	branch := oneLine(p.DefaultBranch, 40)
+	text := fmt.Sprintf("release %d: %s %s", p.Release, strings.ReplaceAll(p.Outcome, "_", " "), short(p.SHA))
+	switch {
+	case p.PushUnclear && p.Outcome == "push_refused":
+		return oneLine(fmt.Sprintf("%s: %s is not on the remote; an earlier push may have reached it with %s", text, branch, short(p.Commit)), bodyLimit)
+	case p.PushUnclear:
+		text += fmt.Sprintf(": %s may already hold %s, look at that branch", branch, short(p.Commit))
+	case p.Outcome == "released":
+		text += " to " + branch
+		result := p.AfterRelease
+		for _, word := range []string{"failed", "unknown"} {
+			if strings.HasPrefix(result, word) {
+				result = word
+			}
+		}
+		if result != "" {
+			text += "; after_release " + result
+		}
+		return oneLine(text, bodyLimit)
+	}
+	if p.Reason != "" {
+		text += ": " + p.Reason
+	}
+	return oneLine(text, bodyLimit)
+}
+
+// heldWords is the banner of a release the gate holds: the decision it
+// waits for, with both commands whole. The branch names give way to the
+// limit first, sharing the room; the changed gate's reason and an
+// unclear push's words are fixed and always whole. The CI page and the
+// issues stay out: the same line goes to the webhook.
+func heldWords(p eventPayload) string {
+	short := func(sha string) string { return sha[:min(len(sha), 12)] }
+	var words string
+	if p.Reason == "gate_release is now never" {
+		words = "; gate_release is now never"
+	}
+	if p.PushUnclear {
+		words += "; an earlier push may have gone through"
+	}
+	head := fmt.Sprintf("release %d needs your approval: ", p.Release)
+	cmds := fmt.Sprintf(": `brigada release approve %d` or `brigada release reject %d`", p.Release, p.Release)
+	sha := short(p.SHA)
+	room := max(0, bodyLimit-len(head)-len(cmds)-len(words)-len(sha)-len("@ -> "))
+	// The names share the room: each keeps up to half, and a short
+	// one's slack goes to the other.
+	land := oneLine(p.LandTarget, room/2)
+	def := oneLine(p.DefaultBranch, room-len(land))
+	if len(def) < room-len(land) {
+		land = oneLine(p.LandTarget, room-len(def))
+	}
+	return head + land + "@" + sha + " -> " + def + cmds + words
 }
 
 // retroChanged words the texts a retro plan changed, as the engine's

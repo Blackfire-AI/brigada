@@ -1,0 +1,8 @@
+-- 0124_role_message_dismissed: a request or a verify a person dismisses
+-- unanswered is closed in a state of its own, 'dismissed', beside sent,
+-- open, answered and overdue in role_messages.state. A dismissed message
+-- that is no request stays 'sent'. SQLite cannot change a CHECK in
+-- place; Go edits the table's stored definition in the migration's
+-- transaction (widenRoleMessageDismissed), leaving every row, index and
+-- foreign key reference untouched, as 0113 and 0114 did. No store before
+-- this migration holds a dismissed message, so no row changes.

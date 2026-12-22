@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/caps"
@@ -22,6 +23,20 @@ import (
 // the job is parked only after it has spent a whole TTL with a free
 // slot nobody took.
 //
+// A runner that reported a restart drain (§5.1) counts as full whatever
+// its running job count, including a slot that was already free when the
+// drain began, and its mark wins over the polling exception: a draining
+// runner does not poll. The drain marks are read once per sweep under
+// drainMu. A draining runner still sends heartbeats for its running jobs
+// and each counts as a sighting, so the away rule for turns does not hold
+// during the drain itself. The drain hold ends when the runner registers
+// again (its register clears the mark), and the queue clock starts anew
+// there as when a slot frees. If the draining runner disappears, nothing
+// is held for good: turns pass to the away hold once their runner's
+// sightings age past the away window, and once its agents go stale past
+// the runner-stale window task-kind jobs' runner hold lifts too and
+// today's queue-TTL rule applies.
+//
 // A job waiting for a cooling agent is the same kind of wait, held on
 // its own layer by cooling.go; no runner counts as a candidate for it
 // here, since no agent is eligible while the quota cools.
@@ -36,17 +51,26 @@ type runnerSlot struct {
 	harnesses      []string // the harnesses it offered on its latest poll
 	harnessesKnown bool
 
-	retro bool // whether it advertised retro (§14.3)
+	retro   bool // whether it advertised retro (§14.3)
+	release bool // whether it advertised release (§7.1)
 }
 
 // holdBusyRunnersTx stamps the runner-layer hold on every queued job
-// that has at least one candidate runner, all of them at capacity, and
-// lifts a runner-layer hold whose candidates have a free slot again —
-// restarting the TTL clock at that moment. A job with no candidate
-// runner at all is left alone: today's TTL and park apply to it. polling
-// is the runner whose lease poll triggered the sweep, 0 for any other
-// call: it is asking for work, so it has a free slot.
+// that has at least one candidate runner, all of them at capacity or
+// draining, and lifts a runner-layer hold whose candidates have a free
+// slot again — restarting the TTL clock at that moment. A job with no
+// candidate runner at all is left alone: today's TTL and park apply to
+// it. polling is the runner whose lease poll triggered the sweep, 0 for
+// any other call: it is asking for work, so it has a free slot — unless
+// it has reported a drain, whose mark decides instead.
 func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) error {
+	e.drainMu.Lock()
+	draining := make(map[int64]bool, len(e.draining))
+	for id, on := range e.draining {
+		draining[id] = on
+	}
+	e.drainMu.Unlock()
+
 	rows, err := tx.Query("SELECT id, max_parallel, labels, harnesses, capabilities FROM runners ORDER BY id")
 	if err != nil {
 		return fmt.Errorf("list runners: %w", err)
@@ -77,6 +101,7 @@ func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) err
 			r.harnessesKnown = true
 		}
 		r.retro = capabilityListed(capabilities, CapabilityRetro)
+		r.release = capabilityListed(capabilities, CapabilityRelease)
 		runners = append(runners, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -170,6 +195,9 @@ func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) err
 			if needsRetro && !r.retro {
 				continue
 			}
+			if j.Kind == KindRelease && !r.release {
+				continue
+			}
 			// The lease's own rule: a job pinned to a harness goes only
 			// to a runner whose poll offers it, whatever it registered.
 			// A runner whose offer is not recorded yet is unknown, so it
@@ -181,7 +209,7 @@ func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) err
 				continue
 			}
 			if usesKeySession(j) {
-				free, err := affinityFreeTx(tx, j.Key, r.id)
+				free, err := affinityFreeTx(tx, j, r.id)
 				if err != nil {
 					return err
 				}
@@ -189,11 +217,11 @@ func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) err
 					continue
 				}
 			}
-			agents, _, err := eligibleAgentsTx(tx, &e.cfg, nil, r.id, j, kindClass(j.Kind), nowStr)
+			av, err := e.agentAvailabilityTx(tx, j, r.id, now, false)
 			if err != nil {
 				return err
 			}
-			if len(agents) == 0 {
+			if len(av.available) == 0 {
 				continue
 			}
 			if candidates == 0 {
@@ -201,8 +229,10 @@ func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) err
 			}
 			candidates++
 			// A runner polling right now has a free slot, whatever the
-			// count says: a full runner does not poll.
-			if r.id != polling && usage.Runner[r.id] >= r.limit {
+			// count says: a full runner does not poll. A draining runner
+			// does not poll either, so its mark counts as full whatever
+			// its running job count and beats the polling exception.
+			if draining[r.id] || (r.id != polling && usage.Runner[r.id] >= r.limit) {
 				busy++
 			}
 		}
@@ -242,8 +272,16 @@ func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) err
 // it (§10): the job, its task and kind, and the layer that has no room
 // — "runner" is a job waiting for a runner slot, "cooling" one waiting
 // for its agent's quota to reset: Agent ("harness/model") is the one
-// whose cooling ends first and Until when; "no_pair" is a foreman turn
-// waiting for a runner agent that offers its harness/model, named by Agent;
+// whose cooling ends first and Until when; "no_pair" is a foreman turn or
+// legacy queued role row waiting for a runner agent that offers its
+// harness/model, named by Agent; "broken" is a foreman's turn or a legacy
+// queued role row whose agents are all broken or on away runners: Agent is
+// one of them, Broken why in a word of brigada's
+// own (brokenWord), never the stored reason — harness, when brigada refuses
+// the agent's harness whole, which has no setting of the user's to fix — and
+// Until its next probe, when
+// one lies ahead; LastSeen is the named agent's own runner sighting when
+// that runner is away, and Runner the tied runner's id when the turn has one;
 // "no_retro" is a retro's job waiting for a runner that advertises retro
 // (§14.3).
 // Key is the held instance the cap hold stamped (cap_held_key, §8.1, §12.2)
@@ -253,28 +291,32 @@ func (e *Engine) holdBusyRunnersTx(tx *sql.Tx, now time.Time, polling int64) err
 // A queued job of a paused scope is never a HeldJob: the pause holds it
 // (§8.3), and StatusInfo.Pauses counts it.
 type HeldJob struct {
-	ID     int64  `json:"id"`
-	TaskID int64  `json:"task_id,omitempty"`
-	Kind   string `json:"kind"`
-	Layer  string `json:"layer"`
-	Since  string `json:"since,omitempty"`
-	Agent  string `json:"agent,omitempty"`
-	Until  string `json:"until,omitempty"`
-	Key    string `json:"key,omitempty"`
+	ID       int64  `json:"id"`
+	TaskID   int64  `json:"task_id,omitempty"`
+	Kind     string `json:"kind"`
+	Layer    string `json:"layer"`
+	Since    string `json:"since,omitempty"`
+	Agent    string `json:"agent,omitempty"`
+	Until    string `json:"until,omitempty"`
+	Broken   string `json:"broken,omitempty"`
+	Key      string `json:"key,omitempty"`
+	LastSeen string `json:"last_seen,omitempty"`
+	Runner   int64  `json:"runner,omitempty"`
 }
 
 // statusHeldTx lists the queued jobs held by a full cap layer, oldest
 // first. A queued job of a paused scope is not listed, whatever hold it
 // was stamped with: the pause holds it, and the status counts it under
 // the pause (§8.3, LivePause.Queued), never as a wait for a slot.
-func statusHeldTx(tx *sql.Tx, project int64) ([]HeldJob, error) {
+func (e *Engine) statusHeldTx(tx *sql.Tx, project int64, now time.Time) ([]HeldJob, error) {
 	query := `SELECT j.id, COALESCE(j.task_id, 0), j.kind, j.cap_held_layer, COALESCE(j.cap_held_at, ''),
 		CASE WHEN j.cap_held_layer = '` + layerNoPair + `' THEN COALESCE(j.cap_held_key, '') ELSE COALESCE(a.harness || '/' || a.model, '') END,
-		COALESCE(a.cooling_until, ''), COALESCE(j.cap_held_key, '')
-		FROM jobs j LEFT JOIN agents a ON j.cap_held_layer = '` + layerCooling + `' AND CAST(a.id AS TEXT) = j.cap_held_key
-		WHERE j.project_id IN (SELECT id FROM projects WHERE archived_at IS NULL) AND j.status = 'queued' AND j.cap_held_layer IS NOT NULL
+		COALESCE(CASE WHEN j.cap_held_layer = '` + layerCooling + `' THEN a.cooling_until WHEN a.probe_at > ? THEN a.probe_at END, ''),
+		COALESCE(j.cap_held_key, ''), CASE WHEN j.cap_held_layer = '` + layerBroken + `' AND a.health = 'broken' THEN a.health_reason ELSE '' END
+		FROM jobs j LEFT JOIN agents a ON j.cap_held_layer IN ('` + layerCooling + `', '` + layerBroken + `') AND CAST(a.id AS TEXT) = j.cap_held_key
+		WHERE ` + statusJobsSQL("j") + ` AND j.status = 'queued' AND j.cap_held_layer IS NOT NULL
 		AND NOT ` + heldByPauseSQL("j")
-	var args []any
+	args := []any{fmtTime(now)}
 	if project != 0 {
 		query += " AND j.project_id = ?"
 		args = append(args, project)
@@ -287,10 +329,47 @@ func statusHeldTx(tx *sql.Tx, project int64) ([]HeldJob, error) {
 	out := []HeldJob{}
 	for rows.Next() {
 		var h HeldJob
-		if err := rows.Scan(&h.ID, &h.TaskID, &h.Kind, &h.Layer, &h.Since, &h.Agent, &h.Until, &h.Key); err != nil {
+		if err := rows.Scan(&h.ID, &h.TaskID, &h.Kind, &h.Layer, &h.Since, &h.Agent, &h.Until, &h.Key, &h.Broken); err != nil {
 			return nil, fmt.Errorf("list the held jobs: %w", err)
+		}
+		h.Broken = brokenWord(h.Broken)
+		if h.Layer == layerBroken {
+			j, err := loadJobTx(tx, h.ID)
+			if err != nil {
+				return nil, err
+			}
+			av, err := e.agentAvailabilityTx(tx, j, 0, now, true)
+			if err != nil {
+				return nil, err
+			}
+			if lastSeen, away := av.lastSeenAway(h.Key); away {
+				h.LastSeen = lastSeen
+				h.Runner = av.tiedRunner
+			}
 		}
 		out = append(out, h)
 	}
 	return out, rows.Err()
+}
+
+// brokenWord is the fixed word HeldJob.Broken carries for a broken agent's
+// stored reason, which may quote the provider; "" is an agent ready again,
+// and harness a harness brigada refuses whole, which has no setting of the
+// user's to fix.
+func brokenWord(reason string) string {
+	switch {
+	case reason == "" || reason == brokenAuth:
+		return reason
+	case isModelReason(reason):
+		return "model"
+	case reason == brokenFailures:
+		return "failures"
+	case reason == brokenStale:
+		return "stale"
+	case isCLITooOldReason(reason):
+		return "too_old"
+	case strings.HasPrefix(reason, harnessRefusalPrefix):
+		return "harness"
+	}
+	return "setting" // settingReason has no constant
 }

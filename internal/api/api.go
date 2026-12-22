@@ -24,7 +24,11 @@ type Server struct {
 	log       *slog.Logger
 	tokens    []token
 	idemLocks keyLocks
-	inFlight  atomic.Int64
+	// idemBusy overrides idemBusyBudget; a test shortens it.
+	idemBusy time.Duration
+	inFlight atomic.Int64
+	// patterns are the mux patterns Handler registered, in order.
+	patterns []string
 }
 
 // New builds the API server: it loads the token file — refusing one
@@ -50,102 +54,124 @@ func New(ctx context.Context, st *store.Store, eng *engine.Engine, log *slog.Log
 // mux is served on a Unix socket (Listen).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/health", s.handleHealth)
-	mux.HandleFunc("/v1/status", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleStatus))
-	mux.HandleFunc("/v1/stats", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleStats))
+	// Every pattern is recorded as it is registered, so the authority
+	// table's test can tell a route with no entry (authority.go).
+	s.patterns = s.patterns[:0]
+	handle := func(pattern string, h http.HandlerFunc) {
+		s.patterns = append(s.patterns, pattern)
+		mux.HandleFunc(pattern, h)
+	}
+	handle("/v1/health", s.handleHealth)
+	handle("/v1/status", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleStatus))
+	// Who the caller is (§12.1): every token the API knows but a
+	// runner's; the MCP bridge reads it to tell the identities apart.
+	handle("/v1/whoami", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleWhoami))
+	handle("/v1/stats", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleStats))
 	// The retros group (§12.1, §14.5): read-only, behind `brigada retro`.
-	mux.HandleFunc("/v1/retros", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleRetroList))
-	mux.HandleFunc("/v1/retros/{id}", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleRetroGet))
-	mux.HandleFunc("/v1/agents/reset", s.authed([]string{roleClient, roleAdmin}, s.handleAgentReset))
-	mux.HandleFunc("/v1/capacity", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.handleCapacity))
-	mux.HandleFunc("/v1/runner/register", s.authed([]string{roleRunner}, s.handleRegister))
-	mux.HandleFunc("/v1/runner/lease", s.authed([]string{roleRunner}, s.withRunner(s.handleLease)))
-	mux.HandleFunc("/v1/runner/heartbeat", s.authed([]string{roleRunner}, s.withRunner(s.handleHeartbeat)))
-	mux.HandleFunc("/v1/runner/complete", s.authed([]string{roleRunner}, s.withRunner(s.handleComplete)))
-	mux.HandleFunc("/v1/runner/release", s.authed([]string{roleRunner}, s.withRunner(s.handleRelease)))
-	mux.HandleFunc("/v1/runner/land-progress", s.authed([]string{roleRunner}, s.withRunner(s.handleLandProgress)))
-	mux.HandleFunc("/v1/runner/draining", s.authed([]string{roleRunner}, s.withRunner(s.handleDraining)))
-	mux.HandleFunc("/v1/runner/artifacts", s.authed([]string{roleRunner}, s.withRunner(s.handleArtifactUpload)))
-	mux.HandleFunc("/v1/runner/probes", s.authed([]string{roleRunner}, s.withRunner(s.handleProbes)))
-	mux.HandleFunc("/v1/runner/probes/report", s.authed([]string{roleRunner}, s.withRunner(s.handleProbeReport)))
+	handle("/v1/retros", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleRetroList))
+	handle("/v1/retros/{id}", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleRetroGet))
+	handle("/v1/agents/reset", s.authed([]string{roleClient, roleAdmin}, s.handleAgentReset))
+	// A release of the land target to the default branch (§7.1): the
+	// client or admin token asks as the user.
+	handle("/v1/releases", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handleReleaseRequest)))
+	// The user's decision on a held release (§7.1): client and admin only,
+	// never the foreman.
+	handle("/v1/releases/{id}/approve", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handleReleaseDecision(true))))
+	handle("/v1/releases/{id}/reject", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handleReleaseDecision(false))))
+	handle("/v1/capacity", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.handleCapacity))
+	handle("/v1/runner/register", s.authed([]string{roleRunner}, s.handleRegister))
+	handle("/v1/runner/lease", s.authed([]string{roleRunner}, s.withRunner(s.handleLease)))
+	handle("/v1/runner/heartbeat", s.authed([]string{roleRunner}, s.withRunner(s.handleHeartbeat)))
+	handle("/v1/runner/complete", s.authed([]string{roleRunner}, s.withRunner(s.handleComplete)))
+	handle("/v1/runner/release", s.authed([]string{roleRunner}, s.withRunner(s.handleRelease)))
+	handle("/v1/runner/land-progress", s.authed([]string{roleRunner}, s.withRunner(s.handleLandProgress)))
+	handle("/v1/runner/draining", s.authed([]string{roleRunner}, s.withRunner(s.handleDraining)))
+	handle("/v1/runner/artifacts", s.authed([]string{roleRunner}, s.withRunner(s.handleArtifactUpload)))
+	handle("/v1/runner/probes", s.authed([]string{roleRunner}, s.withRunner(s.handleProbes)))
+	handle("/v1/runner/probes/report", s.authed([]string{roleRunner}, s.withRunner(s.handleProbeReport)))
 	// Landings detected from the default branch's trailers (§7.1): the
 	// runner's headless foreman turn and the client's attach both refresh
 	// the checkout and report here, so the runner and client roles share
 	// it; the foreman has no shell to read the branch with, so its role
 	// is not among them.
-	mux.HandleFunc("/v1/landed", s.authed([]string{roleRunner, roleClient, roleAdmin}, s.handleLanded))
-	mux.HandleFunc("/v1/synced", s.authed([]string{roleRunner, roleClient, roleAdmin}, s.handleSync))
-	mux.HandleFunc("/v1/history", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleHistory))
+	handle("/v1/landed", s.authed([]string{roleRunner, roleClient, roleAdmin}, s.handleLanded))
+	handle("/v1/synced", s.authed([]string{roleRunner, roleClient, roleAdmin}, s.handleSync))
+	handle("/v1/history", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleHistory))
 	// The foreman's issue read (§12.1 issues, §12.2): GET alone, the
 	// foreman role alone — the repository comes from the token's own
 	// project, never from the call.
-	mux.HandleFunc("/v1/issues/{number}", s.authed([]string{roleForeman}, s.handleIssueGet))
-	mux.HandleFunc("/v1/artifacts/{id}", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleArtifactGet))
-	mux.HandleFunc("/v1/jobs", s.authed([]string{roleAdmin}, s.idempotent(s.handleSubmit)))
-	mux.HandleFunc("/v1/tasks", s.authed([]string{roleAdmin}, s.idempotent(s.handleTaskSubmit)))
-	mux.HandleFunc("/v1/tasks/{id}", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.handleTaskGet))
-	mux.HandleFunc("/v1/tasks/{id}/land", s.authed([]string{roleClient, roleAdmin}, s.handleTaskLand))
+	handle("/v1/issues/{number}", s.authed([]string{roleForeman}, s.handleIssueGet))
+	handle("/v1/artifacts/{id}", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleArtifactGet))
+	handle("/v1/jobs", s.authed([]string{roleAdmin}, s.idempotent(s.handleSubmit)))
+	handle("/v1/tasks", s.authed([]string{roleAdmin}, s.idempotent(s.handleTaskSubmit)))
+	handle("/v1/tasks/{id}", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.handleTaskGet))
+	handle("/v1/tasks/{id}/land", s.authed([]string{roleClient, roleAdmin}, s.handleTaskLand))
 	// The user's decision on a land-gate hold, and on the push gate
 	// (§6.3): client and admin tokens only — the foreman has no tool to
 	// pass either gate, and no MCP set offers one.
-	mux.HandleFunc("/v1/tasks/{id}/land/approve", s.authed([]string{roleClient, roleAdmin}, s.handleTaskLandDecision(true)))
-	mux.HandleFunc("/v1/tasks/{id}/land/reject", s.authed([]string{roleClient, roleAdmin}, s.handleTaskLandDecision(false)))
-	mux.HandleFunc("/v1/push/approve", s.authed([]string{roleClient, roleAdmin}, s.handlePushApprove))
+	handle("/v1/tasks/{id}/land/approve", s.authed([]string{roleClient, roleAdmin}, s.handleTaskLandDecision(true)))
+	handle("/v1/tasks/{id}/land/reject", s.authed([]string{roleClient, roleAdmin}, s.handleTaskLandDecision(false)))
+	handle("/v1/push/approve", s.authed([]string{roleClient, roleAdmin}, s.handlePushApprove))
 	// The dispatch group (§8.3, §12.1): pause and resume, scoped to the
 	// engine or to one project by its repo URL. Client and admin only,
 	// as plan approval is: a foreman credential cannot call them.
-	mux.HandleFunc("/v1/pause", s.authed([]string{roleClient, roleAdmin}, s.handlePause))
-	mux.HandleFunc("/v1/resume", s.authed([]string{roleClient, roleAdmin}, s.handleResume))
+	handle("/v1/pause", s.authed([]string{roleClient, roleAdmin}, s.handlePause))
+	handle("/v1/resume", s.authed([]string{roleClient, roleAdmin}, s.handleResume))
 	// Foreman mutations: a headless turn's lease token or an attached
 	// chat's hold token, scoped to its project, needs nothing more.
-	mux.HandleFunc("/v1/tasks/{id}/answer", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handleTaskAnswer)))
-	mux.HandleFunc("/v1/tasks/{id}/restart", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handleTaskRestart)))
-	mux.HandleFunc("/v1/tasks/{id}/land-retry", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handleTaskLandRetry)))
-	mux.HandleFunc("/v1/tasks/retire", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handleTaskRetire)))
-	mux.HandleFunc("/v1/plans", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handlePlanCreate)))
-	mux.HandleFunc("/v1/plans/{id}/amend", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handlePlanAmend)))
-	mux.HandleFunc("/v1/plans/{id}/accept", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handlePlanAccept)))
-	mux.HandleFunc("/v1/foreman/ask-user", s.authed([]string{roleForeman}, s.idempotent(s.handleAskUser)))
+	handle("/v1/tasks/{id}/answer", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handleTaskAnswer)))
+	handle("/v1/tasks/{id}/restart", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handleTaskRestart)))
+	handle("/v1/tasks/{id}/land-retry", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handleTaskLandRetry)))
+	handle("/v1/tasks/{id}/commit-message", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handleTaskCommitMessage)))
+	handle("/v1/tasks/{id}/wait", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handleTaskWait)))
+	handle("/v1/tasks/retire", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handleTaskRetire)))
+	handle("/v1/plans", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handlePlanCreate)))
+	handle("/v1/plans/{id}/amend", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handlePlanAmend)))
+	handle("/v1/plans/{id}/accept", s.authed([]string{roleForeman, roleClient, roleAdmin}, s.idempotent(s.handlePlanAccept)))
+	handle("/v1/foreman/ask-user", s.authed([]string{roleForeman}, s.idempotent(s.handleAskUser)))
 	// The foreman's retro_decline (§12.2, §14.1): the answer to its own
 	// project's open offer, so the foreman token alone.
-	mux.HandleFunc("/v1/foreman/retro-decline", s.authed([]string{roleForeman}, s.idempotent(s.handleRetroDecline)))
+	handle("/v1/foreman/retro-decline", s.authed([]string{roleForeman}, s.idempotent(s.handleRetroDecline)))
 	// The foreman's retro_mark (§12.2, §14.1): a mark on a task of its
 	// own project, so the foreman token alone.
-	mux.HandleFunc("/v1/foreman/retro-mark", s.authed([]string{roleForeman}, s.idempotent(s.handleRetroMark)))
+	handle("/v1/foreman/retro-mark", s.authed([]string{roleForeman}, s.idempotent(s.handleRetroMark)))
 	// The user's yes or no on a plan over the approval limit (§6.3): no
 	// foreman role, the foreman never confirms its own plans.
-	mux.HandleFunc("/v1/plans/{id}/approve", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handlePlanDecision(true))))
-	mux.HandleFunc("/v1/plans/{id}/reject", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handlePlanDecision(false))))
+	handle("/v1/plans/{id}/approve", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handlePlanDecision(true))))
+	handle("/v1/plans/{id}/reject", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handlePlanDecision(false))))
 	// The attach hold (§4.2 item 1): the client or admin takes the
 	// foreman for an attached chat, heartbeats and releases it; the
 	// foreman role long-polls the project's events.
-	mux.HandleFunc("/v1/foreman/attach", s.authed([]string{roleClient, roleAdmin}, s.handleForemanAttach))
-	mux.HandleFunc("/v1/foreman/heartbeat", s.authed([]string{roleClient, roleAdmin}, s.handleForemanHeartbeat))
-	mux.HandleFunc("/v1/foreman/release", s.authed([]string{roleClient, roleAdmin}, s.handleForemanRelease))
-	mux.HandleFunc("/v1/foreman/messages", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handleForemanAsk)))
-	mux.HandleFunc("/v1/reviews", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handleReview)))
-	mux.HandleFunc("/v1/events", s.authed([]string{roleForeman}, s.handleForemanEvents))
-	mux.HandleFunc("/v1/jobs/{id}", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleJobGet))
-	mux.HandleFunc("/v1/jobs/{id}/cancel", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.idempotent(s.handleJobCancel)))
-	mux.HandleFunc("/v1/admin/fence-epoch", s.authed([]string{roleAdmin}, s.idempotent(s.handleFenceEpoch)))
+	handle("/v1/foreman/attach", s.authed([]string{roleClient, roleAdmin}, s.handleForemanAttach))
+	handle("/v1/foreman/heartbeat", s.authed([]string{roleClient, roleAdmin}, s.handleForemanHeartbeat))
+	handle("/v1/foreman/release", s.authed([]string{roleClient, roleAdmin}, s.handleForemanRelease))
+	handle("/v1/foreman/messages", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handleForemanAsk)))
+	handle("/v1/reviews", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handleReview)))
+	handle("/v1/events", s.authed([]string{roleForeman}, s.handleForemanEvents))
+	handle("/v1/jobs/{id}", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.handleJobGet))
+	handle("/v1/jobs/{id}/cancel", s.authed([]string{roleClient, roleAdmin, roleForeman}, s.idempotent(s.handleJobCancel)))
+	handle("/v1/admin/fence-epoch", s.authed([]string{roleAdmin}, s.idempotent(s.handleFenceEpoch)))
 	// The foreman's harness and model (§4.1): PUT chooses them, GET reads
 	// them back; the role sets differ per method, so the handler checks.
-	mux.HandleFunc("/v1/projects/archive", s.authed([]string{roleClient, roleAdmin}, s.handleProjectArchive))
-	mux.HandleFunc("/v1/projects/foreman", s.authed(nil, s.handleProjectForeman))
-	mux.HandleFunc("/v1/projects", s.authed([]string{roleClient, roleAdmin}, s.handleProjectList))
+	handle("/v1/projects/archive", s.authed([]string{roleClient, roleAdmin}, s.handleProjectArchive))
+	handle("/v1/projects/foreman", s.authed(nil, s.handleProjectForeman))
+	handle("/v1/projects", s.authed([]string{roleClient, roleAdmin}, s.handleProjectList))
+	// The correction of a recorded default branch (§7.1): client and admin
+	// tokens only, for it moves where approved work lands.
+	handle("/v1/projects/default-branch", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handleDefaultBranchCorrect)))
 	// The project's editable settings (§6.3): PUT sets, GET reads.
-	mux.HandleFunc("/v1/projects/settings", s.authed(nil, s.handleProjectSettings))
+	handle("/v1/projects/settings", s.authed(nil, s.handleProjectSettings))
 	// The foreman wake budget (§4.3): GET reads it, PUT sets it and
 	// re-evaluates the waiting wake.
-	mux.HandleFunc("/v1/budget", s.authed(nil, s.handleBudget))
+	handle("/v1/budget", s.authed(nil, s.handleBudget))
 	// Explicit import of the repo's .brigada/project.yaml (§13.1): the
 	// client sends the file's content.
-	mux.HandleFunc("/v1/projects/import", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handleProjectImport)))
+	handle("/v1/projects/import", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handleProjectImport)))
 	// A local override of one role's instruction text (§5.9): the client
 	// read the text; the engine never reads a path.
-	mux.HandleFunc("/v1/projects/role-instructions", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handleRoleInstructionsSet)))
+	handle("/v1/projects/role-instructions", s.authed([]string{roleClient, roleAdmin}, s.idempotent(s.handleRoleInstructionsSet)))
 	// The mux's own 404 is plain text; the API speaks JSON everywhere.
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	handle("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, codeNotFound, "no such endpoint")
 	})
 	return s.counting(mux)

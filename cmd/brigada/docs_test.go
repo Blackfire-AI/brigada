@@ -15,12 +15,15 @@ import (
 	"unicode"
 )
 
-// The docs verifier. It checks, for GUIDE.md, COMPATIBILITY.md and
-// CHANGELOG.md, and for the design index and its section files, that every
-// relative link and heading anchor resolves, and
-// for GUIDE.md's code blocks that every `brigada ...` line names a command
-// that exists with flags that command accepts. A third part asserts what the
-// docs must say about instructions and skills.
+// The docs verifier. It checks, for GUIDE.md and its fifteen section pages
+// under docs/guide/, COMPATIBILITY.md and CHANGELOG.md, for the documents
+// that link into the guide (README.md, CONTRIBUTING.md, SECURITY.md,
+// docs/TERMS.md, docs/product.md and docs/glossary.md), and
+// for the design index and its section files, that every relative link and
+// heading anchor resolves, and for the guide's code blocks that every
+// `brigada ...` line names a command that exists with flags that command
+// accepts. A third part asserts what the docs must say about instructions
+// and skills.
 //
 // FLAG METHOD. The command table (commands, and the subcommand tables of
 // main.go and dispatch.go) holds names and no flags, and the flags are
@@ -38,8 +41,20 @@ import (
 // of subcommands a command handles inside itself (land approve, agents add,
 // agents remove).
 
-// docsFiles are the documents the verifier covers, relative to this package.
-var docsFiles = []string{docPath("docs/GUIDE.md"), docPath("docs/COMPATIBILITY.md"), docPath("CHANGELOG.md")}
+// docsFiles are the documents the verifier covers, relative to this package:
+// the guide's entry page and section pages, and the files that link into
+// them, so an inbound link is checked too.
+var docsFiles = append([]string{
+	docPath("docs/GUIDE.md"),
+	docPath("docs/COMPATIBILITY.md"),
+	docPath("CHANGELOG.md"),
+	docPath("README.md"),
+	docPath("CONTRIBUTING.md"),
+	docPath("SECURITY.md"),
+	docPath("docs/TERMS.md"),
+	docPath("docs/product.md"),
+	docPath("docs/glossary.md"),
+}, guidePages...)
 
 // repoRoot is absolute, resolved at start: other tests change directory.
 var repoRoot, _ = filepath.Abs("../..")
@@ -683,13 +698,9 @@ func TestDesignLinksAndAnchors(t *testing.T) {
 }
 
 func TestDocsCommandLines(t *testing.T) {
-	text, err := os.ReadFile(docPath("docs/GUIDE.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines := codeBlockCommands(string(text))
+	lines := codeBlockCommands(guideCorpus(t))
 	if len(lines) < 5 {
-		t.Fatalf("found only %d brigada command lines in GUIDE.md's code blocks", len(lines))
+		t.Fatalf("found only %d brigada command lines in the guide's code blocks", len(lines))
 	}
 	c := newCommandChecker(t)
 	for _, l := range lines {
@@ -711,7 +722,7 @@ func TestDocsContent(t *testing.T) {
 	if !requireNewDocs {
 		t.Skip("requireNewDocs is false: the docs task flips it once GUIDE, COMPATIBILITY and CHANGELOG say it")
 	}
-	report(t, checkNewDocs(read(docPath("docs/GUIDE.md")), read(docPath("docs/COMPATIBILITY.md")), read(docPath("CHANGELOG.md"))))
+	report(t, checkNewDocs(guideCorpus(t), read(docPath("docs/COMPATIBILITY.md")), read(docPath("CHANGELOG.md"))))
 }
 
 // The negative tests prove the helpers fail when they should.

@@ -14,6 +14,10 @@
 // session (§4.2 item 1) runs the script with the terminal's streams —
 // so the prompt rides in BRIGADA_FAKE_PROMPT instead — and
 // BRIGADA_FAKE_SESSION holding the new session id the client generated.
+//
+// With PromptArg set the headless prompt is the script's last argument,
+// after -p, and stdin is empty: the form of the CLIs that take their
+// prompt on the command line (kimi, opencode, qwen-code).
 package fake
 
 import (
@@ -34,6 +38,9 @@ type Adapter struct {
 	// "Health"): its exit code is the probe's answer, 0 passing. Empty
 	// means a passing no-op, so a test that never probes is unaffected.
 	ProbeScript string
+	// PromptArg hands the headless prompt over as one command-line
+	// argument, `-p <prompt>`, instead of on stdin.
+	PromptArg bool
 }
 
 var _ adapter.Adapter = (*Adapter)(nil)
@@ -57,9 +64,10 @@ func (a *Adapter) ProbeCommand(ctx context.Context) *exec.Cmd {
 }
 
 // Command implements adapter.Adapter: run the script in workdir with
-// the prompt on stdin. The resume session id and the MCP config path
-// ride in the environment, never the prompt: they are the adapter's
-// plumbing, not the worker's business.
+// the prompt on stdin, or as its last argument with PromptArg. The
+// resume session id and the MCP config path ride in the environment,
+// never the prompt: they are the adapter's plumbing, not the worker's
+// business.
 func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*exec.Cmd, error) {
 	// The grant's permission value rides the command line as the fake
 	// CLI's own permission flag, so a test sees what the runner passed.
@@ -67,14 +75,20 @@ func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*ex
 	if job.Permission != "" {
 		args = append(args, "--permission", job.Permission)
 	}
+	if a.PromptArg {
+		args = append(args, "-p", job.Prompt)
+	}
 	cmd := exec.Command(a.Script, args...)
 	cmd.Dir = workdir
-	cmd.Stdin = strings.NewReader(job.Prompt)
+	if !a.PromptArg {
+		cmd.Stdin = strings.NewReader(job.Prompt)
+	}
 	cmd.Env = append(os.Environ(),
 		"BRIGADA_FAKE_RESUME="+resumeSessionID,
 		"BRIGADA_FAKE_MCP_CONFIG="+job.MCPConfig,
 		"BRIGADA_FAKE_READ_DIRS="+strings.Join(job.ReadDirs, "\n"),
 		"BRIGADA_FAKE_EFFORT="+job.Effort,
+		"BRIGADA_FAKE_JOB_KIND="+string(job.Kind),
 	)
 	return cmd, nil
 }
@@ -96,6 +110,7 @@ func (a *Adapter) AttachCommand(job adapter.Job, workdir, resumeSessionID, newSe
 		"BRIGADA_FAKE_PROMPT="+job.Prompt,
 		"BRIGADA_FAKE_STATUS_LINE="+job.StatusLine,
 	)
+	cmd.Env = append(cmd.Env, job.Env...)
 	return cmd, nil
 }
 

@@ -8,8 +8,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
 	"github.com/Blackfire-AI/brigada/internal/api"
@@ -45,7 +47,14 @@ type parentChild struct {
 	remote string
 	skip   string // why the child is not a candidate; empty = a candidate
 	known  bool
+	branch string // the default branch a known child's project records
+
+	plan branchPlan // what the plan showed of a picked child's default branch
 }
+
+// knownBranchLine is all init in a parent folder says of correcting a
+// recorded default branch: only init in the repository does that.
+const knownBranchLine = "The default branch of a project brigada already knows is checked by running `brigada init` inside that repository."
 
 // scanParent lists the direct children of dir that could be projects. It
 // reads the folder one level deep only: hidden entries are left out,
@@ -218,6 +227,13 @@ func runInitParent(ctx context.Context, dir string, opts parentOptions, common *
 			return fail(stderr, err)
 		}
 	}
+	configPath := rt.configPath
+	if configPath == "" {
+		configPath = lifecycle.DefaultConfigPath()
+	}
+	if err := guardConfigWrite(configPath); err != nil {
+		return fail(stderr, err)
+	}
 	canAsk := !opts.yes && !opts.probe
 	ask := func(prompt string) (string, error) {
 		fmt.Fprintln(stdout, strings.TrimSpace(prompt))
@@ -233,31 +249,44 @@ func runInitParent(ctx context.Context, dir string, opts parentOptions, common *
 
 	// Known or new is read from a running engine; init starts none to look.
 	var engineProjects []engine.ProjectInfo
+	var running *api.Client
 	engineUp := false
 	if lifecycle.EngineRunning(ctx, rt.paths.Socket) {
 		if _, secret, err := lifecycle.TokenForRole(rt.paths.Tokens, "client"); err == nil {
-			if list, err := api.NewClient(rt.paths.Socket, secret).Projects(ctx); err == nil {
-				engineProjects, engineUp = list, true
+			client := api.NewClient(rt.paths.Socket, secret)
+			if list, err := client.Projects(ctx); err == nil {
+				engineProjects, engineUp, running = list, true, client
 			}
 		}
 	}
 	for i := range children {
 		for _, p := range engineProjects {
 			if children[i].skip == "" && p.RepoURL == children[i].canon {
-				children[i].known = true
+				children[i].known, children[i].branch = true, p.DefaultBranch
 			}
 		}
 	}
 
 	fmt.Fprintf(stdout, "Init plan for the folder %s (not a repository)\n", dir)
 	fmt.Fprintln(stdout, "Direct children only; hidden directories are skipped, symlinks are not followed, repositories are not descended into.")
+	branchLineShown := false
+	showKnownBranchLine := func() {
+		if !branchLineShown {
+			fmt.Fprintln(stdout, knownBranchLine)
+			branchLineShown = true
+		}
+	}
 	var register []int // children[i] the user can select
 	for i, c := range children {
 		switch {
 		case c.skip != "":
 			fmt.Fprintf(stdout, "  [-] %s: skipped: %s\n", c.path, c.skip)
 		case c.known:
-			fmt.Fprintf(stdout, "  [-] %s  %s  known\n", c.path, c.canon)
+			fmt.Fprintf(stdout, "  [-] %s  %s  known", c.path, c.canon)
+			if c.branch != "" {
+				fmt.Fprintf(stdout, "; default branch %s", c.branch)
+			}
+			fmt.Fprintln(stdout)
 		default:
 			register = append(register, i)
 			state := "new"
@@ -275,6 +304,9 @@ func runInitParent(ctx context.Context, dir string, opts parentOptions, common *
 	}
 	if len(children) == 0 {
 		fmt.Fprintln(stdout, "  (no directories here)")
+	}
+	if slices.ContainsFunc(children, func(c parentChild) bool { return c.known }) {
+		showKnownBranchLine()
 	}
 
 	selected := map[int]bool{}
@@ -310,8 +342,13 @@ func runInitParent(ctx context.Context, dir string, opts parentOptions, common *
 			return fail(stderr, err)
 		}
 		fmt.Fprintf(stdout, "Register %d project(s) with foreman %s/%s:\n", len(picked), harness, model)
+		planBranches(ctx, running, picked)
 		for _, c := range picked {
-			fmt.Fprintf(stdout, "  %s\n", c.canon)
+			fmt.Fprintf(stdout, "  %s\n      default branch: %s\n", c.canon, c.plan.line)
+		}
+		// The list calls a removed project new.
+		if slices.ContainsFunc(picked, func(c parentChild) bool { return c.plan.known }) {
+			showKnownBranchLine()
 		}
 	} else {
 		fmt.Fprintln(stdout, "No project selected; nothing is registered (select with --all or at the prompt).")
@@ -364,16 +401,43 @@ func runInitParent(ctx context.Context, dir string, opts parentOptions, common *
 		for _, c := range picked {
 			if projectKnown(now, c.canon) {
 				fmt.Fprintf(stdout, "Already known: %s\n", c.canon)
+				showKnownBranchLine()
 				continue
 			}
-			if _, err := client.SetProjectForeman(ctx, c.origin, harness, model, ""); err != nil {
+			creator, err := newProjectCreator(ctx, client, c.origin, c.path, c.plan.asked, stdout)
+			if err == nil {
+				_, err = creator.SetProjectForeman(ctx, c.origin, harness, model, "")
+			}
+			if err != nil {
 				return fail(stderr, fmt.Errorf("partial init: the coordinator is wired; register %s: %w", c.canon, err))
 			}
+			creator.created()
 			fmt.Fprintf(stdout, "Registered %s\n", c.canon)
+			// A removed project came back with the branch it had, which a
+			// plan made with no engine running could not see.
+			if creator.known {
+				showKnownBranchLine()
+			}
 		}
 	}
 	fmt.Fprintln(stdout, "Coordinator ready: open your harness in this folder. Registered projects have no runner agents from this command: run `brigada init` inside a repository for those.")
 	return 0
+}
+
+// planBranches fills each picked child's branch plan: its line, and the
+// remote's answer for the registration. Several remotes are asked at
+// once, so a few that do not answer cost one time limit, not one each.
+func planBranches(ctx context.Context, client *api.Client, picked []parentChild) {
+	slots := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i := range picked {
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			picked[i].plan = plannedBranch(ctx, client, picked[i].origin, picked[i].path)
+		})
+	}
+	wg.Wait()
 }
 
 func projectKnown(list []engine.ProjectInfo, canon string) bool {

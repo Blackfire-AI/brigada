@@ -2,7 +2,6 @@ package runner
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -105,7 +104,7 @@ func TestRunnerLandPruneFailureDoesNotFailTheLand(t *testing.T) {
 		"  esac\n" +
 		"done\n" +
 		"exit 0\n"
-	if err := os.WriteFile(hook, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(hook, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	e := newTestEnv(t, engine.Config{})

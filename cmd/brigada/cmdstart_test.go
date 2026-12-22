@@ -15,6 +15,7 @@ import (
 	"github.com/Blackfire-AI/brigada/internal/lifecycle"
 	"github.com/Blackfire-AI/brigada/internal/runnerstate"
 	"github.com/Blackfire-AI/brigada/internal/testsupport"
+	"github.com/Blackfire-AI/brigada/internal/version"
 )
 
 func startDo(args ...string) (int, string, string) {
@@ -128,9 +129,20 @@ func TestStartSavedAgents(t *testing.T) {
 			if err != nil || !slices.Equal(got, saved) {
 				t.Fatalf("saved choices changed: %q, %v", got, err)
 			}
+			// The engine and the runner are the freshly built binaries,
+			// another build than this test binary, so the repeat start adds
+			// the another-build line after the runner's.
+			engStatus, err := api.NewClient(lifecycle.PathsOf(state).Socket, clientToken(t, state)).Status(context.Background())
+			if err != nil {
+				t.Fatalf("read the engine's version: %v", err)
+			}
 			code, out, errs = startDo("--state-dir", stateArg, "--config", configArg)
-			if code != 0 || out != fmt.Sprintf("runner already running (pid %d)\n", rec.PID) || errs != "" {
-				t.Fatalf("repeat: code=%d stdout=%q stderr=%q", code, out, errs)
+			want := fmt.Sprintf("runner already running (pid %d)\n", rec.PID)
+			if line := api.AnotherBuildLine(engStatus.EngineVersion, version.String(), engStatus.RunnerVersions...); line != "" {
+				want += line + "\n"
+			}
+			if code != 0 || out != want || errs != "" {
+				t.Fatalf("repeat: code=%d stdout=%q stderr=%q, want %q", code, out, errs, want)
 			}
 		})
 	}

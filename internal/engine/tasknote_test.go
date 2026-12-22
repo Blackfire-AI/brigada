@@ -100,7 +100,7 @@ func TestAmendNoteSetReplaceClear(t *testing.T) {
 func TestNoteReachesDependencyStartAndContinuation(t *testing.T) {
 	for _, cont := range []bool{false, true} {
 		e := newEnv(t)
-		author := e.agented("author", "claude", "implement")
+		author := e.claudeAgent("author", "claude", "implement")
 		var res CreatePlanResult
 		if cont {
 			res = e.continuePlan("answer")
@@ -124,7 +124,7 @@ func TestNoteReachesDependencyStartAndContinuation(t *testing.T) {
 		if e.note(ship) == "" {
 			t.Errorf("continuation=%t: the note cleared before the job leased", cont)
 		}
-		if g := e.lease(author, []string{"author"}, nil); g == nil || g.JobID != job {
+		if g := e.lease(author, []string{"claude"}, nil); g == nil || g.JobID != job {
 			t.Fatalf("continuation=%t: lease = %+v, want job %d", cont, g, job)
 		}
 		if got := e.note(ship); got != "" {

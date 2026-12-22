@@ -146,8 +146,8 @@ func (e *Engine) landRuleTx(tx *sql.Tx, taskID int64, now time.Time) (landRuleRe
 	if !landed {
 		return landRuleResult{}, nil
 	}
-	var project int64
-	if err := tx.QueryRow("SELECT project_id FROM plans WHERE id = ?", plan).Scan(&project); err != nil {
+	project, err := PlanProjectIDTx(tx, plan)
+	if err != nil {
 		return landRuleResult{}, fmt.Errorf("read the project of task %d: %w", taskID, err)
 	}
 	var have int
@@ -201,11 +201,17 @@ func (e *Engine) landRuleTx(tx *sql.Tx, taskID int64, now time.Time) (landRuleRe
 			Reason: fmt.Sprintf("waits for the next land batch, behind job %d", sr.JobID)}, nil
 	case "":
 		// The landing record and the live key were read above, so the zero
-		// answer is the stale-base refusal: queueLandJobTx parked the task.
-		var payload string
-		if err := tx.QueryRow(`SELECT payload FROM events WHERE task_id = ? AND kind = ?
-			ORDER BY id DESC LIMIT 1`, taskID, evTaskBaseStale).Scan(&payload); err != nil {
-			return landRuleResult{}, fmt.Errorf("read the stale-base refusal of task %d: %w", taskID, err)
+		// answer is a refusal: queueLandJobTx parked the task, on a stale
+		// base or for its commit message.
+		var kind, payload string
+		if err := tx.QueryRow(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?)
+			ORDER BY id DESC LIMIT 1`, taskID, evTaskBaseStale, evTaskNoCommitMessage).Scan(&kind, &payload); err != nil {
+			return landRuleResult{}, fmt.Errorf("read the landing refusal of task %d: %w", taskID, err)
+		}
+		if kind == evTaskNoCommitMessage {
+			// RetryLanding refuses such a task before it runs the rule, and
+			// every other caller drops the result.
+			return landRuleResult{}, nil
 		}
 		var p eventPayload
 		_ = json.Unmarshal([]byte(payload), &p)
@@ -265,7 +271,7 @@ func landableDoneTx(tx *sql.Tx, taskID int64) (bool, error) {
 	if err := tx.QueryRow("SELECT state, class FROM tasks WHERE id = ?", taskID).Scan(&state, &class); err != nil {
 		return false, fmt.Errorf("read task %d: %w", taskID, err)
 	}
-	if state != taskDone || class != classImplement {
+	if state != taskDone || !classOf(class).Lands {
 		return false, nil
 	}
 	return taskApprovedTx(tx, taskID)
@@ -324,7 +330,7 @@ func depLandedForTx(tx *sql.Tx, taskID, dep int64) (bool, error) {
 	if err := tx.QueryRow("SELECT class FROM tasks WHERE id = ?", dep).Scan(&class); err != nil {
 		return false, fmt.Errorf("read the class of dependency %d: %w", dep, err)
 	}
-	if class != classImplement {
+	if !classOf(class).Lands {
 		return true, nil // never lands, so nothing waits on it
 	}
 	var pushed string
@@ -439,9 +445,8 @@ func depPushReleasedTx(tx *sql.Tx, dep int64) (bool, error) {
 // the gates whose landings wait on the ref — the dependent's squash
 // then lands on top of a waiting dependency's commit.
 func dependentStacksTx(tx *sql.Tx, taskID int64) (bool, error) {
-	var project int64
-	if err := tx.QueryRow(`SELECT p.project_id FROM tasks t JOIN plans p ON p.id = t.plan_id
-		WHERE t.id = ?`, taskID).Scan(&project); err != nil {
+	project, err := TaskProjectIDTx(tx, taskID)
+	if err != nil {
 		return false, fmt.Errorf("read the project of task %d: %w", taskID, err)
 	}
 	s, err := projectApprovalTx(tx, project)
@@ -516,18 +521,31 @@ func landHoldAsksTx(tx *sql.Tx, project, taskID int64) ([]holdAsk, error) {
 // landHoldReasonTx words the land-gate rules that hold a task (§6.3),
 // empty when none does: the settings that hold it, then the reasons in
 // the needs-you line's order, tier before paths — "held by rule
-// approval_tiers, approval_protected_paths: heavy; touches infra/**".
+// approval_tiers, approval_protected_paths: heavy; protected paths: infra/**".
+// The paths read as one item, as a plan's do.
 func landHoldReasonTx(tx *sql.Tx, project, taskID int64) (string, error) {
 	asks, err := landHoldAsksTx(tx, project, taskID)
 	if err != nil || len(asks) == 0 {
 		return "", err
 	}
-	var keys, words []string
+	var keys, words, paths []string
+	pathsAt := 0
 	for _, a := range asks {
 		if k := holdSettingOf[a.kind]; !slices.Contains(keys, k) {
 			keys = append(keys, k)
 		}
+		if a.kind == holdPath {
+			if len(paths) == 0 {
+				pathsAt = len(words)
+				words = append(words, "")
+			}
+			paths = append(paths, a.item)
+			continue
+		}
 		words = append(words, a.word())
+	}
+	if len(paths) > 0 {
+		words[pathsAt] = protectedPathsReason(paths)
 	}
 	return "held by rule " + strings.Join(keys, ", ") + ": " + strings.Join(words, "; "), nil
 }
@@ -634,7 +652,8 @@ func landReadyHold(reason string) bool {
 // refused here (issue #124): never landed on the old round — the task
 // parks at needs_foreman with an event naming both refs, whichever path
 // queued the landing, the rule's own or an approval's release — and the
-// zero answer says no job.
+// zero answer says no job. A task with no commit message is refused the
+// same way (§7.1).
 func (e *Engine) queueLandJobTx(tx *sql.Tx, project, taskID int64, skipLandReady bool, now time.Time) (SubmitResult, error) {
 	var have int
 	if err := tx.QueryRow("SELECT COUNT(*) FROM landings WHERE task_id = ?", taskID).Scan(&have); err != nil {
@@ -648,10 +667,10 @@ func (e *Engine) queueLandJobTx(tx *sql.Tx, project, taskID int64, skipLandReady
 	} else if b != nil {
 		return SubmitResult{Answer: AnsPending, JobID: b.ID}, nil
 	}
-	if dep, baseRef, depBranch, stale, err := staleBaseTx(tx, taskID); err != nil {
+	if park, _, err := e.landRefusalTx(tx, project, taskID, now); err != nil {
 		return SubmitResult{}, err
-	} else if stale {
-		return SubmitResult{}, e.parkStaleBaseTx(tx, project, taskID, dep, baseRef, depBranch, "the landing is refused", true, now)
+	} else if park != nil {
+		return SubmitResult{}, park()
 	}
 	if skipLandReady {
 		if err := markLandSkipReadyTx(tx, taskID, now); err != nil {
@@ -681,8 +700,14 @@ func (e *Engine) queuePushJobTx(tx *sql.Tx, project, taskID int64, skipLandReady
 
 // releaseDependentLandsTx re-runs the land rule for the tasks that depend
 // on a task that just landed (§7.1): a dependent that waited on this
-// dependency now has it landed, so its own landing may proceed.
+// dependency now has it landed, so its own landing may proceed. A task
+// parked with a link to it gets its wait_over first (§6.1).
 func (e *Engine) releaseDependentLandsTx(tx *sql.Tx, landed int64, now time.Time) error {
+	// A parked task that waits for this one (§6.1) learns it landed: one
+	// wait_over per link, each waking the foreman.
+	if err := e.waitOverTx(tx, landed, now); err != nil {
+		return err
+	}
 	rows, err := tx.Query(`SELECT d.task_id FROM task_deps d JOIN tasks t ON t.id = d.task_id
 		WHERE d.depends_on_task_id = ? AND t.state = ? ORDER BY d.task_id`, landed, taskDone)
 	if err != nil {
@@ -929,6 +954,9 @@ func (e *Engine) relandStaleWaitingTx(tx *sql.Tx, job *jobRow, target string, no
 	if err := e.clearStaleLandRefTx(tx, job.ProjectID, target); err != nil {
 		return err
 	}
+	if err := endLostLandLeasesTx(tx, job.ProjectID, now); err != nil {
+		return err
+	}
 	return e.forgetWaitingLandingsTx(tx, job.ProjectID, target, job.TaskID, now)
 }
 
@@ -1004,9 +1032,9 @@ func (e *Engine) forgetWaitingLandingsTx(tx *sql.Tx, project int64, target strin
 // as the push approval leaves it.
 func (e *Engine) forgetRestartedLandingTx(tx *sql.Tx, taskID int64, now time.Time) error {
 	var project int64
-	var target, pushed string
-	err := tx.QueryRow("SELECT project_id, target_branch, pushed FROM landings WHERE task_id = ?", taskID).
-		Scan(&project, &target, &pushed)
+	var target, pushed, commit string
+	err := tx.QueryRow("SELECT project_id, target_branch, pushed, commit_sha FROM landings WHERE task_id = ?", taskID).
+		Scan(&project, &target, &pushed, &commit)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -1043,23 +1071,29 @@ func (e *Engine) forgetRestartedLandingTx(tx *sql.Tx, taskID int64, now time.Tim
 	if _, err := tx.Exec("DELETE FROM land_holds WHERE task_id = ?", taskID); err != nil {
 		return fmt.Errorf("drop the land holds of task %d with its forgotten landing: %w", taskID, err)
 	}
-	if err := e.markStaleLandRefTx(tx, project, target, now); err != nil {
+	if err := e.markStaleLandRefTx(tx, project, target, commit, now); err != nil {
 		return err
 	}
 	return e.forgetWaitingLandingsTx(tx, project, target, taskID, now)
 }
 
-// markStaleLandRefTx records that the target's waiting ref is stale
-// (issue #205): the landings that sat on it are forgotten, so the next
-// land job of the target deletes refs/brigada/land/<target> before it
-// stacks — its grant carries the mark (DropWaitingRef), persisted on
-// the job at its lease. The landing of a job whose lease carried the
-// mark, or a runner's report that it dropped the ref itself, clears the
-// row.
-func (e *Engine) markStaleLandRefTx(tx *sql.Tx, project int64, target string, now time.Time) error {
-	if _, err := tx.Exec(`INSERT INTO stale_land_refs (project_id, target_branch, created_at)
-		VALUES (?, ?, ?) ON CONFLICT (project_id, target_branch) DO UPDATE SET created_at = excluded.created_at`,
-		project, target, fmtTime(now)); err != nil {
+// markStaleLandRefTx records that the target's waiting ref is stale. A
+// non-empty commit bounds the drop to a ref that still contains that commit
+// while the target lacks it. Marks never narrow: an unconditional mark stays
+// unconditional, and different commits widen the mark to unconditional.
+func (e *Engine) markStaleLandRefTx(tx *sql.Tx, project int64, target, commit string, now time.Time) error {
+	var value any
+	if commit != "" {
+		value = commit
+	}
+	if _, err := tx.Exec(`INSERT INTO stale_land_refs (project_id, target_branch, commit_sha, created_at)
+		VALUES (?, ?, ?, ?) ON CONFLICT (project_id, target_branch) DO UPDATE SET
+		created_at = excluded.created_at,
+		commit_sha = CASE
+			WHEN stale_land_refs.commit_sha IS NULL OR excluded.commit_sha IS NULL THEN NULL
+			WHEN stale_land_refs.commit_sha = excluded.commit_sha THEN stale_land_refs.commit_sha
+			ELSE NULL END`,
+		project, target, value, fmtTime(now)); err != nil {
 		return fmt.Errorf("mark the waiting ref of %s stale: %w", target, err)
 	}
 	return nil
@@ -1077,16 +1111,18 @@ func (e *Engine) clearStaleLandRefTx(tx *sql.Tx, project int64, target string) e
 	return nil
 }
 
-// staleLandRefTx reports whether the target's waiting ref is marked
-// stale in the engine's record (issue #205): the next land job of the
-// target deletes refs/brigada/land/<target> before it stacks.
-func staleLandRefTx(tx *sql.Tx, project int64, target string) (bool, error) {
-	var n int
-	if err := tx.QueryRow("SELECT COUNT(*) FROM stale_land_refs WHERE project_id = ? AND target_branch = ?",
-		project, target).Scan(&n); err != nil {
-		return false, fmt.Errorf("read the stale waiting ref of %s: %w", target, err)
+// staleLandRefTx reads the target's stale-ref mark and its optional commit.
+func staleLandRefTx(tx *sql.Tx, project int64, target string) (bool, string, error) {
+	var commit sql.NullString
+	err := tx.QueryRow("SELECT commit_sha FROM stale_land_refs WHERE project_id = ? AND target_branch = ?",
+		project, target).Scan(&commit)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", nil
 	}
-	return n > 0, nil
+	if err != nil {
+		return false, "", fmt.Errorf("read the stale waiting ref of %s: %w", target, err)
+	}
+	return true, commit.String, nil
 }
 
 // pushRejected reports whether a land job's error is git rejecting a push
@@ -1097,9 +1133,10 @@ func pushRejected(msg string) bool {
 }
 
 // landEnvClass names the environment class of a failed landing's error
-// (issue #116): the auth markers git prints for refused credentials, the
-// network's own words for a host that will not resolve or answer, the
-// remote's operations — clone, fetch, the look-before-fetch — and, when
+// (issue #116): a remote that cleanly lacks the recorded default branch,
+// the auth markers git prints for refused credentials, the network's own
+// words for a host that will not resolve or answer, the remote's
+// operations — clone, fetch, the look-before-fetch — and, when
 // the message names none, the kinds the completing side already sorted:
 // an infra failure is the network, a failed setup is the setup, a lost
 // runner is the runner. "" when nothing marks the error as the
@@ -1108,6 +1145,9 @@ func pushRejected(msg string) bool {
 // trailing space where a word alone could match another's part ("clone"
 // in "the landing clone").
 func landEnvClass(kind, msg string) string {
+	if _, ok := MissingDefaultBranchName(msg); ok {
+		return "remote"
+	}
 	m := strings.ToLower(msg)
 	for _, s := range []string{
 		"authentication failed", "could not read username", "invalid username or password",
@@ -1261,12 +1301,11 @@ func (e *Engine) landEnvFailedTx(tx *sql.Tx, job *jobRow, key, words, failure st
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE tasks SET state = ?, land_env_cause = ?, updated_at = ? WHERE id = ?`,
-		taskNeedsForeman, key, fmtTime(now), job.TaskID); err != nil {
+	failed := eventPayload{Status: taskNeedsForeman, Reason: boundNote(failure), Cause: key}
+	if err := e.parkTaskTx(tx, job.TaskID, &key, evTaskLandFailed, failed, now); err != nil {
 		return fmt.Errorf("park task %d on the land cause: %w", job.TaskID, err)
 	}
-	if _, err := appendEventTx(tx, evTaskLandFailed, job.ProjectID, job.TaskID, job.ID,
-		eventPayload{Status: taskNeedsForeman, Reason: boundNote(failure), Cause: key}, now); err != nil {
+	if _, err := appendEventTx(tx, evTaskLandFailed, job.ProjectID, job.TaskID, job.ID, failed, now); err != nil {
 		return err
 	}
 	if open {
@@ -1897,10 +1936,8 @@ func landNotReadyStreakTx(tx *sql.Tx, taskID int64) (int, error) {
 // LandMessage is the task data a land job's squash commit message is
 // built from (§7.1): the fields of internal/landing's Task the engine
 // knows without running git — what the hand-driven land reads through
-// the API, read here from the task, its last author job and that job's
-// agent. The runner adds the branch and its fetched head. CommitMessage
-// carries the worker's own commit message (§5.4) when it wrote one;
-// empty means the runner builds today's format.
+// the API, read here from the task and its author jobs
+// (authorLandDataTx). The runner adds the branch and its fetched head.
 type LandMessage struct {
 	Title         string `json:"title"`
 	Spec          string `json:"spec"`
@@ -1912,13 +1949,13 @@ type LandMessage struct {
 	// message writes as its issue lines (§7.1).
 	Closes []int64 `json:"closes,omitempty"`
 	Refs   []int64 `json:"refs,omitempty"`
+	// CommitLines are the lines the task requires (§6.1), which the
+	// message keeps whole through the body's cut (§7.1).
+	CommitLines []string `json:"commit_lines,omitempty"`
 }
 
-// landMessageTx reads a task's squash-message data (§7.1): the title
-// and spec from the task, the worker's summary and commit message from
-// its last done author job, and that job's agent family and model. A
-// task with no done author job keeps the empty fields; none can reach
-// a land job.
+// landMessageTx reads a task's squash-message data (§7.1): the title,
+// spec and issue numbers from the task, the rest from its author jobs.
 func landMessageTx(tx *sql.Tx, taskID int64) (*LandMessage, error) {
 	m := &LandMessage{}
 	var closes, refs string
@@ -1927,27 +1964,12 @@ func landMessageTx(tx *sql.Tx, taskID int64) (*LandMessage, error) {
 		return nil, fmt.Errorf("read task %d: %w", taskID, err)
 	}
 	m.Closes, m.Refs = parseIssueLines(closes), parseIssueLines(refs)
-	var agent int64
-	var authorResult string
-	err := tx.QueryRow(`SELECT COALESCE(agent_id, 0), COALESCE(result, '') FROM jobs
-		WHERE task_id = ? AND kind IN ('work', 'fix') AND status = 'done' ORDER BY id DESC LIMIT 1`, taskID).
-		Scan(&agent, &authorResult)
-	if errors.Is(err, sql.ErrNoRows) {
-		return m, nil
-	}
+	d, err := authorLandDataTx(tx, taskID)
 	if err != nil {
-		return nil, fmt.Errorf("read the last author job of task %d: %w", taskID, err)
+		return nil, err
 	}
-	if wr, ok := parseWorkerResult(jobResultText(authorResult)); ok {
-		m.Summary = wr.Summary
-		m.CommitMessage = wr.CommitMessage
-	}
-	if agent != 0 {
-		err := tx.QueryRow("SELECT family, model FROM agents WHERE id = ?", agent).Scan(&m.Family, &m.Model)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("read agent %d: %w", agent, err)
-		}
-	}
+	m.Summary, m.CommitMessage, m.Family, m.Model = d.Summary, d.CommitMessage, d.Family, d.Model
+	m.CommitLines = d.CommitLines
 	return m, nil
 }
 
@@ -2034,6 +2056,10 @@ func (e *Engine) landLeaseGrantTx(tx *sql.Tx, j *jobRow, owner int64, leaseID st
 	if err != nil {
 		return nil, err
 	}
+	checkMaxParallel, err := projectCheckMaxParallelTx(tx, j.ProjectID)
+	if err != nil {
+		return nil, err
+	}
 	extraRepos, err := taskExtraReposTx(tx, j.TaskID)
 	if err != nil {
 		return nil, err
@@ -2103,11 +2129,11 @@ func (e *Engine) landLeaseGrantTx(tx *sql.Tx, j *jobRow, owner int64, leaseID st
 	// the job with this lease: only the landing of a job whose lease
 	// carried it spends the mark, for a job leased before the mark never
 	// carries it and stacks on the ref as it finds it.
-	staleRef, err := staleLandRefTx(tx, j.ProjectID, target)
+	staleRef, staleCommit, err := staleLandRefTx(tx, j.ProjectID, target)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec("UPDATE jobs SET drop_waiting_ref = ? WHERE id = ?", boolInt(staleRef), j.ID); err != nil {
+	if _, err := tx.Exec("UPDATE jobs SET drop_waiting_ref = ?, drop_waiting_commit = ? WHERE id = ?", boolInt(staleRef), staleCommit, j.ID); err != nil {
 		return nil, fmt.Errorf("record the stale-ref mark on land job %d: %w", j.ID, err)
 	}
 	return &LeaseGrant{
@@ -2125,6 +2151,7 @@ func (e *Engine) landLeaseGrantTx(tx *sql.Tx, j *jobRow, owner int64, leaseID st
 		CheckCmd:            s.DefaultCheck,
 		Setup:               setup,
 		CheckTimeoutMinutes: checkTimeout,
+		CheckMaxParallel:    checkMaxParallel,
 		ExtraRepos:          extraRepos,
 		Branch:              branch,
 		ApprovedHead:        approvedHead,
@@ -2135,6 +2162,7 @@ func (e *Engine) landLeaseGrantTx(tx *sql.Tx, j *jobRow, owner int64, leaseID st
 		LandMessage:         msg,
 		GatePush:            gatePush,
 		DropWaitingRef:      staleRef,
+		DropWaitingCommit:   staleCommit,
 		AfterLand:           s.AfterLand,
 		LandReady:           s.LandReady,
 		SkipLandReady:       skipReady,
@@ -2326,7 +2354,9 @@ func (e *Engine) landDecisionTx(tx *sql.Tx, project, taskID int64, approve, stop
 			if err != nil {
 				return LandDecision{}, err
 			}
-			changed, err = e.stopAskingTx(tx, project, s, asks, now)
+			// A land hold has no class, check or growth ask, so no line
+			// comes back unchanged.
+			changed, _, err = e.stopAskingTx(tx, project, s, asks, nil, false, now)
 			if err != nil {
 				return LandDecision{}, fmt.Errorf("stop the land gate asking: %w", err)
 			}

@@ -151,6 +151,8 @@ Plan
     opencode 2, qwen-code 1 (change: brigada config)
   Check: uv run pytest (init doesn't run it; change it later in
     .brigada/project.yaml)
+  Default branch: main (a guess, the remote could not be asked; no engine is
+    running; a new project records it)
   What workers may do:
     claude    edit files and run commands under permission bypassPermissions
     codex     edit files and run commands inside codex's sandbox

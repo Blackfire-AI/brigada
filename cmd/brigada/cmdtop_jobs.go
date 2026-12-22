@@ -96,7 +96,7 @@ func topRunningRow(j engine.StatusJob, title string, now time.Time, style term.S
 	if j.TaskID != 0 {
 		row.id = fmt.Sprintf("#%d", j.TaskID)
 	} else {
-		row.title = fmt.Sprintf("job #%d", j.ID)
+		row.title = topJobTitle(j.ID)
 	}
 	return row
 }
@@ -119,6 +119,11 @@ func topJobID(taskID int64) string {
 		return ""
 	}
 	return fmt.Sprintf("#%d", taskID)
+}
+
+// topJobTitle is the title cell of a job with no task: `job #N`.
+func topJobTitle(id int64) string {
+	return fmt.Sprintf("job #%d", id)
 }
 
 // measureTopJobs is the natural column widths of the job rows among

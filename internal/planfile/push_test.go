@@ -133,7 +133,7 @@ func TestPushAppliesConfigScopedByTheRemoteURL(t *testing.T) {
 		t.Fatal(err)
 	}
 	hook := "#!/bin/sh\ntouch '" + marker + "'\n"
-	if err := os.WriteFile(filepath.Join(hooks, "pre-push"), []byte(hook), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(hooks, "pre-push"), []byte(hook)); err != nil {
 		t.Fatal(err)
 	}
 	included := filepath.Join(tmp, "included.gitconfig")

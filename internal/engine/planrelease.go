@@ -2,6 +2,7 @@ package engine
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -28,6 +29,32 @@ func ruleHeldTaskTx(tx *sql.Tx, taskID int64) (bool, error) {
 		return false, fmt.Errorf("read the holds of task %d: %w", taskID, err)
 	}
 	return kind == evTaskPlanHeld, nil
+}
+
+// ruleHeldKindsTx reads the hold kinds ruleHeldTaskTx's event persisted
+// (§6.3): of the events that settle the task's hold, the latest. held is
+// false for a release, a start or no event, and kinds nil then. A held
+// task's kinds are its task_plan_held event's hold_kinds, once each in
+// reason order; nil for an event written before the field existed.
+func ruleHeldKindsTx(tx *sql.Tx, taskID int64) (kinds []string, held bool, err error) {
+	var kind string
+	var raw sql.NullString
+	err = tx.QueryRow(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?, ?)
+		ORDER BY id DESC LIMIT 1`, taskID, evTaskPlanHeld, evTaskPlanReleased, evTaskRunning).Scan(&kind, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("read the holds of task %d: %w", taskID, err)
+	}
+	if kind != evTaskPlanHeld {
+		return nil, false, nil
+	}
+	var p eventPayload
+	if err := json.Unmarshal([]byte(raw.String), &p); err != nil {
+		return nil, false, fmt.Errorf("read the hold of task %d: %w", taskID, err)
+	}
+	return p.HoldKinds, true, nil
 }
 
 // ruleHeldTasksTx lists the tasks of plan a plan rule holds alone, by id.

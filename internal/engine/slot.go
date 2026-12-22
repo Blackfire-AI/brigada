@@ -35,7 +35,7 @@ func slotTx(tx *sql.Tx, project int64, now time.Time) (Slot, error) {
 	slot := Slot{ProjectID: project, State: SlotFree}
 	var id int64
 	var since string
-	err := tx.QueryRow(`SELECT id, created_at FROM attach_holds WHERE project_id = ? AND state = 'live' AND expires_at > ?`,
+	err := tx.QueryRow(`SELECT id, created_at FROM attach_holds WHERE project_id = ? AND role_id IS NULL AND state = 'live' AND expires_at > ?`,
 		project, fmtTime(now)).Scan(&id, &since)
 	switch {
 	case err == nil:

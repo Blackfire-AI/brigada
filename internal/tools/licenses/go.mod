@@ -1,8 +1,11 @@
 module github.com/Blackfire-AI/brigada/internal/tools/licenses
 
-go 1.27
+go 1.27.5
 
-require github.com/google/go-licenses v1.6.0
+require (
+	github.com/google/go-licenses v1.6.0
+	golang.org/x/mod v0.7.0
+)
 
 require (
 	github.com/emirpasic/gods v1.12.0 // indirect
@@ -17,7 +20,6 @@ require (
 	github.com/xanzy/ssh-agent v0.2.1 // indirect
 	go.opencensus.io v0.23.0 // indirect
 	golang.org/x/crypto v0.1.0 // indirect
-	golang.org/x/mod v0.7.0 // indirect
 	golang.org/x/net v0.5.0 // indirect
 	golang.org/x/sys v0.4.0 // indirect
 	golang.org/x/tools v0.5.0 // indirect

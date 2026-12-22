@@ -9,6 +9,9 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+
+	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/engine"
 )
 
 // Reference schemes of an env.<harness>.<VAR> key (§5.1).
@@ -18,9 +21,19 @@ const (
 )
 
 // envKnownHarnesses are the harnesses an env.<harness>.<VAR> key may name.
-var envKnownHarnesses = map[string]bool{
-	"claude": true, "codex": true, "kimi": true, "opencode": true, "dsh": true, "qwen-code": true,
-}
+var envKnownHarnesses = func() map[string]bool {
+	names := adapter.HarnessNames()
+	known := make(map[string]bool, len(names))
+	for _, name := range names {
+		known[name] = true
+	}
+	return known
+}()
+
+var envHarnessList = func() string {
+	names := adapter.HarnessNames()
+	return strings.Join(names[:len(names)-1], ", ") + " or " + names[len(names)-1]
+}()
 
 var envVarName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -31,7 +44,7 @@ func setEnvRef(cfg *FileConfig, key, value string) error {
 	rest, _ := strings.CutPrefix(key, "env.")
 	harness, name, ok := strings.Cut(rest, ".")
 	if !ok || !envKnownHarnesses[harness] || !envVarName.MatchString(name) {
-		return fmt.Errorf("want env.<harness>.<VAR> with a harness of claude, codex, kimi, opencode, dsh or qwen-code")
+		return fmt.Errorf("want env.<harness>.<VAR> with a harness of %s", envHarnessList)
 	}
 	if envReserved(name) {
 		return fmt.Errorf("%s is set by the runner or the adapter and cannot be configured", name)
@@ -77,19 +90,61 @@ var trackerHostKey = regexp.MustCompile(`^([a-z0-9]([a-z0-9.-]*[a-z0-9])?|\[[0-9
 // the host of a project's tracker_url. Like an env key it holds the
 // reference alone, never a value.
 func setTrackerToken(cfg *FileConfig, key, value string) error {
+	return setTrackerRef(&cfg.TrackerTokens, key, "token", value)
+}
+
+// setTrackerWriteToken is setTrackerToken for tracker.<host>.write_token,
+// the token the engine writes to the forge with.
+func setTrackerWriteToken(cfg *FileConfig, key, value string) error {
+	return setTrackerRef(&cfg.TrackerWriteTokens, key, "write_token", value)
+}
+
+// setTrackerRoleWriteToken records one tracker.<host>.write_token.<login>
+// key: the reference to the token of the forge user <login> on the forge
+// at host[:port]. The key is cut at its first ".write_token.", since the
+// host holds no '_' and a login may hold '.' and '_'. The host is checked
+// as setTrackerRef checks it, the login by the form of a role's
+// forge_user, and both are lowercased; the value is a reference, never
+// echoed.
+func setTrackerRoleWriteToken(cfg *FileConfig, key, value string) error {
 	rest, _ := strings.CutPrefix(key, "tracker.")
-	host, ok := strings.CutSuffix(rest, ".token")
+	host, login, _ := strings.Cut(rest, ".write_token.")
 	host = strings.ToLower(host)
-	if !ok || !trackerHostKey.MatchString(host) {
-		return fmt.Errorf("want tracker.<host>.token, the host[:port] of the project's tracker_url, with no scheme, user name or path")
+	if !trackerHostKey.MatchString(host) {
+		return fmt.Errorf("want tracker.<host>.write_token.<login>, the host[:port] of the project's tracker_url, with no scheme, user name or path")
+	}
+	if !engine.ValidForgeUser(login) {
+		return fmt.Errorf("want tracker.<host>.write_token.<login>, a forge login: letters, digits, '.', '_' and '-', starting and ending with a letter or digit, at most 40 characters")
 	}
 	if err := checkSecretRef(value); err != nil {
 		return err
 	}
-	if cfg.TrackerTokens == nil {
-		cfg.TrackerTokens = map[string]string{}
+	if cfg.TrackerRoleWriteTokens == nil {
+		cfg.TrackerRoleWriteTokens = map[string]map[string]string{}
 	}
-	cfg.TrackerTokens[host] = value
+	if cfg.TrackerRoleWriteTokens[host] == nil {
+		cfg.TrackerRoleWriteTokens[host] = map[string]string{}
+	}
+	cfg.TrackerRoleWriteTokens[host][strings.ToLower(login)] = value
+	return nil
+}
+
+// setTrackerRef records the reference of one tracker.<host>.<name> key
+// under its host in refs.
+func setTrackerRef(refs *map[string]string, key, name, value string) error {
+	rest, _ := strings.CutPrefix(key, "tracker.")
+	host, ok := strings.CutSuffix(rest, "."+name)
+	host = strings.ToLower(host)
+	if !ok || !trackerHostKey.MatchString(host) {
+		return fmt.Errorf("want tracker.<host>.%s, the host[:port] of the project's tracker_url, with no scheme, user name or path", name)
+	}
+	if err := checkSecretRef(value); err != nil {
+		return err
+	}
+	if *refs == nil {
+		*refs = map[string]string{}
+	}
+	(*refs)[host] = value
 	return nil
 }
 
@@ -99,6 +154,36 @@ func setTrackerToken(cfg *FileConfig, key, value string) error {
 // the reference, never a value. A nil run uses the real `security`
 // program. The caller hands the token to the forge request alone.
 func ResolveTrackerToken(refs map[string]string, host string, run SecretCommand) (token string, ok bool, err error) {
+	return resolveTrackerRef(refs, host, "token", run)
+}
+
+// ResolveTrackerWriteToken is ResolveTrackerToken for the
+// tracker.<host>.write_token reference.
+func ResolveTrackerWriteToken(refs map[string]string, host string, run SecretCommand) (token string, ok bool, err error) {
+	return resolveTrackerRef(refs, host, "write_token", run)
+}
+
+// ResolveTrackerRoleWriteToken is ResolveTrackerToken for the
+// tracker.<host>.write_token.<login> reference of the forge user login
+// (any case) on the forge at host. A failure names that key and the
+// reference, never a value.
+func ResolveTrackerRoleWriteToken(refs map[string]map[string]string, host, login string, run SecretCommand) (token string, ok bool, err error) {
+	host, login = strings.ToLower(host), strings.ToLower(login)
+	ref, ok := refs[host][login]
+	if !ok {
+		return "", false, nil
+	}
+	if run == nil {
+		run = runSecretCommand
+	}
+	token, err = resolveEnvRef(ref, run)
+	if err != nil {
+		return "", true, fmt.Errorf("tracker.%s.write_token.%s = %s: %w", host, login, ref, err)
+	}
+	return token, true, nil
+}
+
+func resolveTrackerRef(refs map[string]string, host, name string, run SecretCommand) (token string, ok bool, err error) {
 	host = strings.ToLower(host)
 	ref, ok := refs[host]
 	if !ok {
@@ -109,20 +194,63 @@ func ResolveTrackerToken(refs map[string]string, host string, run SecretCommand)
 	}
 	token, err = resolveEnvRef(ref, run)
 	if err != nil {
-		return "", true, fmt.Errorf("tracker.%s.token = %s: %w", host, ref, err)
+		return "", true, fmt.Errorf("tracker.%s.%s = %s: %w", host, name, ref, err)
 	}
 	return token, true, nil
 }
 
+// envIsolationVars are the variables the isolation of a repository job
+// stands on (a repository job runs on what brigada gives it and the user's
+// sign-in, and loads no personal plugin, hook, instruction, memory file or
+// user settings file; a claude job on macOS is the exception, since its
+// Keychain sign-in is keyed to the configuration directory: it keeps the
+// user's own, and the names stay reserved there too). The adapters set a CLI's own
+// home and config variables — CLAUDE_CONFIG_DIR, CODEX_HOME and the rest — to a directory
+// of the job's, and a configured value rides last: the runner applies the
+// env.<harness>.<VAR> entries after the adapter built the command
+// (internal/runner/jobrun.go, runWorker), so a configured one would
+// silently undo the isolation. The same holds for the opencode switches
+// OPENCODE_DISABLE_CLAUDE_CODE, OPENCODE_DISABLE_CLAUDE_CODE_SKILLS and
+// OPENCODE_DISABLE_CLAUDE_CODE_PROMPT, which the adapter sets so a job
+// loads none of the user's ~/.claude compatibility files: a configured
+// value would turn that loading back on. OPENCODE_CONFIG is reserved for
+// its own reason: no adapter sets it, but the CLI merges the file it names
+// whole into the config it loads — its plugins, hooks and instructions
+// included, where brigada's rules never go — so a configured value would
+// hand a job a settings file whole. HOME and the XDG names no adapter
+// sets; they are reserved because a CLI resolves its own directories from
+// them, and a configured value there would defeat the isolation the same
+// way or move the user's own directories under a job.
+// OPENCODE_CONFIG_CONTENT, the other config variable, stays the user's to
+// set: the adapter merges a configured value under its own rules rather
+// than taking it whole. The isolation has no opt-out key.
+var envIsolationVars = []string{
+	"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+	"CLAUDE_CONFIG_DIR", "OPENCODE_CONFIG_DIR", "QWEN_CONFIG_DIR", "QWEN_CLI_HOME",
+	"KIMI_CODE_HOME", "CODEX_HOME",
+	"OPENCODE_DISABLE_CLAUDE_CODE", "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS",
+	"OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "OPENCODE_CONFIG",
+}
+
 // envReserved names the variables the runner and the adapters pin: the
-// worktree's PWD, brigada's own variables and the permission and telemetry
-// pins of the sandboxed harnesses.
+// worktree's PWD, brigada's own variables, the permission and telemetry
+// pins of the sandboxed harnesses, and the isolation variables of
+// envIsolationVars — for opencode four of them, the
+// OPENCODE_DISABLE_CLAUDE_CODE switches because the adapter sets them to
+// keep the user's ~/.claude compatibility files out of a job and a
+// configured value would load them again, and OPENCODE_CONFIG because the
+// CLI merges the file it names whole into its config, where brigada's
+// rules never go. OPENCODE_PERMISSION stays reserved though opencode v2
+// never reads it — an older CLI may, and a user value there would widen
+// its scope. OPENCODE_CONFIG_CONTENT is not reserved: it may carry a
+// user's provider config, and the opencode adapter merges a configured
+// value under its own rules (adapter.HarnessEnvMerger).
 func envReserved(name string) bool {
 	switch name {
-	case "PWD", "DSH_PERMISSION_MODE", "DSH_TELEMETRY_MODE", "OPENCODE_PERMISSION", "OPENCODE_DISABLE_PROJECT_CONFIG":
+	case "PWD", "DSH_PERMISSION_MODE", "DSH_TELEMETRY_MODE", "OPENCODE_PERMISSION", "OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_CONFIG_PROJECT_DISABLE":
 		return true
 	}
-	return strings.HasPrefix(name, "BRIGADA_")
+	return strings.HasPrefix(name, "BRIGADA_") || slices.Contains(envIsolationVars, name)
 }
 
 // SecretCommand runs a program and returns its standard output. It is the

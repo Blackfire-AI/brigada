@@ -36,7 +36,7 @@ func fakeNPX(t *testing.T) string {
 	marker := filepath.Join(t.TempDir(), "npx-ran")
 	dir := t.TempDir()
 	script := "#!/bin/sh\n: > \"" + marker + "\"\necho 'unexpected npx invocation' >&2\nexit 89\n"
-	if err := os.WriteFile(filepath.Join(dir, "npx"), []byte(script), 0755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(dir, "npx"), []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))

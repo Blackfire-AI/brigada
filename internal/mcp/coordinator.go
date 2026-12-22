@@ -61,7 +61,7 @@ var CoordinatorTools = []Tool{
 				},
 				"plan": map[string]any{
 					"type":        "integer",
-					"description": "show one plan only: its task counts by state, blockers, land head, spend and recent transitions, without the global sections",
+					"description": "show one plan only: its task counts by state, blockers, land head, spend, remaining shape and recent transitions, without the global sections",
 				},
 				"json": map[string]any{
 					"type":        "boolean",
@@ -339,6 +339,9 @@ func callPlanApprove(ctx context.Context, c *api.Client, args json.RawMessage) (
 	}
 	for _, s := range res.Settings {
 		text += fmt.Sprintf("\n  rule changed: %s", s)
+	}
+	for _, u := range res.Unchanged {
+		text += "\n  " + u
 	}
 	return text, nil
 }

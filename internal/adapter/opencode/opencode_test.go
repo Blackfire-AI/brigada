@@ -2,8 +2,9 @@ package opencode
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
 // Command tests inspect the invocation without running the real CLI;
@@ -20,7 +22,7 @@ import (
 func stubCLI(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "opencode"), []byte("#!/bin/sh\nexit 111\n"), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(dir, "opencode"), []byte("#!/bin/sh\nexit 111\n")); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
@@ -48,12 +50,12 @@ func TestCommand(t *testing.T) {
 		resume string
 		want   []string
 	}{
-		{"fresh", Adapter{}, "", "", []string{"opencode", "run", "--format", "json", "--", prompt}},
-		{"model", Adapter{}, "provider/model", "", []string{"opencode", "run", "--format", "json", "-m", "provider/model", "--", prompt}},
-		{"resume with model", Adapter{}, "provider/model", "ses_123", []string{"opencode", "run", "--format", "json", "-m", "provider/model", "-s", "ses_123", "--", prompt}},
-		{"resume CLI default", Adapter{}, DefaultModel, "ses_123", []string{"opencode", "run", "--format", "json", "-s", "ses_123", "--", prompt}},
-		{"fresh CLI default", Adapter{}, DefaultModel, "", []string{"opencode", "run", "--format", "json", "--", prompt}},
-		{"binary and preset", Adapter{Binary: "/cli/opencode", Agent: "worker"}, "", "", []string{"/cli/opencode", "run", "--format", "json", "--agent", "worker", "--", prompt}},
+		{"fresh", Adapter{}, "", "", []string{"opencode", "run", "--standalone", "--format", "json", "--agent", "brigada"}},
+		{"model", Adapter{}, "provider/model", "", []string{"opencode", "run", "--standalone", "--format", "json", "-m", "provider/model", "--agent", "brigada"}},
+		{"resume with model", Adapter{}, "provider/model", "ses_123", []string{"opencode", "run", "--standalone", "--format", "json", "-m", "provider/model", "-s", "ses_123", "--agent", "brigada"}},
+		{"resume CLI default", Adapter{}, DefaultModel, "ses_123", []string{"opencode", "run", "--standalone", "--format", "json", "-s", "ses_123", "--agent", "brigada"}},
+		{"fresh CLI default", Adapter{}, DefaultModel, "", []string{"opencode", "run", "--standalone", "--format", "json", "--agent", "brigada"}},
+		{"binary", Adapter{Binary: "/cli/opencode"}, "", "", []string{"/cli/opencode", "run", "--standalone", "--format", "json", "--agent", "brigada"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -67,6 +69,12 @@ func TestCommand(t *testing.T) {
 			}
 			if cmd.Dir != dir {
 				t.Errorf("Dir = %q, want %q", cmd.Dir, dir)
+			}
+			if cmd.Stdin == nil {
+				t.Fatal("the headless prompt is not on stdin")
+			}
+			if got, err := io.ReadAll(cmd.Stdin); err != nil || string(got) != prompt {
+				t.Errorf("stdin = %q, %v; want the prompt verbatim", got, err)
 			}
 			for _, flag := range []string{"--auto", "--yolo", "--dangerously-skip-permissions", "-c", "--continue"} {
 				if slices.Contains(cmd.Args, flag) {
@@ -93,51 +101,56 @@ func writeTurnConfig(t *testing.T) string {
 
 func TestCommandForeman(t *testing.T) {
 	stubCLI(t)
+	home := brigadaConfigDir(t)
+	clearOpencodeEnv(t)
 	t.Setenv("BRIGADA_RUNNER_TOKEN", "runner-private-value")
 	config := writeTurnConfig(t)
-	const foremanScope = `OPENCODE_PERMISSION={"bash":"deny","edit":"deny","external_directory":"deny","webfetch":"deny"}`
+	dir := filepath.Dir(config)
 	for _, resume := range []string{"", "ses_123"} {
 		cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p", Model: "provider/model", MCPConfig: config}, t.TempDir(), resume)
 		if err != nil {
 			t.Fatalf("resume %q: %v", resume, err)
 		}
-		if (resume != "") != slices.Contains(cmd.Args, "-s") {
+		if (resume != "") != slices.Contains(cmd.Args, "-s") || !slices.Contains(cmd.Args, "--standalone") {
 			t.Errorf("resume %q: args = %q", resume, cmd.Args)
 		}
-		wantDir := filepath.Dir(config)
-		if !slices.Contains(cmd.Env, "OPENCODE_CONFIG_DIR="+wantDir) {
-			t.Errorf("resume %q: the bridge's config directory is not named to the CLI among %q", resume, cmd.Env)
-		}
-		if !slices.Contains(cmd.Env, foremanScope) {
-			t.Errorf("resume %q: the foreman scope is not the review's own keys among %q", resume, cmd.Env)
-		}
-		if !slices.Contains(cmd.Env, "OPENCODE_DISABLE_PROJECT_CONFIG=1") {
-			t.Errorf("resume %q: the repository's opencode config is not disabled", resume)
+		// The bridge rides the config content, its token by a file the
+		// CLI reads. The foreman turn runs in the brigada-owned
+		// configuration directory, as every headless kind does: never the
+		// user's, which the ambient value names, and never through a file.
+		bridge := `"mcp":{"brigada":{"type":"local","command":["/usr/local/bin/brigada","mcp","--socket","/run/brigada/api.sock"],"environment":{"BRIGADA_TOKEN":"{file:` + filepath.Join(dir, "opencode-env-0") + `}"}}}`
+		want := `OPENCODE_CONFIG_CONTENT=` + contentJSON(brigadaAgentJSON(foremanScope), foremanScope, bridge)
+		if !slices.Contains(cmd.Env, want) {
+			t.Errorf("resume %q: env lacks %q", resume, want)
 		}
 		for _, kv := range cmd.Env {
+			if strings.HasPrefix(kv, "OPENCODE_PERMISSION=") {
+				t.Errorf("resume %q: %s reached the CLI", resume, kv)
+			}
 			if strings.Contains(kv, "runner-private-value") || strings.Contains(kv, "lease-secret-9") {
 				t.Errorf("resume %q: a secret reached the CLI's environment: %s", resume, kv)
 			}
 		}
-		// The bridge's own config, written beside the runner's, carries
-		// the token where only the CLI and the bridge read it.
-		bridge, err := os.ReadFile(filepath.Join(wantDir, "opencode.json"))
+		for _, name := range []string{"OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_CONFIG_PROJECT_DISABLE"} {
+			if !slices.Contains(cmd.Env, name+"=1") {
+				t.Errorf("resume %q: %s is not set", resume, name)
+			}
+		}
+		assertIsolationHeld(t, cmd.Env, home)
+		assertBrigadaConfigDir(t, home)
+		// The token's file, beside the runner's config, is 0600 and holds
+		// the value alone.
+		path := filepath.Join(dir, "opencode-env-0")
+		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatalf("resume %q: %v", resume, err)
 		}
-		var got struct {
-			MCP map[string]struct {
-				Type        string            `json:"type"`
-				Command     []string          `json:"command"`
-				Environment map[string]string `json:"environment"`
-			} `json:"mcp"`
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if err := json.Unmarshal(bridge, &got); err != nil {
-			t.Fatalf("resume %q: parse the bridge's config: %v", resume, err)
-		}
-		server, ok := got.MCP["brigada"]
-		if !ok || server.Type != "local" || !slices.Equal(server.Command, []string{"/usr/local/bin/brigada", "mcp", "--socket", "/run/brigada/api.sock"}) || !reflect.DeepEqual(server.Environment, map[string]string{"BRIGADA_TOKEN": "lease-secret-9"}) {
-			t.Errorf("resume %q: bridge server = %+v", resume, server)
+		if string(data) != "lease-secret-9" || info.Mode().Perm() != 0o600 {
+			t.Errorf("resume %q: value file = %q mode %v", resume, data, info.Mode().Perm())
 		}
 	}
 	// A config the runner's own write would answer with is refused
@@ -149,6 +162,7 @@ func TestCommandForeman(t *testing.T) {
 
 func TestAttachCommand(t *testing.T) {
 	stubCLI(t)
+	own := clearOpencodeEnv(t)
 	t.Setenv("BRIGADA_RUNNER_TOKEN", "runner-private-value")
 	t.Setenv("PWD", "/the/users/own/directory")
 	if _, err := (&Adapter{}).AttachCommand(adapter.Job{Prompt: "p"}, t.TempDir(), "ses_1", "minted-1"); err == nil || !strings.Contains(err.Error(), "MCP config") {
@@ -160,7 +174,7 @@ func TestAttachCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"opencode", "-s", "ses_9", "-m", "provider/model#high", "--prompt", prompt}
+	want := []string{"opencode", "mini", "--standalone", "-s", "ses_9", "--agent", "brigada", "-m", "provider/model#high", "--prompt", prompt}
 	if !slices.Equal(cmd.Args, want) {
 		t.Errorf("args = %q, want %q", cmd.Args, want)
 	}
@@ -178,11 +192,35 @@ func TestAttachCommand(t *testing.T) {
 	if slices.ContainsFunc(cmd.Env, func(kv string) bool { return strings.HasPrefix(kv, "OLDPWD=") || kv == "PWD=/the/users/own/directory" }) {
 		t.Errorf("an inherited PWD survived among %q", cmd.Env)
 	}
-	if !slices.Contains(cmd.Env, "OPENCODE_CONFIG_DIR="+filepath.Dir(config)) {
-		t.Errorf("the bridge's config directory is not named to the CLI among %q", cmd.Env)
+	// The bridge and the foreman scope ride the config content, as a
+	// headless foreman turn carries them; the chat alone keeps the
+	// question tool, for someone is there to answer. The chat runs as
+	// brigada's agent, by --agent and by default_agent alike.
+	chatScope := ownedScope(`"deny"`, `"deny"`, "allow")
+	bridge := `"mcp":{"brigada":{"type":"local","command":["/usr/local/bin/brigada","mcp","--socket","/run/brigada/api.sock"],"environment":{"BRIGADA_TOKEN":"{file:` + filepath.Join(filepath.Dir(config), "opencode-env-0") + `}"}}}`
+	wantContent := `OPENCODE_CONFIG_CONTENT=` + contentJSON(brigadaAgentJSON(chatScope), chatScope, bridge)
+	if !slices.Contains(cmd.Env, wantContent) {
+		t.Errorf("env %q lacks %q", cmd.Env, wantContent)
 	}
-	if !slices.Contains(cmd.Env, `OPENCODE_PERMISSION={"bash":"deny","edit":"deny","external_directory":"deny","webfetch":"deny"}`) {
-		t.Errorf("the foreman scope is missing among %q", cmd.Env)
+	if i := slices.Index(cmd.Args, "--agent"); i < 0 || cmd.Args[i+1] != brigadaAgent {
+		t.Errorf("args %q lack --agent brigada", cmd.Args)
+	}
+	for _, name := range []string{"OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_CONFIG_PROJECT_DISABLE"} {
+		if !slices.Contains(cmd.Env, name+"=1") {
+			t.Errorf("%s is not set among %q", name, cmd.Env)
+		}
+	}
+	// The chat names no OPENCODE_CONFIG_DIR of the adapter's: the attach is
+	// the user's own session, and the variable arrives as the ambient value
+	// of the test's own, whatever the host exports. Nor the old transport,
+	// nor the token.
+	if got := envValues(cmd.Env, "OPENCODE_CONFIG_DIR"); !slices.Equal(got, []string{own["OPENCODE_CONFIG_DIR"]}) {
+		t.Errorf("OPENCODE_CONFIG_DIR entries = %d, want the ambient value of the test's own alone", len(got))
+	}
+	if slices.ContainsFunc(cmd.Env, func(kv string) bool {
+		return strings.HasPrefix(kv, "OPENCODE_PERMISSION=") || strings.Contains(kv, "lease-secret-9")
+	}) {
+		t.Errorf("the old transport or the token reached the chat among %q", cmd.Env)
 	}
 	for _, kv := range cmd.Env {
 		if strings.Contains(kv, "runner-private-value") {
@@ -199,8 +237,9 @@ func TestAttachCommand(t *testing.T) {
 	}
 }
 
-// stubSessionListCLI writes a stub opencode whose `session list --format
-// json` prints the given JSON; any other invocation fails.
+// stubSessionListCLI writes a stub opencode whose `--standalone session
+// list --format json` prints the given JSON; any other invocation fails —
+// a 2.x list without --standalone would ask a running background service.
 func stubSessionListCLI(t *testing.T, list string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -211,8 +250,8 @@ func stubSessionListCLI(t *testing.T, list string) string {
 	path := filepath.Join(dir, "opencode")
 	// /bin/cat, not cat: an earlier stubCLI in the same test may have
 	// narrowed PATH to a directory that holds nothing but the CLI.
-	script := "#!/bin/sh\ncase \"$*\" in *\"session list --format json\"*) /bin/cat '" + fixture + "' ;; *) exit 111 ;; esac\n"
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+	script := "#!/bin/sh\ncase \"$*\" in *\"--standalone session list --format json\"*) /bin/cat '" + fixture + "' ;; *) exit 111 ;; esac\n"
+	if err := testsupport.WriteExecutable(path, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -221,7 +260,7 @@ func stubSessionListCLI(t *testing.T, list string) string {
 func TestWritebackSessionID(t *testing.T) {
 	// A chat that resumed a session keeps its id: the CLI is not asked.
 	stubCLI(t)
-	id, err := (&Adapter{}).WritebackSessionID(context.Background(), t.TempDir(), "ses_kept")
+	id, err := (&Adapter{}).WritebackSessionID(context.Background(), t.TempDir(), "ses_kept", time.Time{}, nil)
 	if err != nil || id != "ses_kept" {
 		t.Errorf("writeback = %q, %v; want ses_kept, no error", id, err)
 	}
@@ -235,29 +274,56 @@ func TestWritebackSessionID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	started := time.UnixMilli(20)
 	list := fmt.Sprintf(`[
-		{"id":"ses_other","directory":"/somewhere/else","updated":99},
-		{"id":"ses_old","directory":%q,"updated":10},
-		{"id":"ses_new","directory":%q,"updated":42}
+		{"id":"ses_other","directory":"/somewhere/else","created":30,"updated":99},
+		{"id":"ses_old","directory":%q,"created":5,"updated":10},
+		{"id":"ses_new","directory":%q,"created":30,"updated":42}
 	]`, resolved, checkout)
 	a := &Adapter{Binary: stubSessionListCLI(t, list)}
-	id, err = a.WritebackSessionID(context.Background(), checkout, "")
+	id, err = a.WritebackSessionID(context.Background(), checkout, "", started, nil)
 	if err != nil || id != "ses_new" {
 		t.Errorf("writeback = %q, %v; want ses_new, no error", id, err)
 	}
 
-	// No session of the checkout: an error, never a guess.
-	a = &Adapter{Binary: stubSessionListCLI(t, `[]`)}
-	if _, err := a.WritebackSessionID(context.Background(), checkout, ""); err == nil {
-		t.Error("an empty session list must be an error")
+	// No session the chat sent anything in, down to a list of zero bytes
+	// (a 1.x with no session): nothing was sent, never a guess. A list that
+	// can't be parsed is another error.
+	for _, tc := range []struct {
+		name, list string
+		nothing    bool
+	}{
+		{"empty list", `[]`, true},
+		{"zero bytes", "", true},
+		{"an empty new session", fmt.Sprintf(`[{"id":"s","directory":%q,"created":30,"updated":30}]`, checkout), true},
+		{"updated at the start", fmt.Sprintf(`[{"id":"s","directory":%q,"created":5,"updated":20}]`, checkout), true},
+		{"not JSON", `nonsense`, false},
+	} {
+		a = &Adapter{Binary: stubSessionListCLI(t, tc.list)}
+		id, err := a.WritebackSessionID(context.Background(), checkout, "", started, nil)
+		if err == nil || errors.Is(err, adapter.ErrNothingWasSent) != tc.nothing {
+			t.Errorf("%s: writeback = %q, %v; want an error, nothing sent %t", tc.name, id, err, tc.nothing)
+		}
 	}
 }
 
+// TestCommandEnv: the headless command's environment is the runner's
+// ambient set minus everything brigada-prefixed and minus
+// OPENCODE_PERMISSION, which v2 never reads; both project-config switches
+// and the four names of the isolation are the adapter's alone, each
+// ambient entry dropped and its own appended once, whatever the ambient
+// value, and no OPENCODE_CONFIG reaches the CLI. A variable of the CLI's
+// own is kept.
 func TestCommandEnv(t *testing.T) {
 	stubCLI(t)
+	home := brigadaConfigDir(t)
+	clearOpencodeEnv(t)
 	t.Setenv("BRIGADA_RUNNER_TOKEN", "runner-private-value")
 	t.Setenv("BRIGADA_ENGINE_SOCKET", "/private/brigada.sock")
 	t.Setenv("OPENCODE_AMBIENT", "keep-me")
+	t.Setenv("OPENCODE_PERMISSION", `{"edit":"allow"}`)
+	t.Setenv("OPENCODE_DISABLE_PROJECT_CONFIG", "0")
+	t.Setenv("OPENCODE_CONFIG_PROJECT_DISABLE", "false")
 	cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p"}, t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
@@ -267,49 +333,98 @@ func TestCommandEnv(t *testing.T) {
 			t.Errorf("runner secret reached the worker: %s", kv)
 		}
 	}
-	if !slices.Contains(cmd.Env, "OPENCODE_DISABLE_PROJECT_CONFIG=1") {
-		t.Error("the repository's opencode config is not disabled")
+	// Both project-config switches, each set once and to 1 over an
+	// ambient value; no OPENCODE_PERMISSION, which v2 never reads.
+	for _, name := range []string{"OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_CONFIG_PROJECT_DISABLE"} {
+		var got []string
+		for _, kv := range cmd.Env {
+			if strings.HasPrefix(kv, name+"=") {
+				got = append(got, kv)
+			}
+		}
+		if !slices.Equal(got, []string{name + "=1"}) {
+			t.Errorf("%s entries = %q, want it set to 1 alone", name, got)
+		}
+	}
+	if slices.ContainsFunc(cmd.Env, func(kv string) bool { return strings.HasPrefix(kv, "OPENCODE_PERMISSION=") }) {
+		t.Errorf("OPENCODE_PERMISSION reached the CLI among %q", cmd.Env)
 	}
 	if !slices.Contains(cmd.Env, "OPENCODE_AMBIENT=keep-me") {
 		t.Error("CLI ambient environment was lost")
 	}
+	// The isolation, the adapter's alone: the directory is brigada's, never
+	// the ambient one; each switch once, to 1; and no OPENCODE_CONFIG.
+	assertIsolationHeld(t, cmd.Env, home)
+	assertBrigadaConfigDir(t, home)
 }
 
 // TestWorkerPermissions proves the default rule with no permission=, a
-// named permission= reaching bash/edit/webfetch, the ambient merge (an
-// other rule kept, a weaker same-key rule overridden, an invalid ambient
-// value replaced), an unknown permission= refused, and the read-dirs
-// per-pattern allow unaffected by any of it.
+// named permission= reaching bash/shell/edit/webfetch and every other
+// tool that takes their rule (workerScope), the ambient
+// OPENCODE_CONFIG_CONTENT merge (its other keys and other rules kept, a
+// weaker same-key rule overridden, a permission string read as the {"*": ...}
+// shorthand before brigada's keys, an invalid value refused), an unknown
+// permission= refused, and the read-dirs per-pattern allow unaffected by
+// any of it.
 func TestWorkerPermissions(t *testing.T) {
+	stubCLI(t)
+	clearConfigEnv(t)
 	const schema = "/runner-state/worktrees/task-9-author-s0.extra/schema"
 	const live = "/runner-state/worktrees/task-9-author-s0.extra/live"
-	// The per-pattern form sorts "*" first (json.Marshal sorts a map's
-	// keys), so the per-dir allows after it win as the last match.
-	const allowed = `OPENCODE_PERMISSION={"bash":"allow","edit":"allow","external_directory":{"*":"deny","` + live + `":"allow","` + live + `/**":"allow","` + schema + `":"allow","` + schema + `/**":"allow"},"webfetch":"allow"}`
+	// The per-pattern form puts "*" first and the per-dir allows after it,
+	// in the read dirs' own order, so they win as the last match.
+	extDirs := `{"*":"deny","` + schema + `":"allow","` + schema + `/**":"allow","` + live + `":"allow","` + live + `/**":"allow"}`
+	allowScope := workerScope("allow", `"deny"`)
+	askScope := workerScope("ask", `"deny"`)
+	denyScope := workerScope("deny", `"deny"`)
+	allowDirsScope := workerScope("allow", extDirs)
+	// workerContent wraps the merged permission as the content document:
+	// brigada's agent (and the built-in subagents when the subagent tool is
+	// allowed) carrying the worker's own scope, default_agent, the merged
+	// permission and any other ambient key.
+	workerContent := func(scope, mergedPerm, other string, subagents bool) string {
+		agents := brigadaAgentJSON(scope)
+		if subagents {
+			agents = workerAgentsJSON(scope)
+		}
+		s := `{"agent":` + agents + `,"default_agent":"brigada","permission":` + mergedPerm
+		if other != "" {
+			s += `,` + other
+		}
+		return `OPENCODE_CONFIG_CONTENT=` + s + `}`
+	}
+	plainAllow := workerContent(allowScope, allowScope, "", true)
 	cases := []struct {
 		name       string
 		permission string
-		ambient    string // set when non-empty
+		ambient    string // OPENCODE_CONFIG_CONTENT, set when non-empty
 		readDirs   []string
 		want       string
 		wantErr    bool
 	}{
-		{"default allow", "", "", nil, `OPENCODE_PERMISSION={"bash":"allow","edit":"allow","external_directory":"deny","webfetch":"allow"}`, false},
-		{"named ask reaches bash edit webfetch", "ask", "", nil, `OPENCODE_PERMISSION={"bash":"ask","edit":"ask","external_directory":"deny","webfetch":"ask"}`, false},
-		{"named deny reaches bash edit webfetch", "deny", "", nil, `OPENCODE_PERMISSION={"bash":"deny","edit":"deny","external_directory":"deny","webfetch":"deny"}`, false},
+		{"default allow", "", "", nil, plainAllow, false},
+		{"named ask reaches bash shell edit webfetch", "ask", "", nil, workerContent(askScope, askScope, "", true), false},
+		{"named deny reaches bash shell edit webfetch", "deny", "", nil, workerContent(denyScope, denyScope, "", false), false},
 		{"unknown permission refused", "bypassPermissions", "", nil, "", true},
-		{"other ambient rule kept, three keys replaced", "allow", `{"bash":"ask","edit":"ask","webfetch":"ask","read":"allow"}`, nil,
-			`OPENCODE_PERMISSION={"bash":"allow","edit":"allow","external_directory":"deny","read":"allow","webfetch":"allow"}`, false},
-		{"weaker ambient external_directory overridden", "", `{"external_directory":"allow"}`, nil,
-			`OPENCODE_PERMISSION={"bash":"allow","edit":"allow","external_directory":"deny","webfetch":"allow"}`, false},
-		{"invalid ambient replaced", "", "not json", nil, `OPENCODE_PERMISSION={"bash":"allow","edit":"allow","external_directory":"deny","webfetch":"allow"}`, false},
-		{"read dirs allowed, everything else denied", "", "", []string{schema, live}, allowed, false},
+		{"other ambient keys and rules kept, brigada's keys replaced", "allow",
+			`{"provider":{"x":{"options":{"baseURL":"http://127.0.0.1:1"}}},"permission":{"bash":"ask","shell":"ask","edit":"ask","webfetch":"ask","read":"allow"}}`, nil,
+			workerContent(allowScope, `{"read":"allow",`+strings.TrimPrefix(allowScope, "{"), `"provider":{"x":{"options":{"baseURL":"http://127.0.0.1:1"}}}`, true), false},
+		{"weaker ambient external_directory overridden", "", `{"permission":{"external_directory":"allow"}}`, nil, plainAllow, false},
+		{"ambient permission string is the star shorthand", "", `{"permission":"allow"}`, nil,
+			workerContent(allowScope, `{"*":"allow",`+strings.TrimPrefix(allowScope, "{"), "", true), false},
+		{"invalid ambient refused", "", "not json", nil, "", true},
+		{"read dirs allowed, everything else denied", "", "", []string{schema, live}, workerContent(allowDirsScope, allowDirsScope, "", true), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stubCLI(t)
+			// No ambient value of the adapter's own decides anything here:
+			// the content below is the test's alone, whatever the host
+			// exports.
+			clearConfigEnv(t)
+			clearOpencodeEnv(t)
 			if tc.ambient != "" {
-				t.Setenv("OPENCODE_PERMISSION", tc.ambient)
+				t.Setenv("OPENCODE_CONFIG_CONTENT", tc.ambient)
 			}
 			cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p", ReadDirs: tc.readDirs, Permission: tc.permission}, t.TempDir(), "")
 			if tc.wantErr {
@@ -321,14 +436,14 @@ func TestWorkerPermissions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var got string
+			var got []string
 			for _, kv := range cmd.Env {
-				if strings.HasPrefix(kv, "OPENCODE_PERMISSION=") {
-					got = kv
+				if strings.HasPrefix(kv, "OPENCODE_CONFIG_CONTENT=") {
+					got = append(got, kv)
 				}
 			}
-			if got != tc.want {
-				t.Errorf("env = %q, want %q", got, tc.want)
+			if !slices.Equal(got, []string{tc.want}) {
+				t.Errorf("env = %q, want %q alone", got, tc.want)
 			}
 		})
 	}
@@ -789,5 +904,26 @@ func TestResultText(t *testing.T) {
 				t.Errorf("ResultText = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestCommandForemanClientFlag: the adapter copies the bridge's MCPConfig
+// args — here carrying `--client` — verbatim into the bridge's command.
+func TestCommandForemanClientFlag(t *testing.T) {
+	stubCLI(t)
+	dir := t.TempDir()
+	config := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(config, []byte(`{"mcpServers":{"brigada":{"command":"/usr/local/bin/brigada","args":["mcp","--socket","/run/brigada/api.sock","--client"],"env":{"BRIGADA_TOKEN":"lease-secret-9"}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p", Model: "provider/model", MCPConfig: config}, t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `"command":["/usr/local/bin/brigada","mcp","--socket","/run/brigada/api.sock","--client"]`
+	if !slices.ContainsFunc(cmd.Env, func(kv string) bool {
+		return strings.HasPrefix(kv, "OPENCODE_CONFIG_CONTENT=") && strings.Contains(kv, want)
+	}) {
+		t.Errorf("env %q lacks the bridge command %s", cmd.Env, want)
 	}
 }

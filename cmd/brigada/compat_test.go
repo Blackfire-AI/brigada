@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Blackfire-AI/brigada/internal/lifecycle"
 	"github.com/Blackfire-AI/brigada/internal/mcp"
 )
 
@@ -417,6 +418,27 @@ func TestCompatFlags(t *testing.T) {
 	}
 }
 
+// TestCompanyRoleCLIRemoved: the company-role commands and role-only
+// flags are gone, and every refusal happens at parsing or dispatch,
+// before an engine can be asked.
+func TestCompanyRoleCLIRemoved(t *testing.T) {
+	for _, args := range [][]string{
+		{"role", "--help"},
+		{"roles", "--help"},
+		{"directory", "--help"},
+		{"ask", "--role", "scout", "hello"},
+		{"attach", "--role", "scout"},
+		{"history", "--role", "scout"},
+		{"history", "--conversation", "1"},
+		{"mcp", "--failed-replies", "failed.json"},
+	} {
+		var out, errb bytes.Buffer
+		if code := run(context.Background(), args, &out, &errb); code != 2 {
+			t.Errorf("brigada %v: exit %d, want 2 (stdout %q, stderr %q)", args, code, out.String(), errb.String())
+		}
+	}
+}
+
 // toolShape is one tool as tools/list shows it.
 type toolShape struct {
 	args, required         []string
@@ -511,6 +533,98 @@ func TestCompatMCPTools(t *testing.T) {
 		}
 		for _, p := range compareTools(documented, listTools(t, c.offer)) {
 			t.Errorf("%s: %s", c.marker, p)
+		}
+	}
+}
+
+// secConfig is the frozen config-file key list's paragraph.
+const secConfig = "**The config file**"
+
+// excludedConfigKeys names accepted config keys the frozen 1.x list
+// deliberately leaves out, each with a one-line reason. A mapped key must
+// still be accepted by LoadConfigFile and still be absent from the
+// paragraph; when either changes, the entry must go. The family comparison
+// does not count a mapped key toward covering its family.
+var excludedConfigKeys = map[string]string{
+	"messaging.matrix.appservice": "accepted and ignored as a legacy key and documented in GUIDE; omitted from the frozen 1.x list — widening it is the owner's call",
+}
+
+// configKeyTokenRE marks a backticked token as a config key: a lowercase
+// word followed by a dot. The paragraph's prose tokens (paths, --config,
+// 'key = value', bare words, keychain:/file: references) do not match.
+var configKeyTokenRE = regexp.MustCompile(`^[a-z][a-z0-9_]*\.`)
+
+func isConfigKeyToken(tok string, fams []keyFamily) bool {
+	for _, f := range fams {
+		if slices.Contains(f.literals, tok) {
+			return true
+		}
+	}
+	return configKeyTokenRE.MatchString(tok)
+}
+
+// configKeyAccepted reports whether LoadConfigFile still accepts the key,
+// tried with the common value spellings.
+func configKeyAccepted(t *testing.T, key string) bool {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "config")
+	for _, value := range []string{"on", "1", "true", "none"} {
+		if err := os.WriteFile(p, []byte(key+" = "+value+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lifecycle.LoadConfigFile(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// TestCompatConfigKeys compares the frozen config-file key list with the
+// loader's canonical family set both ways at family granularity: every
+// documented key token projects onto a clause, and every clause has a
+// documented key token, modulo excludedConfigKeys. Sub-key drift inside a
+// covered family is not surfaced by the family comparison; the excluded
+// map's own assertions pin the one such drift known today.
+func TestCompatConfigKeys(t *testing.T) {
+	sec, err := docSection(readCompatDoc(t), secConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fams := deriveKeyFamilies(t)
+	var keys []string
+	seen := map[string]bool{}
+	for _, tok := range backticked(strings.Join(sec, " ")) {
+		if seen[tok] || !isConfigKeyToken(tok, fams) {
+			continue
+		}
+		seen[tok] = true
+		keys = append(keys, tok)
+	}
+	if len(keys) == 0 {
+		t.Fatalf("section %s: no key tokens", secConfig)
+	}
+	covered := make([]bool, len(fams))
+	for _, k := range keys {
+		i := projectKey(fams, k)
+		if i < 0 {
+			t.Errorf("config keys: documented %q matches no loadConfigFile clause", k)
+			continue
+		}
+		if _, excluded := excludedConfigKeys[k]; !excluded {
+			covered[i] = true
+		}
+	}
+	for i, f := range fams {
+		if !covered[i] {
+			t.Errorf("config keys: accepted family %q is not documented in %s", f.name(), secConfig)
+		}
+	}
+	for k, reason := range excludedConfigKeys {
+		if slices.Contains(keys, k) {
+			t.Errorf("config keys: %q is now in the frozen paragraph; remove its excludedConfigKeys entry (%s)", k, reason)
+		}
+		if !configKeyAccepted(t, k) {
+			t.Errorf("config keys: excluded %q is no longer accepted by LoadConfigFile; remove its entry (%s)", k, reason)
 		}
 	}
 }

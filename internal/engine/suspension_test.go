@@ -87,7 +87,7 @@ func TestSweepSuspensionKeepsAttach(t *testing.T) {
 // gap, so the runner's first heartbeat after wake answers ok and the
 // job stays leased (§13).
 func TestSweepSuspensionKeepsLeasePastHardCap(t *testing.T) {
-	e := newEnv(t) // work jobs are hard-capped at 45m
+	e := newEnv(t) // the work job is hard-capped at 55m, its check included
 	e.submit(e.work())
 	g := e.leaseAny(e.runner1)
 
@@ -112,7 +112,7 @@ func TestSweepSuspensionKeepsLeasePastHardCap(t *testing.T) {
 // the gap for queued jobs too, so the holder's first heartbeat after
 // wake revives the lease instead of answering lost (§13, §5.6).
 func TestSweepSuspensionKeepsQueuedLeasePastHardCap(t *testing.T) {
-	e := newEnv(t) // work jobs are hard-capped at 45m
+	e := newEnv(t) // the work job is hard-capped at 55m, its check included
 	e.submit(e.work())
 	g := e.leaseAny(e.runner1)
 

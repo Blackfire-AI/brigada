@@ -1,0 +1,24 @@
+name: install nfpm
+description: Install the pinned nfpm release archive after verifying its checksum.
+runs:
+  using: composite
+  steps:
+    - env:
+        NFPM_VERSION: 2.49.0
+      run: |
+        set -euo pipefail
+        dir="$(mktemp -d)"
+        base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
+        archive="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+        curl -fsSL --retry 5 --retry-all-errors -o "$dir/$archive" "$base/$archive"
+        curl -fsSL --retry 5 --retry-all-errors -o "$dir/checksums.txt" "$base/checksums.txt"
+        (cd "$dir" && grep " $archive\$" checksums.txt | sha256sum -c -)
+        tar -xzf "$dir/$archive" -C "$dir" nfpm
+        # A container runner may be root with no sudo.
+        sudo=()
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null; then
+          sudo=(sudo)
+        fi
+        "${sudo[@]}" install "$dir/nfpm" /usr/local/bin/nfpm
+        nfpm --version
+      shell: bash

@@ -34,6 +34,8 @@ type TaskInfo struct {
 	// does part of (§6.1); empty when it names none.
 	Closes []int64 `json:"closes,omitempty"`
 	Refs   []int64 `json:"refs,omitempty"`
+	// CommitLines are the lines the task's commit message must carry (§6.1).
+	CommitLines []string `json:"commit_lines,omitempty"`
 }
 
 // Task reads one task by id; nil when there is none.
@@ -41,13 +43,13 @@ func (e *Engine) Task(ctx context.Context, id int64) (*TaskInfo, error) {
 	var info *TaskInfo
 	err := e.store.View(ctx, func(tx *sql.Tx) error {
 		t := &TaskInfo{ID: id}
-		var grants, closes, refs string
+		var grants, closes, refs, commitLines string
 		err := tx.QueryRow(`SELECT pl.project_id, t.plan_id, t.title, t.state, t.tier, t.effective_tier, t.effort,
 				COALESCE(NULLIF(t.repo_url, ''), p.repo_url), t.base_ref, COALESCE(t.branch, ''),
-				COALESCE((SELECT MAX(j.id) FROM jobs j WHERE j.task_id = t.id), 0), t.tool_grants, t.closes, t.refs
+				COALESCE((SELECT MAX(j.id) FROM jobs j WHERE j.task_id = t.id), 0), t.tool_grants, t.closes, t.refs, t.commit_lines
 			FROM tasks t JOIN plans pl ON pl.id = t.plan_id JOIN projects p ON p.id = pl.project_id
 			WHERE t.id = ?`, id).
-			Scan(&t.ProjectID, &t.PlanID, &t.Title, &t.State, &t.Tier, &t.EffectiveTier, &t.Effort, &t.RepoURL, &t.BaseRef, &t.Branch, &t.LatestJobID, &grants, &closes, &refs)
+			Scan(&t.ProjectID, &t.PlanID, &t.Title, &t.State, &t.Tier, &t.EffectiveTier, &t.Effort, &t.RepoURL, &t.BaseRef, &t.Branch, &t.LatestJobID, &grants, &closes, &refs, &commitLines)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -56,6 +58,7 @@ func (e *Engine) Task(ctx context.Context, id int64) (*TaskInfo, error) {
 		}
 		t.ToolGrants = parseTaskToolGrants(grants)
 		t.Closes, t.Refs = parseIssueLines(closes), parseIssueLines(refs)
+		t.CommitLines = parseCommitLines(commitLines)
 		info = t
 		return nil
 	})

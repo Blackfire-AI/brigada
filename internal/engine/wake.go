@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/foreman"
+	"github.com/Blackfire-AI/brigada/internal/turn"
 )
 
 // The foreman inbox's states (§4.2): pending while no turn has carried
@@ -57,7 +58,10 @@ const (
 	WakeBudgetSpent WakeOutcome = "budget_spent"    // the day's wake budget is spent (§4.3)
 	WakeDuplicate   WakeOutcome = "duplicate"       // a user message repeating one sent moments ago (§12.1); nothing new was queued
 	WakeLimited     WakeOutcome = "limited"         // the foreman hit its subscription limit and has not reset (§4.4)
-	WakePaused      WakeOutcome = "paused"          // the project's or the engine's dispatch pause holds the wake (§8.3); the events stay pending
+	// WakePromptTooBig: the foreman's last prompt was too big to start its
+	// CLI, and this wake's is not enough shorter (§4.4).
+	WakePromptTooBig WakeOutcome = "prompt_too_big"
+	WakePaused       WakeOutcome = "paused" // the project's or the engine's dispatch pause holds the wake (§8.3); the events stay pending
 )
 
 // ForemanInbox is the foreman's pending inbox as it reaches a session
@@ -67,6 +71,10 @@ const (
 type ForemanInbox struct {
 	Events       []string              `json:"events"`
 	UserMessages []foreman.UserMessage `json:"user_messages"`
+	// Waiting is the engine's line naming the pending rows a bounded
+	// prompt left for a later turn (§4.2 item 2). It is composed into
+	// wake and attach prompts, never returned by `events`.
+	Waiting string `json:"-"`
 }
 
 // Empty reports whether the inbox holds nothing at all.
@@ -96,7 +104,7 @@ func (e *Engine) wakeForemanTx(tx *sql.Tx, project int64, now time.Time) error {
 // run of failed turns that has not stalled, and a wake budget with room,
 // it submits a foreman turn carrying every pending event verbatim and
 // marks them delivered to that job. Anything that says no — no harness,
-// a live turn, the limit, the stall, the budget — leaves the events pending; a live
+// a live turn, the limit, a prompt too big, the stall, the budget — leaves the events pending; a live
 // turn's completion re-evaluates, and `brigada status` shows the parked
 // tasks either way.
 func (e *Engine) wakeOutcomeTx(tx *sql.Tx, project int64, now time.Time) (WakeOutcome, error) {
@@ -136,7 +144,7 @@ func (e *Engine) wakeOutcomeTx(tx *sql.Tx, project int64, now time.Time) (WakeOu
 	// attached session, which reads them through its `events` tool. The
 	// sweep at every call's top has already expired what lapsed.
 	var held int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM attach_holds WHERE project_id = ? AND state = 'live' AND expires_at > ?`,
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM attach_holds WHERE project_id = ? AND role_id IS NULL AND state = 'live' AND expires_at > ?`,
 		project, fmtTime(now)).Scan(&held); err != nil {
 		return "", fmt.Errorf("read the attach holds of project %d: %w", project, err)
 	}
@@ -178,24 +186,30 @@ func (e *Engine) wakeOutcomeTx(tx *sql.Tx, project int64, now time.Time) (WakeOu
 	if limited {
 		return WakeLimited, nil
 	}
+	// A prompt too big to start the CLI is not sent again (§4.4): the inbox
+	// waits for another pair, or for a prompt that would fit.
+	tooBig, err := e.foremanPromptHeldTx(tx, project, now)
+	if err != nil {
+		return "", err
+	}
+	if tooBig {
+		return WakePromptTooBig, nil
+	}
 	stalled, err := foremanWakeStalledTx(tx, project)
 	if err != nil {
 		return "", err
 	}
 	// A foreman turn that failed on the infrastructure keeps the wake
 	// armed (§5.1): the outage is waited out on the infra backoff, so
-	// the stall's three attempts do not count it while the retry window
-	// lasts. A streak that filled the window is the one thing that stops
+	// the stall's three attempts do not count it until the run is spent
+	// (infraRunSpent). A spent run is the one thing that stops
 	// the wake on its own: one needs-you event names the outage (§10)
 	// and the events the failing turns carried stay pending like any
 	// stalled wake's. A fresh event — one no failing turn has carried —
 	// still wakes a turn, so an outage that ends is answered without a
-	// person: the turn succeeds and the streak is over.
-	streak, began, err := infraStreakTx(tx, key)
-	if err != nil {
-		return "", err
-	}
-	spent, err := infraStreakSpentTx(tx, project, began, now)
+	// person: the turn succeeds and the streak is over. A switch of the
+	// pair ends the outage too: the streak starts at it (foremanOutageTx).
+	streak, spent, err := foremanOutageTx(tx, project)
 	if err != nil {
 		return "", err
 	}
@@ -214,8 +228,8 @@ func (e *Engine) wakeOutcomeTx(tx *sql.Tx, project int64, now time.Time) (WakeOu
 			return "", fmt.Errorf("read the woken events of project %d: %w", project, err)
 		}
 		if woke > 0 || !lastSpent.Valid {
-			if _, err := appendEventTx(tx, evForemanOutageSpent, project, 0, 0,
-				eventPayload{Count: int64(streak), Reason: infraOutageText("the foreman's turns could not reach their remote")}, now); err != nil {
+			if err := recordForemanStopTx(tx, stopOutage, project, 0, eventPayload{Count: int64(streak),
+				Reason: infraOutageText("the foreman's turns could not reach their remote"), WindowSeconds: int64(infraRetryWindow / time.Second)}, now); err != nil {
 				return "", err
 			}
 		}
@@ -244,24 +258,23 @@ func (e *Engine) wakeOutcomeTx(tx *sql.Tx, project int64, now time.Time) (WakeOu
 			return "", fmt.Errorf("read the woken events of project %d: %w", project, err)
 		}
 		if woke > 0 {
-			if _, err := appendEventTx(tx, evForemanWakeStalled, project, 0, 0,
+			if err := recordForemanStopTx(tx, stopStall, project, 0,
 				eventPayload{Count: foremanWakeStallThreshold}, now); err != nil {
 				return "", err
 			}
 		}
 		return WakeStalled, nil
 	}
-	// The day's budget counts every foreman job of the project since UTC
-	// midnight — the turns this engine wakes and a person's manual submits
-	// alike (§4.3) — so a hand-submitted turn spends the same budget it
-	// bounds. The budget itself is the project's foreman_wakes_per_day
-	// setting, else the engine's configured default.
+	// The day's budget counts the project's foreman jobs since UTC
+	// midnight — the turns woken by events and a person's manual submits
+	// alike (§4.3) — but not a turn woken with a user message. The budget
+	// itself is the project's foreman_wakes_per_day setting, else the
+	// engine's configured default.
 	dayStart, dayEnd := wakeDayBounds(now)
 	dayStartText := fmtTime(dayStart)
-	var wakes int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs WHERE project_id = ? AND kind = ? AND created_at >= ?`,
-		project, KindForeman, dayStartText).Scan(&wakes); err != nil {
-		return "", fmt.Errorf("count the day's foreman turns of project %d: %w", project, err)
+	wakes, err := countedForemanTurnsTx(tx, project, dayStart)
+	if err != nil {
+		return "", err
 	}
 	carriesUser, err := pendingUserMessagesTx(tx, project)
 	if err != nil {
@@ -285,14 +298,14 @@ func (e *Engine) wakeOutcomeTx(tx *sql.Tx, project int64, now time.Time) (WakeOu
 			return "", fmt.Errorf("read the budget-spent events of project %d: %w", project, err)
 		}
 		if spent == 0 {
-			if _, err := appendEventTx(tx, evForemanWakeBudgetSpent, project, 0, 0,
+			if err := recordForemanStopTx(tx, stopBudget, project, 0,
 				eventPayload{Count: int64(budget), Until: fmtTime(dayEnd)}, now); err != nil {
 				return "", err
 			}
 		}
 		return WakeBudgetSpent, nil
 	}
-	inbox, err := pendingInboxTx(tx, project)
+	inbox, carried, err := selectForemanInboxTx(tx, project)
 	if err != nil {
 		return "", err
 	}
@@ -330,12 +343,15 @@ func (e *Engine) wakeOutcomeTx(tx *sql.Tx, project int64, now time.Time) (WakeOu
 	// hold_id clears with the delivery's move (0014): a row an expired
 	// hold returned keeps its hold the way a returned row keeps its job,
 	// and the turn that takes it must not carry the dead hold's name.
-	if _, err := tx.Exec(`UPDATE foreman_inbox SET state = ?, job_id = ?, hold_id = NULL WHERE project_id = ? AND state = ?`,
-		inboxDelivered, res.JobID, project, inboxPending); err != nil {
+	// Only the rows the bounded prompt carried are marked delivered; the
+	// rest stay pending for the turn this one's end wakes.
+	if _, err := tx.Exec(`UPDATE foreman_inbox SET state = ?, job_id = ?, hold_id = NULL WHERE project_id = ? AND state = ?
+		AND event_id IN (`+idMarks(carried)+`)`, append([]any{inboxDelivered, res.JobID, project, inboxPending}, idsToAny(carried)...)...); err != nil {
 		return "", fmt.Errorf("deliver the inbox of project %d to job %d: %w", project, res.JobID, err)
 	}
 	if _, err := appendEventTx(tx, evForemanWoken, project, 0, res.JobID,
-		eventPayload{Job: res.JobID, Count: int64(len(inbox.Events) + len(inbox.UserMessages))}, now); err != nil {
+		eventPayload{Job: res.JobID, Count: int64(len(inbox.Events) + len(inbox.UserMessages)),
+			CarriesUser: len(inbox.UserMessages) > 0}, now); err != nil {
 		return "", err
 	}
 	return WakeWoken, nil
@@ -355,6 +371,70 @@ func foremanWakeStalledTx(tx *sql.Tx, project int64) (bool, error) {
 	return least.Valid && least.Int64 >= foremanWakeStallThreshold, nil
 }
 
+// foremanSwitchTx reads the project's last change of the foreman's
+// harness or model: its event's id, zero when there was none.
+func foremanSwitchTx(tx *sql.Tx, project int64) (id int64, err error) {
+	err = tx.QueryRow(`SELECT id FROM events WHERE kind = ? AND project_id = ?
+		AND json_extract(payload, '$.performer_changed') = 1 ORDER BY id DESC LIMIT 1`,
+		evProjectForemanSet, project).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read the last foreman switch of project %d: %w", project, err)
+	}
+	return id, nil
+}
+
+// foremanOutageTx reads, without writing, the foreman's run of turns that
+// failed on the infrastructure (§5.1), and whether it is spent
+// (infraRunSpent). After a switch of the pair the run counts only turns
+// last leased since it — a queued turn that moved is one.
+func foremanOutageTx(tx *sql.Tx, project int64) (streak int, spent bool, err error) {
+	switched, err := foremanSwitchTx(tx, project)
+	if err != nil {
+		return 0, false, err
+	}
+	rows, err := tx.Query(`SELECT j.status, COALESCE(j.error_kind, ''),
+		COALESCE((SELECT MAX(e.id) FROM events e WHERE e.job_id = j.id AND e.kind = ?), 0)
+		FROM jobs j WHERE j.key = ? ORDER BY j.id DESC`, evJobLeased, fmt.Sprintf("foreman:%d", project))
+	if err != nil {
+		return 0, false, fmt.Errorf("read the foreman turns of project %d: %w", project, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var status, kind string
+		var leased int64
+		if err := rows.Scan(&status, &kind, &leased); err != nil {
+			return 0, false, fmt.Errorf("read the foreman turns of project %d: %w", project, err)
+		}
+		if status != statusFailed || kind != ErrorKindInfra || (switched != 0 && leased < switched) {
+			break
+		}
+		streak++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, false, fmt.Errorf("read the foreman turns of project %d: %w", project, err)
+	}
+	return streak, infraRunSpent(streak), nil
+}
+
+// foremanStoppedTx reports, without writing, whether the project's foreman
+// has stopped as the wake would decide it: the wake has stalled, no turn
+// is live, and it is not waiting out an outage whose window has room.
+func foremanStoppedTx(tx *sql.Tx, project int64) (bool, error) {
+	stalled, err := foremanWakeStalledTx(tx, project)
+	if err != nil || !stalled {
+		return false, err
+	}
+	live, err := liveJobTx(tx, fmt.Sprintf("foreman:%d", project))
+	if err != nil || live != nil {
+		return false, err
+	}
+	streak, spent, err := foremanOutageTx(tx, project)
+	return streak == 0 || spent, err
+}
+
 // The foreman_inbox table's rows are judgment events and, since §4.2
 // item 3, user messages too: one row per event either way, told apart
 // by the event's kind (0013's header predates the messages).
@@ -371,11 +451,77 @@ func pendingInboxTx(tx *sql.Tx, project int64) (ForemanInbox, error) {
 	return inboxRowsTx(tx, project, inboxPending, 0)
 }
 
+// selectForemanInboxTx reads the pending inbox and bounds it to one
+// turn's inbox budget (§4.2 item 2), returning the selection to compose
+// and the event ids it carries to mark delivered. pendingInboxTx and
+// inboxRowsTx stay unbounded for `events` and the other full readers.
+func selectForemanInboxTx(tx *sql.Tx, project int64) (ForemanInbox, []int64, error) {
+	items, err := foremanInboxItemsTx(tx, project, inboxPending, 0)
+	if err != nil {
+		return ForemanInbox{}, nil, err
+	}
+	sel := turn.SelectInbox(items, foreman.UserMessagesIntro, "status", turn.Neutralize)
+	inbox := ForemanInbox{Events: sel.Events, UserMessages: sel.Messages, Waiting: sel.Waiting}
+	if inbox.Events == nil {
+		inbox.Events = []string{}
+	}
+	if inbox.UserMessages == nil {
+		inbox.UserMessages = []foreman.UserMessage{}
+	}
+	return inbox, sel.EventIDs, nil
+}
+
+// deliveredForemanInboxTx renders the bounded rows a turn already
+// carries, with the waiting line for the rows still pending behind it.
+func deliveredForemanInboxTx(tx *sql.Tx, project, job int64) (ForemanInbox, error) {
+	inbox, err := inboxRowsTx(tx, project, inboxDelivered, job)
+	if err != nil {
+		return ForemanInbox{}, err
+	}
+	items, err := foremanInboxItemsTx(tx, project, inboxPending, 0)
+	if err != nil {
+		return ForemanInbox{}, err
+	}
+	inbox.Waiting = turn.WaitingLine(items, "status")
+	return inbox, nil
+}
+
+func idMarks(ids []int64) string {
+	return strings.TrimSuffix(strings.Repeat("?, ", len(ids)), ", ")
+}
+
+func idsToAny(ids []int64) []any {
+	out := make([]any, len(ids))
+	for i, id := range ids {
+		out[i] = id
+	}
+	return out
+}
+
 // inboxRowsTx renders the project's inbox rows in one state, optionally
 // only those a given job carried (job 0 = any): pending ones for a wake,
 // delivered ones for a status that names what a live turn carries.
 func inboxRowsTx(tx *sql.Tx, project int64, state string, job int64) (ForemanInbox, error) {
-	rows, err := tx.Query(`SELECT e.kind, COALESCE(e.task_id, 0), COALESCE(t.title, ''), e.payload,
+	items, err := foremanInboxItemsTx(tx, project, state, job)
+	if err != nil {
+		return ForemanInbox{}, err
+	}
+	inbox := ForemanInbox{Events: []string{}, UserMessages: []foreman.UserMessage{}}
+	for _, it := range items {
+		if it.IsUser {
+			inbox.UserMessages = append(inbox.UserMessages, foreman.UserMessage{Source: it.Source, Text: it.Text})
+		} else {
+			inbox.Events = append(inbox.Events, it.Text)
+		}
+	}
+	return inbox, nil
+}
+
+// foremanInboxItemsTx is inboxRowsTx's read as structured items in
+// event order, oldest first, for the bounded selection above it.
+func foremanInboxItemsTx(tx *sql.Tx, project int64, state string, job int64) ([]turn.InboxItem, error) {
+	rows, err := tx.Query(`SELECT i.event_id, e.kind, COALESCE(e.task_id, 0), COALESCE(t.title, ''), e.payload,
+		COALESCE(e.job_id, 0), e.created_at,
 		COALESCE(pp.id, 0), COALESCE(pp.title, '')
 		FROM foreman_inbox i
 		JOIN events e ON e.id = i.event_id
@@ -384,27 +530,30 @@ func inboxRowsTx(tx *sql.Tx, project int64, state string, job int64) (ForemanInb
 		WHERE i.project_id = ? AND i.state = ? AND (? = 0 OR i.job_id = ?)
 		ORDER BY e.id`, project, state, job, job)
 	if err != nil {
-		return ForemanInbox{}, fmt.Errorf("read the pending events of project %d: %w", project, err)
+		return nil, fmt.Errorf("read the pending events of project %d: %w", project, err)
 	}
-	inbox := ForemanInbox{Events: []string{}, UserMessages: []foreman.UserMessage{}}
+	var items []turn.InboxItem
 	for rows.Next() {
+		var item turn.InboxItem
 		var kind, payload string
 		var task int64
 		var title, planTitle string
 		var plan int64
-		if err := rows.Scan(&kind, &task, &title, &payload, &plan, &planTitle); err != nil {
+		if err := rows.Scan(&item.EventID, &kind, &task, &title, &payload, &item.JobID, &item.CreatedAt, &plan, &planTitle); err != nil {
 			rows.Close()
-			return ForemanInbox{}, fmt.Errorf("read the pending events of project %d: %w", project, err)
+			return nil, fmt.Errorf("read the pending events of project %d: %w", project, err)
 		}
+		item.Kind, item.TaskID = kind, task
 		if kind == evUserMessage {
 			// The user's words go apart, verbatim: a request, never an
 			// event line (§1.4, §4.2 item 3).
 			var p eventPayload
 			if err := json.Unmarshal([]byte(payload), &p); err != nil {
 				rows.Close()
-				return ForemanInbox{}, fmt.Errorf("read a user message of project %d: %w", project, err)
+				return nil, fmt.Errorf("read a user message of project %d: %w", project, err)
 			}
-			inbox.UserMessages = append(inbox.UserMessages, foreman.UserMessage{Source: p.Source, Text: p.Text})
+			item.IsUser, item.Source, item.Text = true, p.Source, p.Text
+			items = append(items, item)
 			continue
 		}
 		text := "the plan is done"
@@ -441,6 +590,13 @@ func inboxRowsTx(tx *sql.Tx, project int64, state string, job int64) (ForemanInb
 					text += "; " + p.Reason
 				}
 			}
+		case evTaskChangedNeverLands:
+			// The needs-you line's own words (§6.2, §10).
+			text = kind
+			var p eventPayload
+			if json.Unmarshal([]byte(payload), &p) == nil {
+				text = ChangedNeverLandsText(task, p.Class, p.Count, p.Branch)
+			}
 		default:
 			text = wakeEventText(kind, payload)
 		}
@@ -452,21 +608,22 @@ func inboxRowsTx(tx *sql.Tx, project int64, state string, job int64) (ForemanInb
 			if json.Unmarshal([]byte(payload), &p) == nil && p.Cause != "" {
 				if parked, perr := landEnvParkedTx(tx, p.Cause); perr != nil {
 					rows.Close()
-					return ForemanInbox{}, perr
+					return nil, perr
 				} else if len(parked) > 0 {
 					text += "; parked: " + landEnvList(parked)
 				}
 			}
 		}
-		inbox.Events = append(inbox.Events, fmt.Sprintf("%s task %d %s: %s",
-			kind, task, strings.Join(strings.Fields(title), " "), text))
+		item.Text = fmt.Sprintf("%s task %d %s: %s",
+			kind, task, strings.Join(strings.Fields(title), " "), text)
+		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return ForemanInbox{}, fmt.Errorf("read the pending events of project %d: %w", project, err)
+		return nil, fmt.Errorf("read the pending events of project %d: %w", project, err)
 	}
 	rows.Close()
-	return inbox, nil
+	return items, nil
 }
 
 // wakeEventText renders one inbox event's own words (§4.2, §9): the
@@ -486,8 +643,16 @@ func wakeEventText(kind, payload string) string {
 	switch kind {
 	case evTaskNeedsHelp:
 		text = p.Question
+		if note := waitsOnNote(p); note != "" {
+			if text == "" {
+				note = strings.TrimPrefix(note, " ")
+			}
+			text += note
+		}
 	case evReviewChanges:
 		text = p.Findings
+	case evWaitOver:
+		text = waitOverReason(p)
 	case evTaskDiscoveries:
 		text = p.Discoveries
 	}
@@ -551,8 +716,10 @@ func retroLeftOutNote(p eventPayload) string {
 // (#303): a plan_create holding one retro task, a retro_decline with a
 // reason, or nothing at all.
 func retroAnswerNote() string {
-	return "\nTo answer: plan_create a plan holding exactly one task with retro set and only a spec" +
-		" (no check, deps, skills, extra repositories or tool grants, and no other task in that plan);" +
+	return "\nTo answer: plan_create a plan holding exactly one task with retro set and a spec" +
+		" (no check, deps, skills, extra repositories, tool grants or closes, and no other task in that plan;" +
+		" it may carry refs, and when the project's require_issue is on it must name an issue through refs" +
+		" or a qualified \"Refs <owner>/<repo>#n\" commit line, closes never);" +
 		" retro_decline with a reason: its tasks, and the older flagged ones the offer left out, are never offered again;" +
 		" or do nothing: the offer lapses at the next plan's close and returns only on new flagged tasks."
 }
@@ -594,7 +761,10 @@ func foremanReportTx(tx *sql.Tx, job *jobRow, c Completion, now time.Time) error
 // turn that completed done consumed the events it was woken with; a
 // failed or stalled one returns them to pending a carried attempt the
 // poorer — the count the wake's stall reads (§5.6: a stalled turn is a
-// turn that never answered); a cancelled one returns them untouched,
+// turn that never answered) — except a turn stopped by a usage limit or
+// a spent balance, whose rows foremanLimitHitTx already returned
+// untouched, or one whose prompt was too big to start, whose rows
+// foremanPromptTooBigTx did; a cancelled one returns them untouched,
 // because a cancel is the user's own stop, not a failure to answer, and
 // its attempts must not grow from it. A done turn that swallowed a
 // `changes` verdict — the plan still parked at needs_foreman when the

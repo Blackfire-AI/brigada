@@ -113,3 +113,29 @@ func TestRetryBusyStopsOnACancelledContext(t *testing.T) {
 		t.Fatalf("fn ran %d times, want the one attempt", n)
 	}
 }
+
+// TestRetryBusyFor: a busy fn is re-run until it succeeds, past
+// RetryBusy's attempts, and no longer than the budget; another error
+// ends at once.
+func TestRetryBusyFor(t *testing.T) {
+	ctx := context.Background()
+	busy := errors.New("database is locked (5) (SQLITE_BUSY)")
+	calls := 0
+	err := RetryBusyFor(ctx, time.Minute, func() error {
+		if calls++; calls <= busyAttempts {
+			return busy
+		}
+		return nil
+	})
+	if err != nil || calls != busyAttempts+1 {
+		t.Errorf("released = %v after %d calls, want nil after %d", err, calls, busyAttempts+1)
+	}
+	if err := RetryBusyFor(ctx, 40*time.Millisecond, func() error { return busy }); !errors.Is(err, busy) {
+		t.Errorf("past the budget = %v, want the busy error", err)
+	}
+	calls = 0
+	other := errors.New("disk full")
+	if err := RetryBusyFor(ctx, time.Minute, func() error { calls++; return other }); !errors.Is(err, other) || calls != 1 {
+		t.Errorf("another error = %v after %d calls, want it after 1", err, calls)
+	}
+}

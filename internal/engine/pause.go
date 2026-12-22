@@ -233,37 +233,6 @@ func mergeSpans(spans []pauseSpan) []pauseSpan {
 	return out
 }
 
-// heldWithin is the paused time within [from, to]: the length of the
-// union of the spans, each cut to the window — so a span that began
-// before from counts only from it, and overlapping spans count once.
-func heldWithin(spans []pauseSpan, from, to time.Time) time.Duration {
-	var held time.Duration
-	for _, s := range mergeSpans(spans) {
-		start, end := s.start, s.end
-		if start.Before(from) {
-			start = from
-		}
-		if end.After(to) {
-			end = to
-		}
-		if end.After(start) {
-			held += end.Sub(start)
-		}
-	}
-	return held
-}
-
-// heldSinceTx is the time a pause of the project or of the engine held
-// it since from (§8.3 "Clocks"): the union of the scope's pause
-// intervals within [from, now].
-func heldSinceTx(tx *sql.Tx, project int64, from, now time.Time) (time.Duration, error) {
-	spans, err := scopeSpansTx(tx, project, now)
-	if err != nil {
-		return 0, err
-	}
-	return heldWithin(spans, from, now), nil
-}
-
 // shiftFreedJobsTx is the clocks' half of a lift (§8.3 "Clocks"): every
 // queued job the lift frees — of a project neither scope pauses any
 // longer — has its queue-TTL clock and its retry's not-before shifted
@@ -279,8 +248,8 @@ func heldSinceTx(tx *sql.Tx, project int64, from, now time.Time) (time.Duration,
 // four move: queued_at and not_before by the held time, a cap hold
 // stamped during the pause no further than now. A lift
 // under a remaining scope frees nothing and shifts nothing yet. The
-// infra-retry window is not stored here: infraStreakSpentTx computes
-// its held time against the streak's start.
+// infra-retry window counts failures, not time (infraRunSpent), so a
+// lift has nothing to shift for it.
 func shiftFreedJobsTx(tx *sql.Tx, lifted int64, now time.Time) error {
 	engine, paused, err := livePausesTx(tx)
 	if err != nil {
@@ -289,7 +258,7 @@ func shiftFreedJobsTx(tx *sql.Tx, lifted int64, now time.Time) error {
 	if engine || (lifted != 0 && paused[lifted]) {
 		return nil
 	}
-	query := `SELECT id, project_id, queued_at, COALESCE(cap_held_at, ''), COALESCE(not_before, ''), COALESCE(cooling_since, '')
+	query := `SELECT id, COALESCE(project_id, 0), queued_at, COALESCE(cap_held_at, ''), COALESCE(not_before, ''), COALESCE(cooling_since, '')
 		FROM jobs WHERE status = 'queued' AND queued_at IS NOT NULL`
 	var args []any
 	if lifted != 0 {
@@ -403,6 +372,28 @@ func heldByPauseSQL(alias string) string {
 			AND ((i.job_id = ` + alias + `.id AND i.state = '` + inboxDelivered + `') OR i.state = '` + inboxPending + `'))))`
 }
 
+// pauseViewJobsSQL is the condition, on the jobs table unaliased, that
+// keeps a pause view's jobs to its scope (§8.3). Scope 0 is the whole
+// engine: every job, one of no project and one of an archived project
+// included. A project scope is that project's jobs alone, none while it
+// is archived. The status lists read statusJobsSQL instead.
+func pauseViewJobsSQL(scope int64) (string, []any) {
+	if scope == 0 {
+		return "1 = 1", nil
+	}
+	return "project_id = ? AND project_id IN (SELECT id FROM projects WHERE archived_at IS NULL)", []any{scope}
+}
+
+// statusJobsSQL is the condition that keeps the status's job lists and
+// counts to the jobs they show (§10): every job of no project and every
+// job of a project not archived; alias names the jobs table in the query.
+// It differs from pauseViewJobsSQL because a drain waits on every job
+// that can still run, an archived project's too, while the status shows
+// nothing of a removed project.
+func statusJobsSQL(alias string) string {
+	return "(" + alias + ".project_id IS NULL OR " + alias + ".project_id IN (SELECT id FROM projects WHERE archived_at IS NULL))"
+}
+
 // LivePause is one pause that stands, as the status and the capacity
 // view carry it (§8.3 "What shows it"): its scope, its start, its
 // origin and the scope's jobs still draining. The JSON fields are
@@ -427,6 +418,10 @@ type LivePause struct {
 	// counted here, never as a held: wait for a slot (§8.1). A job both
 	// the engine's and its project's pause cover counts under each.
 	Queued int `json:"queued"`
+	// Abandoned is true while the abandoned drain's needs-you entry
+	// stands (§8.3): the engine's pause of origin drain, found abandoned
+	// by this engine. Left out when false.
+	Abandoned bool `json:"abandoned,omitempty"`
 }
 
 // PauseJob is one job a pause's drain still waits on (§8.3): leased or
@@ -444,7 +439,8 @@ type PauseJob struct {
 // the status does: 0 is every pause and every job; a project lists the
 // engine's pause and its own, with the jobs of that project alone.
 func livePausesViewTx(tx *sql.Tx, project int64) ([]LivePause, error) {
-	query := `SELECT COALESCE(p.project_id, 0), COALESCE(pr.repo_url, ''), p.origin, p.started_at
+	query := `SELECT COALESCE(p.project_id, 0), COALESCE(pr.repo_url, ''), p.origin, p.started_at,
+		(p.project_id IS NULL AND p.origin = '` + PauseOriginDrain + `' AND p.abandoned_raised_at IS NOT NULL)
 		FROM pauses p LEFT JOIN projects pr ON pr.id = p.project_id
 		WHERE p.ended_at IS NULL AND (p.project_id IS NULL OR pr.archived_at IS NULL)`
 	var args []any
@@ -459,7 +455,7 @@ func livePausesViewTx(tx *sql.Tx, project int64) ([]LivePause, error) {
 	var out []LivePause
 	for rows.Next() {
 		var p LivePause
-		if err := rows.Scan(&p.ProjectID, &p.RepoURL, &p.Origin, &p.StartedAt); err != nil {
+		if err := rows.Scan(&p.ProjectID, &p.RepoURL, &p.Origin, &p.StartedAt, &p.Abandoned); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("list the live pauses: %w", err)
 		}
@@ -476,12 +472,8 @@ func livePausesViewTx(tx *sql.Tx, project int64) ([]LivePause, error) {
 		if scope == 0 {
 			scope = project // the engine's scope, as far as the caller sees
 		}
-		jobsQuery := "FROM jobs WHERE project_id IN (SELECT id FROM projects WHERE archived_at IS NULL)"
-		var jobArgs []any
-		if scope != 0 {
-			jobsQuery += " AND project_id = ?"
-			jobArgs = append(jobArgs, scope)
-		}
+		cond, jobArgs := pauseViewJobsSQL(scope)
+		jobsQuery := "FROM jobs WHERE " + cond
 		p.Draining = []PauseJob{}
 		jrows, err := tx.Query(`SELECT id, COALESCE(task_id, 0), kind, status `+jobsQuery+
 			` AND status IN ('leased', 'running') ORDER BY id`, jobArgs...)

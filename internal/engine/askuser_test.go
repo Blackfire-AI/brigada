@@ -10,7 +10,7 @@ import (
 // it never wakes a competing headless turn.
 func TestAskUserIsDurableWithoutAHold(t *testing.T) {
 	e := newEnv(t)
-	id, err := e.eng.AskUser(e.ctx, e.project, "Which option should we use?")
+	id, err := e.eng.AskUser(e.ctx, e.project, "Which option should we use?", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +24,7 @@ func TestAskUserIsDurableWithoutAHold(t *testing.T) {
 		t.Fatal("a question must not create a competing headless wake")
 	}
 	for _, text := range []string{"", "   "} {
-		if _, err := e.eng.AskUser(e.ctx, e.project, text); !errors.Is(err, ErrInvalidMessage) {
+		if _, err := e.eng.AskUser(e.ctx, e.project, text, 0); !errors.Is(err, ErrInvalidMessage) {
 			t.Fatalf("invalid question err=%v", err)
 		}
 	}

@@ -7,6 +7,12 @@
 # works from the module cache alone. It exits non-zero if any licence is
 # not compatible with brigada's Apache-2.0 licence.
 #
+# The notices carry the licence of the Go toolchain that regenerates
+# them, so regenerate with the Go minor CI and release use (go 1.27.5 or later,
+# as go.mod and the workflows pin): a toolchain bump must regenerate
+# THIRD_PARTY_NOTICES.md in the same change. TestThirdPartyNoticesFresh
+# already fails when the text drifts.
+#
 #     sh internal/tools/licenses/regenerate.sh
 
 set -eu

@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
@@ -32,6 +34,15 @@ const (
 	// subset of ToolGrantAllowlist; a task granting a pattern outside it
 	// holds at the plan gate. Absent = none: every grant asks.
 	SettingApprovalToolGrants = "approval_tool_grants"
+	// The amendment-growth allowance (§6.3): the percent an amendment of
+	// an active plan may grow the approved plan by. A positive integer;
+	// unset and a stored 0 are off, the default. A shared schema-1 key of
+	// approval_max_tasks' class, but its parser takes positive integers
+	// alone: a new write of 0, a negative or a non-integer is refused.
+	SettingAmendmentGrowthMaxPct = "amendment_growth_max_pct"
+	// Legacy requester_approval_rules stays accepted on import and visible
+	// for stored values, but company roles no longer read it. Absent = none.
+	SettingRequesterApprovalRules = "requester_approval_rules"
 	// The gates and land rules (§6.3). gate_plan is enforced today: ask
 	// holds every plan at the plan-approval gate. The land rules and
 	// gates are read by the land job (§7.1).
@@ -64,6 +75,10 @@ const (
 	// The time bound, in minutes, on one check the runner runs: the
 	// worker check, the land check, land_ready and after_land.
 	SettingCheckTimeout = "check_timeout_minutes"
+	// How many of the project's checks — the worker check and the land
+	// check — may run at once on one runner. It has no built-in value:
+	// unset means no cap of the project's own.
+	SettingCheckMaxParallel = "check_max_parallel"
 	// The project's daily foreman wake budget (§4.3): headless foreman
 	// turns per UTC day. Local only — the shared project.yaml refuses
 	// it — and set through `brigada budget --wakes N`, which also
@@ -96,7 +111,37 @@ const (
 	// tasks no retro has taken at which a closing plan makes the foreman
 	// a retro offer. 0, the default, is off, as any negative value is.
 	SettingRetroMinTasks = "retro_min_tasks"
+	// The issue requirement (§6.1): with true, a new implement task names
+	// an open issue of the project's tracker. A shared key like
+	// approval_retro, false by default; only the user's client or admin
+	// token sets it.
+	SettingRequireIssue = "require_issue"
+	// The release job's settings (07-review.md, "The release job"). The
+	// first three are local-only, as the shared project.yaml refuses
+	// them: gate_release (auto, ask or never, default never), the runner
+	// label of the after_release job (default git) and the legacy
+	// release_notify key, whose stored values are ignored. The other three are shared:
+	// after_release (a repo-relative command), the minutes a release
+	// waits for green CI (default 60) and the status contexts that must
+	// be present and successful. Both lists are written with the
+	// settingListSep a list takes, so a context such as
+	// "ci / build (push)" is one item.
+	SettingGateRelease          = "gate_release"
+	SettingAfterReleaseLabel    = "after_release_label"
+	SettingReleaseNotify        = "release_notify"
+	SettingAfterRelease         = "after_release"
+	SettingReleaseCITimeout     = "release_ci_timeout_minutes"
+	SettingReleaseRequiredCheck = "release_required_checks"
 )
+
+// The release settings' defaults.
+const (
+	defaultAfterReleaseLabel    = "git"
+	defaultReleaseCITimeoutMins = 60
+)
+
+// releaseLabelRe is the form of a runner label after_release_label takes.
+var releaseLabelRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // The land_batch_max bounds and default (§6.3).
 const (
@@ -126,13 +171,43 @@ const (
 	GateNever = "never"
 )
 
-// SettingKeys are the editable keys, in the order show prints them.
+// SettingKeys are the settings shown by project show, in display order.
+// Legacy company-role keys stay listed for compatibility but refuse a new set.
 var SettingKeys = []string{SettingApprovalMaxTasks, SettingApprovalBudget, SettingApprovalClasses, SettingApprovalProtectedPaths,
-	SettingApprovalToolGrants, SettingGatePlan, SettingGateLand, SettingGatePush, SettingPlanReview, SettingPlanReviewTier, SettingPlanReviewEffort,
-	SettingApprovalTiers, SettingApprovalRestarted, SettingApprovalRetro, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
-	SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools, SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingCheckTimeout,
+	SettingApprovalToolGrants, SettingRequesterApprovalRules, SettingGatePlan, SettingGateLand, SettingGatePush, SettingPlanReview, SettingPlanReviewTier, SettingPlanReviewEffort,
+	SettingApprovalTiers, SettingApprovalRestarted, SettingApprovalRetro, SettingRequireIssue, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax, SettingGateRelease, SettingAfterReleaseLabel, SettingReleaseNotify, SettingAfterRelease, SettingReleaseCITimeout, SettingReleaseRequiredCheck,
+	SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools, SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingCheckTimeout, SettingCheckMaxParallel,
 	SettingExtraRepos, SettingForemanRotateTokens, SettingForemanWakesPerDay, SettingPlanFiles, SettingPlanFileBranch,
-	SettingBranchRetentionDays, SettingTracker, SettingTrackerURL, SettingInstructions}
+	SettingBranchRetentionDays, SettingTracker, SettingTrackerURL, SettingTrackerPublic, SettingInstructions,
+	SettingAmendmentGrowthMaxPct}
+
+var legacySettingKeys = []string{SettingRequesterApprovalRules, SettingReleaseNotify}
+
+// legacySettingWarning is the one notice an imported or stored company-role
+// setting earns. The key remains in SettingKeys for the compatibility view.
+func legacySettingWarning(key string) string {
+	return fmt.Sprintf("%s is accepted for compatibility and ignored: company roles were removed", key)
+}
+
+func removedSettingError(key string) error {
+	return fmt.Errorf("%w: %s can no longer be set: company roles were removed; existing stored or imported values are ignored", ErrInvalidSetting, key)
+}
+
+// ValidateSettingSet applies the direct-write restrictions that the shared
+// import parser deliberately does not have.
+func ValidateSettingSet(key string) error {
+	if slicesContains(legacySettingKeys, key) {
+		return removedSettingError(key)
+	}
+	return nil
+}
+
+// requesterRuleNames are the names requester_approval_rules takes, and
+// neverReleasableRules those that stay the user's (§6.3).
+var (
+	requesterRuleNames   = []string{"classes", "protected_paths", "check_command", "tool_grants", "extra_repos", "task_count", "retro"}
+	neverReleasableRules = []string{"gate_plan", "approval_budget", "tiers", "restarted", "gate_land"}
+)
 
 // MaxInstructionsBytes bounds the project instruction text (§5.9): a
 // starting value, open in §16 item 11. Above it a set or an import is
@@ -230,9 +305,11 @@ type ProjectSettings struct {
 	// ImportHash is the hash of the project.yaml content last imported;
 	// empty when none was.
 	ImportHash string `json:"import_hash,omitempty"`
+	// Warning is what a set or import that was applied has to tell the
+	// user: that require_issue is on with no tracker to read (§6.1), or
+	// that the tracker cannot report the required release checks. Empty on a read.
+	Warning string `json:"warning,omitempty"`
 }
-
-var classWord = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 // parseSettingValue validates one value and returns the JSON the
 // settings row stores for it. An empty value returns nil: the key is
@@ -240,12 +317,12 @@ var classWord = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 // Every refusal names the valid keys.
 func parseSettingValue(key, value string) (json.RawMessage, error) {
 	switch key {
-	case SettingApprovalMaxTasks, SettingApprovalBudget, SettingApprovalClasses, SettingApprovalProtectedPaths, SettingApprovalToolGrants,
+	case SettingApprovalMaxTasks, SettingApprovalBudget, SettingApprovalClasses, SettingApprovalProtectedPaths, SettingApprovalToolGrants, SettingRequesterApprovalRules,
 		SettingGatePlan, SettingGateLand, SettingGatePush, SettingPlanReview, SettingPlanReviewTier, SettingPlanReviewEffort,
-		SettingApprovalTiers, SettingApprovalRestarted, SettingApprovalRetro, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax,
+		SettingApprovalTiers, SettingApprovalRestarted, SettingApprovalRetro, SettingRequireIssue, SettingLandTarget, SettingAfterLand, SettingLandReady, SettingLandBatchMax, SettingGateRelease, SettingAfterReleaseLabel, SettingReleaseNotify, SettingAfterRelease, SettingReleaseCITimeout, SettingReleaseRequiredCheck,
 		SettingRetroMinTasks, SettingDefaultCheck, SettingWorkerTools,
-		SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingCheckTimeout, SettingExtraRepos, SettingForemanRotateTokens, SettingForemanWakesPerDay, SettingPlanFiles, SettingPlanFileBranch,
-		SettingBranchRetentionDays, SettingTracker, SettingTrackerURL, SettingInstructions:
+		SettingSetup, SettingSetupCacheKeyFiles, SettingSetupTimeout, SettingCheckTimeout, SettingCheckMaxParallel, SettingExtraRepos, SettingForemanRotateTokens, SettingForemanWakesPerDay, SettingPlanFiles, SettingPlanFileBranch,
+		SettingBranchRetentionDays, SettingTracker, SettingTrackerURL, SettingTrackerPublic, SettingInstructions, SettingAmendmentGrowthMaxPct:
 	default:
 		return nil, fmt.Errorf("%w: unknown key %q; valid keys: %s", ErrInvalidSetting, key, strings.Join(SettingKeys, ", "))
 	}
@@ -261,7 +338,7 @@ func parseKnownValue(key, value string) (json.RawMessage, error) {
 	if value == "" {
 		return nil, nil
 	}
-	if key == SettingDefaultCheck || key == SettingSetup || key == SettingAfterLand {
+	if key == SettingDefaultCheck || key == SettingSetup || key == SettingAfterLand || key == SettingAfterRelease {
 		return json.Marshal(strings.TrimSpace(value))
 	}
 	if key == SettingLandReady {
@@ -281,6 +358,20 @@ func parseKnownValue(key, value string) (json.RawMessage, error) {
 		}
 		return json.Marshal(v)
 	}
+	if key == SettingGateRelease {
+		v := strings.TrimSpace(value)
+		if v != GateAuto && v != GateAsk && v != GateNever {
+			return nil, fmt.Errorf("%w: %s takes %s, %s or %s, got %q", ErrInvalidSetting, key, GateAuto, GateAsk, GateNever, value)
+		}
+		return json.Marshal(v)
+	}
+	if key == SettingAfterReleaseLabel {
+		v := strings.TrimSpace(value)
+		if !releaseLabelRe.MatchString(v) {
+			return nil, fmt.Errorf("%w: %s takes one runner label (letters, digits, dot, dash, underscore), got %q", ErrInvalidSetting, key, value)
+		}
+		return json.Marshal(v)
+	}
 	if key == SettingGatePush {
 		v := strings.TrimSpace(value)
 		if v != GateAuto && v != GateAsk && v != GateNever {
@@ -288,7 +379,7 @@ func parseKnownValue(key, value string) (json.RawMessage, error) {
 		}
 		return json.Marshal(v)
 	}
-	if key == SettingApprovalRestarted || key == SettingApprovalRetro {
+	if key == SettingApprovalRestarted || key == SettingApprovalRetro || key == SettingRequireIssue || key == SettingTrackerPublic {
 		v := strings.TrimSpace(value)
 		if v != "true" && v != "false" {
 			return nil, fmt.Errorf("%w: %s takes true or false, got %q", ErrInvalidSetting, key, value)
@@ -368,6 +459,17 @@ func parseKnownValue(key, value string) (json.RawMessage, error) {
 		}
 		return json.RawMessage(strconv.Itoa(n)), nil
 	}
+	if key == SettingAmendmentGrowthMaxPct {
+		// Positive integers alone (§6.3): 0, a negative, a non-integer and
+		// a signed +N are all refused — unlike approval_max_tasks, whose
+		// 0 and negatives switch the rule off.
+		n, err := strconv.Atoi(value)
+		if err != nil || n <= 0 || strings.HasPrefix(value, "+") {
+			return nil, fmt.Errorf("%w: %s takes a positive integer (the percent an amendment of an active plan may grow the approved plan by; 0 = off, the default), got %q",
+				ErrInvalidSetting, key, value)
+		}
+		return json.RawMessage(strconv.Itoa(n)), nil
+	}
 	if key == SettingApprovalBudget {
 		norm, _, _, err := parseBudgetValue(key, strings.TrimSpace(value))
 		if err != nil {
@@ -375,10 +477,18 @@ func parseKnownValue(key, value string) (json.RawMessage, error) {
 		}
 		return json.Marshal(norm)
 	}
-	if key == SettingSetupTimeout || key == SettingCheckTimeout {
+	if key == SettingSetupTimeout || key == SettingCheckTimeout || key == SettingReleaseCITimeout {
 		n, err := strconv.Atoi(value)
 		if err != nil || n <= 0 {
 			return nil, fmt.Errorf("%w: %s takes a positive whole number of minutes, got %q",
+				ErrInvalidSetting, key, value)
+		}
+		return json.RawMessage(strconv.Itoa(n)), nil
+	}
+	if key == SettingCheckMaxParallel {
+		n, err := strconv.Atoi(value)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("%w: %s takes a positive whole number (how many of the project's checks may run at once), got %q",
 				ErrInvalidSetting, key, value)
 		}
 		return json.RawMessage(strconv.Itoa(n)), nil
@@ -431,13 +541,32 @@ func parseKnownValue(key, value string) (json.RawMessage, error) {
 			return nil, fmt.Errorf("%w: %s is a %s-separated list with no empty items, got %q",
 				ErrInvalidSetting, key, settingListSep, value)
 		}
-		if key == SettingApprovalClasses && !classWord.MatchString(item) {
-			return nil, fmt.Errorf("%w: %s item %q is not a class name (letters, digits, _ . -)",
-				ErrInvalidSetting, key, item)
+		// A user's approval_classes write states the whole list, so every
+		// name is checked against the class table (class.go). Stop-asking
+		// composes its value itself and never comes here for the class
+		// list (approval_stop.go, carriedClassesValue).
+		if key == SettingApprovalClasses && ValidateClass(item) != nil {
+			return nil, fmt.Errorf("%w: %s item: %s", ErrInvalidSetting, key, ClassRefusal(item))
 		}
 		if key == SettingApprovalToolGrants && !slicesContains(ToolGrantAllowlist, NarrowToolGrant(item)) {
 			return nil, fmt.Errorf("%w: %s item %q is not in the tool-grant allowlist (%s)",
 				ErrInvalidSetting, key, item, strings.Join(ToolGrantAllowlist, ", "))
+		}
+		if key == SettingRequesterApprovalRules {
+			if slices.Contains(neverReleasableRules, item) {
+				return nil, fmt.Errorf("%w: %s item %q is never a role's to release; a requester may release %s",
+					ErrInvalidSetting, key, item, strings.Join(requesterRuleNames, ", "))
+			}
+			if !slices.Contains(requesterRuleNames, item) {
+				return nil, fmt.Errorf("%w: %s item %q is not a rule name (%s)",
+					ErrInvalidSetting, key, item, strings.Join(requesterRuleNames, ", "))
+			}
+		}
+		if key == SettingReleaseNotify && strings.IndexFunc(item, unicode.IsSpace) >= 0 {
+			return nil, fmt.Errorf("%w: %s item %q is not a role name (no spaces)", ErrInvalidSetting, key, item)
+		}
+		if key == SettingReleaseRequiredCheck && strings.ContainsFunc(item, unicode.IsControl) {
+			return nil, fmt.Errorf("%w: %s item %q holds a control character", ErrInvalidSetting, key, item)
 		}
 		if key == SettingApprovalTiers && item != "light" && item != "standard" && item != "heavy" {
 			return nil, fmt.Errorf("%w: %s item %q is not a tier (light, standard, heavy)",
@@ -534,6 +663,13 @@ func settingsViewTx(tx *sql.Tx, project int64, repo string, wakeBudgetDefault in
 		switch k {
 		case SettingApprovalMaxTasks:
 			sv.Value = strconv.Itoa(*eff.MaxTasks)
+		case SettingAmendmentGrowthMaxPct:
+			// Unset, and a stored 0, are off and show 0, as
+			// approval_max_tasks does.
+			sv.Value = "0"
+			if n, ok := rawInt(cur); has && ok && n > 0 {
+				sv.Value = strconv.Itoa(n)
+			}
 		case SettingApprovalBudget:
 			sv.Value = "none"
 			if s, ok := rawString(cur); ok && s != "" {
@@ -600,12 +736,37 @@ func settingsViewTx(tx *sql.Tx, project int64, repo string, wakeBudgetDefault in
 			sv.Value = strconv.FormatBool(eff.ApprovalRestarted)
 		case SettingApprovalRetro:
 			sv.Value = strconv.FormatBool(eff.ApprovalRetro)
+		case SettingRequireIssue:
+			sv.Value = strconv.FormatBool(eff.RequireIssue)
 		case SettingLandTarget:
 			sv.Value = defaultBranch
 			if s, ok := rawString(cur); ok && s != "" {
 				sv.Value = s
 			}
-		case SettingAfterLand, SettingLandReady:
+		case SettingGateRelease:
+			sv.Value = GateNever
+			if s, ok := rawString(cur); ok && s != "" {
+				sv.Value = s
+			}
+		case SettingAfterReleaseLabel:
+			sv.Value = defaultAfterReleaseLabel
+			if s, ok := rawString(cur); ok && s != "" {
+				sv.Value = s
+			}
+		case SettingRequesterApprovalRules, SettingReleaseNotify, SettingReleaseRequiredCheck:
+			sv.Value = "none"
+			if has {
+				var l stringList
+				if json.Unmarshal(cur, &l) == nil && len(l) > 0 {
+					sv.Value = list(l)
+				}
+			}
+		case SettingReleaseCITimeout:
+			sv.Value = strconv.Itoa(defaultReleaseCITimeoutMins)
+			if n, ok := rawInt(cur); has && ok && n > 0 {
+				sv.Value = strconv.Itoa(n)
+			}
+		case SettingAfterLand, SettingAfterRelease, SettingLandReady:
 			sv.Value = "none"
 			if s, ok := rawString(cur); ok && s != "" {
 				sv.Value = s
@@ -637,6 +798,13 @@ func settingsViewTx(tx *sql.Tx, project int64, repo string, wakeBudgetDefault in
 			sv.Value = strconv.Itoa(defaultCheckTimeoutMinutes)
 			var n int
 			if has && json.Unmarshal(cur, &n) == nil && n > 0 {
+				sv.Value = strconv.Itoa(n)
+			}
+		case SettingCheckMaxParallel:
+			// No built-in value: unset, or not a positive integer in the row,
+			// is no cap of the project's own.
+			sv.Value = "none"
+			if n, ok := rawInt(cur); has && ok && n > 0 {
 				sv.Value = strconv.Itoa(n)
 			}
 		case SettingSetupTimeout:
@@ -682,6 +850,11 @@ func settingsViewTx(tx *sql.Tx, project int64, repo string, wakeBudgetDefault in
 			if s, ok := rawString(cur); ok && s != "" {
 				sv.Value = s
 			}
+		case SettingTrackerPublic:
+			sv.Value = "false"
+			if has {
+				sv.Value = string(cur)
+			}
 		case SettingForemanWakesPerDay:
 			budget := wakeBudgetDefault
 			if n, ok := rawInt(cur); ok && n > 0 {
@@ -704,10 +877,7 @@ func (e *Engine) ProjectSettings(ctx context.Context, repoURL string) (*ProjectS
 		return nil, fmt.Errorf("repo URL is required (product §5 rule 4: repos are addressed by URL)")
 	}
 	var out *ProjectSettings
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
-		if _, err := e.sweepTx(tx, e.cfg.Now()); err != nil {
-			return err
-		}
+	err := e.sweptView(ctx, func(tx *sql.Tx) error {
 		var project int64
 		var canon string
 		err := lookupProjectTx(tx, repoURL, "id, repo_url", &project, &canon)
@@ -730,9 +900,44 @@ func (e *Engine) ProjectSettings(ctx context.Context, repoURL string) (*ProjectS
 	return out, nil
 }
 
+// LegacySettingWarnings returns one startup notice per legacy company-role
+// value present in a project's stored settings. The values stay stored and
+// visible for compatibility, but no engine behavior reads them.
+func (e *Engine) LegacySettingWarnings(ctx context.Context) ([]string, error) {
+	var warnings []string
+	err := e.store.View(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.Query("SELECT id, settings FROM projects ORDER BY id")
+		if err != nil {
+			return fmt.Errorf("list project settings for legacy warnings: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var project int64
+			var raw string
+			if err := rows.Scan(&project, &raw); err != nil {
+				return fmt.Errorf("read project settings for legacy warnings: %w", err)
+			}
+			present := map[string]json.RawMessage{}
+			if raw != "" {
+				if err := json.Unmarshal([]byte(raw), &present); err != nil {
+					return fmt.Errorf("parse the settings of project %d: %w", project, err)
+				}
+			}
+			for _, key := range legacySettingKeys {
+				if _, stored := present[key]; stored {
+					warnings = append(warnings, fmt.Sprintf("project %d: %s", project, legacySettingWarning(key)))
+				}
+			}
+		}
+		return rows.Err()
+	})
+	return warnings, err
+}
+
 // SetProjectSettings applies key=value pairs to the repo's project, all
-// or nothing: every pair is validated first. An empty value resets the
-// key to its default. Keys the settings row holds that this call does
+// or nothing: every pair is validated first. An empty value resets an
+// ordinary key to its default; either legacy company-role key is refused,
+// empty or not. Keys the settings row holds that this call does
 // not name are kept. A repo with no project gets one, born by setup like
 // the foreman choice's. Returns the settings as they now stand.
 func (e *Engine) SetProjectSettings(ctx context.Context, repoURL string, values map[string]string) (ProjectSettings, error) {
@@ -742,9 +947,18 @@ func (e *Engine) SetProjectSettings(ctx context.Context, repoURL string, values 
 	if len(values) == 0 {
 		return ProjectSettings{}, fmt.Errorf("%w: no key=value given; valid keys: %s", ErrInvalidSetting, strings.Join(SettingKeys, ", "))
 	}
+	for _, key := range legacySettingKeys {
+		if _, set := values[key]; set {
+			return ProjectSettings{}, removedSettingError(key)
+		}
+	}
 	canon, cerr := Canonicalize(repoURL)
 	if cerr != nil {
 		return ProjectSettings{}, fmt.Errorf("%w: %v", ErrInvalidSetting, cerr)
+	}
+	branch, berr := createBranch(ctx, ErrInvalidSetting)
+	if berr != nil {
+		return ProjectSettings{}, berr
 	}
 	var out ProjectSettings
 	err := e.store.Update(ctx, func(tx *sql.Tx) error {
@@ -757,7 +971,7 @@ func (e *Engine) SetProjectSettings(ctx context.Context, repoURL string, values 
 		err := lookupProjectTx(tx, repoURL, "id, repo_url", &project, &shownRepo)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			project, err = createProjectTx(tx, repoURL, setupDefaultBranch, "", "", now)
+			project, err = createProjectTx(tx, repoURL, branch, "", "", now)
 			if err != nil {
 				return err
 			}
@@ -771,7 +985,28 @@ func (e *Engine) SetProjectSettings(ctx context.Context, repoURL string, values 
 		if err := e.applySettingsTx(tx, project, values, now); err != nil {
 			return err
 		}
+		if err := releaseGateRefusalTx(tx, project, values); err != nil {
+			return err
+		}
 		out, err = settingsViewTx(tx, project, shownRepo, e.cfg.ForemanWakeBudget)
+		if err != nil {
+			return err
+		}
+		_, issue := values[SettingRequireIssue]
+		_, kind := values[SettingTracker]
+		_, forge := values[SettingTrackerURL]
+		if kind || forge {
+			warn, err := releaseCIWarningTx(tx, project)
+			if err != nil {
+				return err
+			}
+			out.Warning = joinWarnings(out.Warning, warn)
+		}
+		if !issue && !kind {
+			return nil
+		}
+		warn, err := requireIssueWarningTx(tx, project)
+		out.Warning = joinWarnings(out.Warning, warn)
 		return err
 	})
 	if err != nil {
@@ -781,6 +1016,14 @@ func (e *Engine) SetProjectSettings(ctx context.Context, repoURL string, values 
 		return ProjectSettings{}, fmt.Errorf("set the settings of the project of %s: %w", RedactRepoURL(repoURL), err)
 	}
 	return out, nil
+}
+
+// joinWarnings joins the warnings one call earned, skipping empty ones.
+func joinWarnings(a, b string) string {
+	if a == "" || b == "" {
+		return a + b
+	}
+	return a + "; " + b
 }
 
 // applySettingsTx validates key=value pairs and applies them to the
@@ -797,6 +1040,13 @@ func (e *Engine) applySettingsTx(tx *sql.Tx, project int64, values map[string]st
 		}
 		parsed[k] = raw
 	}
+	return e.applyParsedSettingsTx(tx, project, values, parsed, now)
+}
+
+// applyParsedSettingsTx writes values already parsed into the project's
+// settings row and records the change in the history: applySettingsTx's
+// write, shared with stop-asking, which parses its class list itself.
+func (e *Engine) applyParsedSettingsTx(tx *sql.Tx, project int64, values map[string]string, parsed map[string]json.RawMessage, now time.Time) error {
 	var rawSettings, rawProv string
 	if err := tx.QueryRow("SELECT settings, settings_prov FROM projects WHERE id = ?", project).Scan(&rawSettings, &rawProv); err != nil {
 		return fmt.Errorf("read the settings of project %d: %w", project, err)

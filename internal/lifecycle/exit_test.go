@@ -45,7 +45,7 @@ br=$(git rev-parse --abbrev-ref HEAD)
 printf '{"type":"result","text":"added work.txt: {\\"status\\":\\"done\\",\\"summary\\":\\"added work.txt\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
 `
 	path := filepath.Join(t.TempDir(), "worker.sh")
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(path, []byte(script)); err != nil {
 		t.Fatalf("write the worker script: %v", err)
 	}
 	return path

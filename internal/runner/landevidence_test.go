@@ -46,7 +46,7 @@ func TestLandGateIdentityRecognizesTheShippedScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	write := func(body []byte) {
-		if err := os.WriteFile(filepath.Join(dir, "scripts", "land-ready.sh"), body, 0o755); err != nil {
+		if err := writeExecutable(filepath.Join(dir, "scripts", "land-ready.sh"), body); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -138,7 +138,7 @@ func seedGate(t *testing.T, remote, body string) {
 	if err := os.MkdirAll(filepath.Join(scratch, ".brigada"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(scratch, ".brigada", "land-ready.sh"), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+	if err := writeExecutable(filepath.Join(scratch, ".brigada", "land-ready.sh"), []byte("#!/bin/sh\n"+body)); err != nil {
 		t.Fatal(err)
 	}
 	git(t, scratch, "add", "-A")

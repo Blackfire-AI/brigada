@@ -3,10 +3,12 @@ package fake
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
 func TestParseEvent(t *testing.T) {
@@ -136,7 +138,7 @@ func TestCommandRunsScript(t *testing.T) {
 		"cat > prompt.txt\n" +
 		"printf '%s\\n' \"$BRIGADA_FAKE_RESUME\" > resume.txt\n" +
 		"printf '%s\\n' '{\"type\":\"assistant\",\"text\":\"did it\"}'\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(script, []byte(body)); err != nil {
 		t.Fatalf("write script: %v", err)
 	}
 	a := &Adapter{Script: script}
@@ -185,5 +187,37 @@ func TestCommandRunsScript(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("foreman run env = %v, want the MCP config path in it", cmd.Env)
+	}
+
+	// The job's kind rides there too, so a scripted turn can see what
+	// the runner told the adapter.
+	cmd, _ = a.Command(adapter.Job{Prompt: "foreman", Kind: adapter.JobForeman}, dir, "")
+	if !slices.Contains(cmd.Env, "BRIGADA_FAKE_JOB_KIND=foreman") {
+		t.Errorf("foreman run env = %v, want the foreman kind in it", cmd.Env)
+	}
+}
+
+// TestCommandPromptArg: with PromptArg the prompt is the last argument,
+// after -p, and stdin brings nothing.
+func TestCommandPromptArg(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "worker.sh")
+	body := "#!/bin/sh\ncat > stdin.txt\nprintf '%s|' \"$@\" > args.txt\n"
+	if err := testsupport.WriteExecutable(script, []byte(body)); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	a := &Adapter{Script: script, PromptArg: true}
+	cmd, err := a.Command(adapter.Job{Prompt: "do the thing", Permission: "plan"}, dir, "")
+	if err != nil {
+		t.Fatalf("build command: %v", err)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("run script: %v\n%s", err, out)
+	}
+	if args, _ := os.ReadFile(filepath.Join(dir, "args.txt")); string(args) != "--permission|plan|-p|do the thing|" {
+		t.Errorf("arguments = %q, want the prompt last, after -p", args)
+	}
+	if stdin, err := os.ReadFile(filepath.Join(dir, "stdin.txt")); err != nil || len(stdin) != 0 {
+		t.Errorf("stdin = %q (%v), want empty", stdin, err)
 	}
 }

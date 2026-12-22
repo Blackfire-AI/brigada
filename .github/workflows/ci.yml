@@ -1,17 +1,96 @@
 name: ci
 
-# Tag pushes are covered by release.yml, which calls this workflow.
+# Runs on a push to main, to feat/roles (whose runs queue, see concurrency
+# below) and to brigada/release/** (release candidates), on pull requests,
+# by hand, and by call. Tag pushes are covered by release.yml, which calls
+# this workflow.
 on:
   push:
     branches:
       - main
+      - feat/roles
+      - brigada/release/**
   pull_request:
   workflow_call:
+  workflow_dispatch:
+
+# Pushes to feat/roles share one fixed group and queue, one run after
+# another. A run whose commit is no longer the newest head when its
+# turn comes does no work and ends red (the jobs newest and superseded
+# below), so not every push gets a full run, but the newest head
+# does. Three cases still get a full run: a re-run ("Re-run all jobs"),
+# main's own head, and a fault in finding out (the script could not read
+# the heads). A forge that replaces the waiting run instead still ends
+# the newest head with a full run. The group is fixed and no other
+# workflow uses it, since a group covers every run of the repository,
+# not one workflow. Every other event gets a group of its own, with
+# the run id in its name, so none of them waits for another or cancels
+# another. A called workflow sees its caller's context, so the
+# condition tests the event name and the full ref. cancel-in-progress
+# is written out as a literal false, because the forge's default when
+# it is left out is true for push and pull_request, which would cancel
+# a queued run on feat/roles.
+concurrency:
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/feat/roles' && 'ci-queue-feat-roles' || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
+  # Decides whether a queued run for feat/roles still has work to do. Its
+  # output superseded_by is empty for a full run, otherwise the full id of
+  # the newest head, which replaced this run's commit. For every other
+  # event the job is skipped, which leaves the output empty too; the
+  # script looks only at the commit, so this if alone keeps other events
+  # out of it.
+  #
+  # Every other job needs this one and tests the output, and a new job
+  # must do the same. Each if names !cancelled() or always(): without one
+  # a job is skipped whenever this one was skipped or failed.
+  #
+  # To get a full run of a superseded commit, use "Re-run all jobs" on
+  # its run: the script never skips a re-run. Re-running a single job,
+  # such as build, does not run this one again, so the old output stands
+  # and the job is skipped again. A manual run (workflow_dispatch) does
+  # not replace the failed status, because its statuses carry another
+  # event name.
+  newest:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/feat/roles'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      superseded_by: ${{ steps.decide.outputs.superseded_by }}
+    steps:
+      # A fault in this job must end in a full run, not in a red job. After
+      # a failed checkout the script is missing, which the next step
+      # survives with no output.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        continue-on-error: true
+      - name: decide
+        id: decide
+        run: scripts/ci-superseded.sh || echo "could not run the script, so this is a full run"
+
+  # The one failed status of a superseded commit. Without it the commit
+  # would show only skipped and successful jobs, which reads as green.
+  superseded:
+    needs: [newest]
+    if: ${{ !cancelled() && needs.newest.outputs.superseded_by != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: not tested
+        env:
+          SUPERSEDED_BY: ${{ needs.newest.outputs.superseded_by }}
+        run: |
+          echo "Commit $GITHUB_SHA was NOT tested: $SUPERSEDED_BY replaced it as the head of feat/roles." >&2
+          echo "For a full run of this commit, use \"Re-run all jobs\" on this run." >&2
+          exit 1
+
   # The plain test step below may reuse Go's test cache: a cached pass is
   # valid because the result depends only on inputs Go tracks (the files,
   # env vars and flags the test reads), so an unchanged tree skips work.
@@ -20,9 +99,13 @@ jobs:
   # hide flakes and races. CI=true is read by the test step; Go keys the
   # test cache on env vars the test reads, so it stays correct.
   # Cache is setup-go's built-in one (GOCACHE and GOMODCACHE), keyed on
-  # runner OS, Go version and hashes of go.sum and this workflow file.
+  # runner OS, Go version and hashes of the two go.sum files (the root's
+  # and the notices generator's) and this workflow file.
   build:
+    needs: [newest]
+    if: ${{ !cancelled() && needs.newest.outputs.superseded_by == '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -30,27 +113,56 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 1.27.x
+          check-latest: true
           cache: true
           cache-dependency-path: |
             go.sum
+            internal/tools/licenses/go.sum
             .github/workflows/ci.yml
       - name: gofmt
         run: test -z "$(gofmt -l .)"
+      # Some runners' job images lack shellcheck and zstd; ci-install.sh
+      # installs only what is missing. It shares this step because
+      # default_check mirrors every other run step before the tests.
       - name: shellcheck
-        run: shellcheck install.sh scripts/race-shard.sh scripts/land-ready.sh
+        run: scripts/ci-install.sh shellcheck && shellcheck install.sh scripts/*.sh
+      # The notices freshness test downloads modules and fails under
+      # CI=true when it cannot: fetch them first, with retries. It is a
+      # local action, not a run step, since it prepares the job and checks
+      # nothing, so default_check does not mirror it.
+      - name: warm modules
+        uses: ./.github/actions/warm-modules
+      # The nfpm-backed tests in internal/release run when nfpm is on
+      # PATH. A local action prepares the job and checks nothing, so
+      # default_check does not mirror it.
+      - name: install nfpm
+        uses: ./.github/actions/install-nfpm
       - name: guard
         run: go run ./internal/tools/guard
       - name: vet
         run: go vet ./...
+      # internal/tools/licenses has its own go.mod, so go vet ./...
+      # does not reach it.
+      - name: vet notices module
+        run: go -C internal/tools/licenses vet ./...
       - name: test
         # CI=true makes the notices freshness test fail rather than skip
         # when go-licenses, the module cache or the network is missing.
+        # go test's default 10m is too short for internal/engine on a busy
+        # host, so -timeout 20m gives it room. It must stay under this
+        # job's timeout-minutes (30), so a stuck test trips go test's own
+        # limit and logs its goroutines before the job is killed.
         env:
           CI: "true"
-        run: go test ./...
+        run: go test -timeout 20m ./...
 
+  # Only GitHub has a macOS runner, so other forges skip this job. The
+  # label still has to resolve there: an older forge may leave the if to
+  # the runner, and a job no runner picks up would wait forever.
   test-macos:
-    runs-on: macos-latest
+    needs: [newest]
+    if: ${{ !cancelled() && needs.newest.outputs.superseded_by == '' && github.server_url == 'https://github.com' }}
+    runs-on: ${{ github.server_url == 'https://github.com' && 'macos-latest' || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -59,11 +171,24 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 1.27.x
+          check-latest: true
+          # Without this input setup-go keys its cache on the root go.mod
+          # alone, which misses the notices generator's modules.
+          cache-dependency-path: |
+            go.sum
+            internal/tools/licenses/go.sum
+      # As in the build job: the runner sets CI=true here too.
+      - name: warm modules
+        run: scripts/warm-modules.sh
       - name: test
-        run: go test -count=1 ./...
+        run: go test -count=1 -timeout 20m ./...
 
   govulncheck:
+    needs: [newest]
+    if: ${{ !cancelled() && needs.newest.outputs.superseded_by == '' }}
     runs-on: ubuntu-latest
+    # A stuck run holds up every later run queued behind it on feat/roles.
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -71,55 +196,111 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 1.27.x
+          check-latest: true
+      # Like the build job's warm-up: fetch the modules first, with
+      # retries, so a flaky proxy cannot fail the job.
+      - name: warm modules
+        run: scripts/warm-modules.sh
+      # The pinned tool is installed with retries like the warm-up. The
+      # scan step runs the installed program instead of `go run
+      # <package>@<version>`, which may ask the proxy again although
+      # the module is cached.
+      - name: install govulncheck
+        run: |
+          set -euo pipefail
+          bindir="$RUNNER_TEMP/govulncheck-bin"
+          mkdir -p "$bindir"
+          attempts=5
+          delay=10
+          for ((try = 1; try <= attempts; try++)); do
+            if GOBIN="$bindir" go install golang.org/x/vuln/cmd/govulncheck@v1.9.0; then
+              exit 0
+            fi
+            if ((try < attempts)); then
+              echo "install govulncheck: download failed (try $try of $attempts), retrying in ${delay}s" >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+            fi
+          done
+          echo "install govulncheck: could not fetch the tool after $attempts tries" >&2
+          exit 1
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+        # The scan runs exactly once, without a retry or
+        # continue-on-error: a real finding must never be retried into
+        # a pass. It still reads the vulnerability database over the
+        # network.
+        run: |
+          "$RUNNER_TEMP/govulncheck-bin/govulncheck" ./...
 
   race-shard:
     name: race-shard (${{ matrix.shard }})
+    needs: [newest]
+    if: ${{ !cancelled() && needs.newest.outputs.superseded_by == '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # On a slow, shared runner a shard's tests outlast go test's default
+    # 10m, so scripts/race-shard.sh gives each go test call -timeout 40m.
+    # The job allows 60: the rest is room for checkout, cache restore and
+    # the -race compile, so a stuck test trips go test's timeout and logs
+    # its goroutines before the job itself is killed.
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         # scripts/race-shard.sh defines the shards: internal/engine's
-        # tests split by name three ways, since that package alone
-        # outlasts the rest under -race; then store, runner and api;
-        # cmd/brigada; and every other package.
-        shard: [engine-1, engine-2, engine-3, core, cmd, rest]
+        # tests are dealt across seven shards by measured time, each
+        # test weighing the seconds in scripts/race-shard.weights, since
+        # that package alone outlasts the rest under -race; then store,
+        # runner and api; cmd/brigada; and every other package.
+        shard: [engine-1, engine-2, engine-3, engine-4, engine-5, engine-6, engine-7, core, cmd, rest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         id: setup-go
         with:
           go-version: 1.27.x
+          check-latest: true
           # The race build has a cache of its own, below: setup-go's
           # is keyed for the plain build.
           cache: false
       # The -race compile of the dependencies (modernc.org/sqlite above
       # all) takes about a minute per shard. The build cache keeps it;
       # -count=1 still re-runs every test, since it bypasses only the
-      # test result cache. The key changes with the Go version and
-      # go.sum; one shard saves it, the others restore it.
+      # test result cache. The key changes with the Go version and the
+      # two go.sum files; one shard saves it, the others restore it.
+      # The prefix is go-race-v2- because the go-race- copy some shards
+      # restored was missing modules and actions/cache saves nothing
+      # after an exact key hit. Every shard now runs the warm-up below
+      # before its first Go step, so whichever shard saves the cache
+      # holds the whole module set.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: go-race-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          key: go-race-v2-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum', 'internal/tools/licenses/go.sum') }}
           restore-keys: |
-            go-race-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
+            go-race-v2-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
+      # Every shard warms the module cache before its first Go step: a
+      # shard that saves the cache above must hold the whole module
+      # set, or the shards restoring it download again. See the build
+      # job's warm-up.
+      - name: warm modules
+        run: scripts/warm-modules.sh
       - name: race
         run: scripts/race-shard.sh "${{ matrix.shard }}"
 
   # Aggregator: the required check name `race` must keep existing, but the
   # work is split across race-shard matrix jobs, so this one reports for them.
+  # In a full run a failed or skipped race-shard is red here; in a
+  # superseded run this job is skipped with the rest.
   race:
     name: race
-    needs: [race-shard]
-    if: always()
+    needs: [newest, race-shard]
+    if: always() && needs.newest.outputs.superseded_by == ''
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: all shards passed
         env:
@@ -131,7 +312,10 @@ jobs:
           fi
 
   gitleaks:
+    needs: [newest]
+    if: ${{ !cancelled() && needs.newest.outputs.superseded_by == '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -146,18 +330,25 @@ jobs:
           dir="$(mktemp -d)"
           base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
           archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          curl -fsSL -o "$dir/$archive" "$base/$archive"
-          curl -fsSL -o "$dir/checksums.txt" "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          curl -fsSL --retry 5 --retry-all-errors -o "$dir/$archive" "$base/$archive"
+          curl -fsSL --retry 5 --retry-all-errors -o "$dir/checksums.txt" "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
           (cd "$dir" && grep " $archive\$" checksums.txt | sha256sum -c -)
           tar -xzf "$dir/$archive" -C "$dir" gitleaks
-          sudo install "$dir/gitleaks" /usr/local/bin/gitleaks
+          # A root job may have no sudo.
+          sudo=()
+          if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null; then
+            sudo=(sudo)
+          fi
+          "${sudo[@]}" install "$dir/gitleaks" /usr/local/bin/gitleaks
       - name: gitleaks
         run: |
           # gitleaks exits 0 when its internal git log fails, so an error
-          # line in its output fails the step too.
+          # line in its output fails the step too. It colours ERR and FTL
+          # even when writing to a file, so the grep would never match:
+          # --no-color turns that off.
           status=0
           gitleaks git --config .github/gitleaks.toml --redact --no-banner \
-            --log-level info . 2> gitleaks.err || status=$?
+            --no-color --log-level info . 2> gitleaks.err || status=$?
           cat gitleaks.err
           if [ "$status" -ne 0 ]; then
             exit "$status"

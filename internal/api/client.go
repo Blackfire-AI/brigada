@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,7 +17,13 @@ import (
 	"github.com/Blackfire-AI/brigada/internal/adapter"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/history"
+	"github.com/Blackfire-AI/brigada/internal/version"
 )
+
+// VersionHeader carries the client's version on every call (§12.3). An
+// older engine ignores an unknown header, so a newer runner beside it is
+// not refused; the engine reads it on runner calls.
+const VersionHeader = "X-Brigada-Version"
 
 // Client is the engine API's client side, the one callers run: the
 // runner speaks the runner protocol (§12.3) through it over the Unix
@@ -28,6 +35,15 @@ type Client struct {
 	http        *http.Client
 	token       string
 	readProject int64
+	// refuseWrites, when set, is the answer to every call that is not a
+	// GET; nothing is sent.
+	refuseWrites error
+	// busyBudget overrides keyedBusyBudget; a test shortens it.
+	busyBudget time.Duration
+	// defaultBranch, when set, rides every call that can create a project
+	// (foreman, settings, import, role instructions): the branch a new
+	// project records. See WithDefaultBranch.
+	defaultBranch string
 }
 
 // NewClient builds a client for the engine's Unix socket, bearing the
@@ -59,6 +75,15 @@ func (c *Client) CloseIdleConnections() {
 	c.http.CloseIdleConnections()
 }
 
+// WithDefaultBranch returns a copy of the client whose project-creating
+// calls send branch as the default branch a new project records; the
+// engine ignores it for a project that exists. Empty sends none.
+func (c *Client) WithDefaultBranch(branch string) *Client {
+	cp := *c
+	cp.defaultBranch = branch
+	return &cp
+}
+
 // ProjectReader returns a copy of the client whose reads — status,
 // history, stats — name one project, for a caller whose token is not
 // scoped to it (the coordinator's client token).
@@ -66,6 +91,23 @@ func (c *Client) ProjectReader(project int64) *Client {
 	cp := *c
 	cp.readProject = project
 	return &cp
+}
+
+// RefuseWrites returns a copy of the client that answers every call whose
+// method is not GET with err and sends nothing: the job guard's client
+// (§5.8).
+func (c *Client) RefuseWrites(err error) *Client {
+	cp := *c
+	cp.refuseWrites = err
+	return &cp
+}
+
+// refused is the refusal of one call by its method, nil when it may go.
+func (c *Client) refused(method string) error {
+	if method == http.MethodGet {
+		return nil
+	}
+	return c.refuseWrites
 }
 
 // Agent is one advertised agent as the client sends it (§5.1): an
@@ -98,6 +140,10 @@ type Agent struct {
 // it does a retro's runner work (§14.3).
 const CapabilityRetro = engine.CapabilityRetro
 
+// CapabilityRelease is the capability a runner advertises at register when
+// it runs release jobs (§7.1).
+const CapabilityRelease = engine.CapabilityRelease
+
 // processStart is when this process began: Register reports it, so the
 // engine can tell a restarted runner from a re-poll of the same process.
 var processStart = time.Now()
@@ -106,7 +152,8 @@ var processStart = time.Now()
 // advertised agents (§5.1, §12.3) and its own cap on parallel jobs
 // (§8.1); maxParallel 0 means the runner advertised none. capabilities
 // are what it can do beyond running agents (§12.3): CapabilityRetro for
-// a runner that does a retro's runner work (§14.3). A re-register
+// a runner that does a retro's runner work (§14.3), CapabilityRelease for
+// one that runs release jobs (§7.1). A re-register
 // replaces the runner's set and its capabilities.
 func (c *Client) Register(ctx context.Context, agents []Agent, maxParallel int, capabilities ...string) error {
 	body := advertiseRequest{MaxParallel: maxParallel, StartedAt: processStart.UTC().Format(time.RFC3339Nano), Agents: make([]agentAdvert, len(agents)), Capabilities: capabilities}
@@ -202,12 +249,25 @@ type Completion struct {
 	CheckRecord string
 	SessionID   string
 	Outcome     string
+	// PushStarted and PushClear belong to a release's push phase: whether
+	// git push started, and whether it gave the clear answer of an accepted
+	// push or a refusal whose remote fetch succeeded.
+	PushStarted bool
+	PushClear   bool
 	// ErrorKind sorts an Error: the adapter's kind for a CLI failure
 	// ("limit", "auth"…), empty when the failure was none the CLI named.
 	// LimitUntil is the reset time of a "limit" (RFC3339, best-effort):
-	// empty means unknown.
+	// empty means unknown. LimitModel is the model line its phrase named.
 	ErrorKind  string
 	LimitUntil string
+	LimitModel string
+	// PromptSize and PromptLimit ride with the error kind prompt_too_big
+	// (§5.2), in bytes: the longest argument of the command, its closing
+	// zero byte included, and the most the runner's system takes for one;
+	// or, with no PromptLimit, the arguments and environment together. 0
+	// on every other completion.
+	PromptSize  int64
+	PromptLimit int64
 	// StaleDropped names the target whose stale waiting ref a land job
 	// deleted.
 	StaleDropped string
@@ -225,8 +285,13 @@ func (c *Client) Complete(ctx context.Context, jobID int64, leaseID string, comp
 		CheckRecord:     comp.CheckRecord,
 		SessionID:       comp.SessionID,
 		Outcome:         comp.Outcome,
+		PushStarted:     comp.PushStarted,
+		PushClear:       comp.PushClear,
 		ErrorKind:       comp.ErrorKind,
 		LimitUntil:      comp.LimitUntil,
+		LimitModel:      comp.LimitModel,
+		PromptSize:      comp.PromptSize,
+		PromptLimit:     comp.PromptLimit,
 		StaleDropped:    comp.StaleDropped,
 	}
 	return c.answer(ctx, "/v1/runner/complete", req)
@@ -238,6 +303,18 @@ func (c *Client) Release(ctx context.Context, jobID int64, leaseID, reason strin
 	req := releaseRequest{
 		jobLeaseRequest: jobLeaseRequest{JobID: jobID, LeaseID: leaseID},
 		Reason:          reason,
+	}
+	return c.answer(ctx, "/v1/runner/release", req)
+}
+
+// ReleaseCut gives back a job the runner's own shutdown cut (§5.1):
+// queued again at once, with no exclusion window, so the runner that
+// starts next takes it without waiting for the lease to lapse.
+func (c *Client) ReleaseCut(ctx context.Context, jobID int64, leaseID, reason string) (engine.Answer, error) {
+	req := releaseRequest{
+		jobLeaseRequest: jobLeaseRequest{JobID: jobID, LeaseID: leaseID},
+		Reason:          reason,
+		Cut:             true,
 	}
 	return c.answer(ctx, "/v1/runner/release", req)
 }
@@ -435,33 +512,84 @@ func (c *Client) call(ctx context.Context, method, path string, body, out any) e
 // callKeyed is call with one extra request header: the idempotency key
 // a mutating call rides (§12.1), minted by whoever knows what makes the
 // call one logical call — the bridge, for a tool call — and never the
-// model.
+// model. A keyed call answered 503 is repeated with the same key, which
+// the key makes safe, for up to keyedBusyBudget and never past ctx.
 func (c *Client) callKeyed(ctx context.Context, method, path, idemKey string, body, out any) error {
-	var rd io.Reader
+	var encoded []byte
 	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
+		var err error
+		if encoded, err = json.Marshal(body); err != nil {
 			return fmt.Errorf("%s %s: encode body: %w", method, path, err)
 		}
+	}
+	budget := c.busyBudget
+	if budget == 0 {
+		budget = keyedBusyBudget
+	}
+	deadline := time.Now().Add(budget)
+	backoff := keyedFirstBackoff
+	for {
+		retryAfter, err := c.send(ctx, method, path, idemKey, encoded, out)
+		var se *StatusError
+		if idemKey == "" || !errors.As(err, &se) || se.Status != http.StatusServiceUnavailable {
+			return err
+		}
+		wait := retryAfter
+		if wait <= 0 {
+			wait = backoff
+			backoff = min(2*backoff, keyedMaxWait)
+		}
+		wait = min(wait, keyedMaxWait)
+		if time.Until(deadline) <= wait {
+			return err
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+	}
+}
+
+// keyedBusyBudget is how long a keyed call keeps repeating a 503;
+// keyedFirstBackoff is where the doubling wait starts when the answer
+// names none, and keyedMaxWait caps every wait, a Retry-After's too.
+const (
+	keyedBusyBudget   = 5 * time.Minute
+	keyedFirstBackoff = 250 * time.Millisecond
+	keyedMaxWait      = 30 * time.Second
+)
+
+// send is one attempt of callKeyed; it also returns the answer's
+// Retry-After, zero when there is none in seconds.
+func (c *Client) send(ctx context.Context, method, path, idemKey string, encoded []byte, out any) (time.Duration, error) {
+	if err := c.refused(method); err != nil {
+		return 0, err
+	}
+	var rd io.Reader
+	if encoded != nil {
 		rd = bytes.NewReader(encoded)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://brigada"+path, rd)
 	if err != nil {
-		return fmt.Errorf("%s %s: %w", method, path, err)
+		return 0, fmt.Errorf("%s %s: %w", method, path, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set(VersionHeader, version.String())
 	req.Header.Set("Content-Type", "application/json")
 	if idemKey != "" {
 		req.Header.Set("Idempotency-Key", idemKey)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s %s: %w", method, path, err)
+		return 0, fmt.Errorf("%s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("%s %s: read response: %w", method, path, err)
+		return 0, fmt.Errorf("%s %s: read response: %w", method, path, err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		var eb struct {
@@ -469,18 +597,19 @@ func (c *Client) callKeyed(ctx context.Context, method, path, idemKey string, bo
 			Code  string `json:"code"`
 		}
 		json.Unmarshal(data, &eb) // the shape is best-effort for the message
-		return &StatusError{
+		seconds, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+		return time.Duration(seconds) * time.Second, &StatusError{
 			Method: method, Path: path,
 			Status: resp.StatusCode, APICode: eb.Code, Message: eb.Error, Body: data,
 		}
 	}
 	if out == nil {
-		return nil
+		return 0, nil
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("%s %s: decode response: %w", method, path, err)
+		return 0, fmt.Errorf("%s %s: decode response: %w", method, path, err)
 	}
-	return nil
+	return 0, nil
 }
 
 // answer performs one POST whose body carries an engine answer word.
@@ -498,11 +627,15 @@ func (c *Client) answer(ctx context.Context, path string, body any) (engine.Answ
 // blob streams through exactly as it lies (§9) — with the transport and
 // refusal handling of call.
 func (c *Client) raw(ctx context.Context, method, path string) ([]byte, error) {
+	if err := c.refused(method); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://brigada"+path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: %w", method, path, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set(VersionHeader, version.String())
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: %w", method, path, err)

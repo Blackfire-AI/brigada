@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"database/sql"
 	"slices"
 	"strings"
 	"testing"
@@ -62,8 +63,8 @@ func TestSweepHardCaps(t *testing.T) {
 		kind Kind
 		cap  time.Duration
 	}{
-		{KindWork, 45 * time.Minute},
-		{KindFix, 45 * time.Minute},
+		{KindWork, 45*time.Minute + fixtureCheck},
+		{KindFix, 45*time.Minute + fixtureCheck},
 		{KindReview, 25 * time.Minute},
 	} {
 		t.Run(string(tc.kind), func(t *testing.T) {
@@ -132,7 +133,7 @@ func TestSweepHardCaps(t *testing.T) {
 		g := e.leaseAny(e.runner1)
 		// Wakefully to just under the cap, then one small gap past it, so
 		// the cap is this heartbeat's own sweep's work, not a sleep (§13).
-		e.elapse(44 * time.Minute)
+		e.elapse(44*time.Minute + fixtureCheck)
 		e.clock.Advance(2 * time.Minute)
 		ans, _, err := e.eng.Heartbeat(e.ctx, g.LeaseOwner, g.JobID, g.LeaseID, Progress{})
 		if err != nil {
@@ -158,9 +159,9 @@ func TestSweepHardCaps(t *testing.T) {
 // its next lease, while a job that never loses its lease is still
 // killed at the cap (TestSweepHardCaps above).
 func TestSweepHardCapFromCurrentLease(t *testing.T) {
-	cap45 := DefaultConfig().HardCaps[KindWork]
+	whole := DefaultConfig().HardCaps[KindWork] + fixtureCheck
 	ttl := DefaultConfig().LeaseTTL
-	e := newEnv(t) // default 90 s LeaseTTL, 45 m work cap
+	e := newEnv(t) // default 90 s LeaseTTL, 45 m work cap plus the check's 10 m
 	r := e.submit(e.work())
 	e.leaseAny(e.runner1)
 	firstAt := e.str("SELECT first_leased FROM jobs WHERE id = ?", r.JobID)
@@ -189,12 +190,12 @@ func TestSweepHardCapFromCurrentLease(t *testing.T) {
 	// The re-lease outlives what is left to test, so its expiry does not
 	// end it before the cap does (TestSweepHardCaps covers that side).
 	e.exec("UPDATE jobs SET lease_expires_at = ? WHERE id = ?",
-		fmtTime(e.clock.Now().Add(cap45+time.Hour)), r.JobID)
+		fmtTime(e.clock.Now().Add(whole+time.Hour)), r.JobID)
 
 	// Past the first lease's whole cap — the re-lease is 91 s in, so
-	// 44 m more is 45 m 31 s from the first lease, past its cap — but
+	// 54 m more is 55 m 31 s from the first lease, past its cap — but
 	// inside the re-lease's: the sweep and the heartbeat leave it alone.
-	e.elapse(44 * time.Minute)
+	e.elapse(44*time.Minute + fixtureCheck)
 	if rep := e.mustSweep(); len(rep.HardCapped) != 0 {
 		t.Fatalf("sweep capped the re-leased job on the first lease's clock: %v", rep.HardCapped)
 	}
@@ -203,11 +204,11 @@ func TestSweepHardCapFromCurrentLease(t *testing.T) {
 	}
 	// The beat extended the expiry again; re-pin it past the cap.
 	e.exec("UPDATE jobs SET lease_expires_at = ? WHERE id = ?",
-		fmtTime(e.clock.Now().Add(cap45)), r.JobID)
+		fmtTime(e.clock.Now().Add(whole)), r.JobID)
 
 	// The full cap after the re-lease still kills it, banking the
 	// lapsed lease up to its expiry and the re-lease up to the cap.
-	e.clock.Advance(2 * time.Minute) // the re-lease is 46 m in, past its 45 m cap
+	e.clock.Advance(2 * time.Minute) // the re-lease is 56 m in, past its 55 m cap
 	rep := e.mustSweep()
 	if !slices.Contains(rep.HardCapped, r.JobID) {
 		t.Fatalf("sweep report hard-capped = %v, want job %d", rep.HardCapped, r.JobID)
@@ -215,7 +216,7 @@ func TestSweepHardCapFromCurrentLease(t *testing.T) {
 	if status := e.str("SELECT status FROM jobs WHERE id = ?", r.JobID); status != statusFailed {
 		t.Errorf("status = %q, want failed", status)
 	}
-	want := int64(ttl.Seconds()) + int64(cap45.Seconds())
+	want := int64(ttl.Seconds()) + int64(whole.Seconds())
 	if secs := e.int("SELECT leased_seconds FROM jobs WHERE id = ?", r.JobID); secs != want {
 		t.Errorf("leased_seconds = %d, want %d", secs, want)
 	}
@@ -396,7 +397,7 @@ func TestSweepHardCapParksTask(t *testing.T) {
 	if g := e.leaseAny(e.runner1); g == nil {
 		t.Fatal("nothing to lease")
 	}
-	e.elapse(46 * time.Minute)
+	e.elapse(46*time.Minute + fixtureCheck)
 	if status := e.str("SELECT status FROM jobs WHERE id = ?", r.JobID); status != statusFailed {
 		t.Fatalf("status = %q, want failed by the hard cap", status)
 	}
@@ -412,6 +413,18 @@ func TestSweepQueueTTLParksTask(t *testing.T) {
 		t.Fatalf("status = %q, want failed by the queue TTL", status)
 	}
 	checkSweptTaskParked(t, e)
+}
+
+// planWorkerSeconds opens a read-only transaction around the worker-time sum.
+func (e *env) planWorkerSeconds() (time.Duration, error) {
+	e.t.Helper()
+	var got time.Duration
+	err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+		var err error
+		got, err = planWorkerSecondsTx(tx, e.plan)
+		return err
+	})
+	return got, err
 }
 
 func TestWorkerTimeAccrual(t *testing.T) {
@@ -474,7 +487,7 @@ func TestWorkerTimeAccrual(t *testing.T) {
 	}
 
 	// The plan's worker time reads exactly this sum.
-	got, err := e.eng.PlanWorkerSeconds(e.ctx, e.plan)
+	got, err := e.planWorkerSeconds()
 	if err != nil {
 		t.Fatalf("plan worker seconds: %v", err)
 	}

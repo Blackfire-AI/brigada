@@ -230,3 +230,18 @@ func TestRetroDeclineMigrationKeepsTheRows(t *testing.T) {
 	// The next offer opens once the last is declined.
 	exec(t, s.db, `INSERT INTO retro_offers (project_id, offered_at) VALUES (?, ?)`, project, ts)
 }
+
+// TestTaskCommitMessageMigration pins 0116 on a store built at 0115 that
+// holds a task: the task's commit_message is empty after the upgrade.
+func TestTaskCommitMessageMigration(t *testing.T) {
+	path, db := buildBefore(t, "task_commit_message", 115)
+	project := insertProject(t, db)
+	insertTask(t, db, insertPlan(t, db, project))
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s := openStore(t, path)
+	if n := queryInt(t, s.db, "SELECT COUNT(*) FROM tasks WHERE commit_message = ''"); n != 1 {
+		t.Errorf("tasks with an empty commit_message after the upgrade = %d, want 1", n)
+	}
+}

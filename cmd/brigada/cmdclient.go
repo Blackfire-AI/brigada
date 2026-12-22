@@ -13,17 +13,22 @@ import (
 	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/history"
+	"github.com/Blackfire-AI/brigada/internal/history/tableview"
 	"github.com/Blackfire-AI/brigada/internal/logo"
 	"github.com/Blackfire-AI/brigada/internal/term"
+	"github.com/Blackfire-AI/brigada/internal/version"
 )
 
 // Tests can exercise the real authenticated API handler without a listener.
 var connectClient = connect
 
 // runStatus is the client's status (§13, §10): the engine — which
-// process, up how long — the jobs by status, then the plans with their
-// tasks and the "needs you" queue, plain text, one line each, the
-// sections rendered by api.StatusSections like the foreman's MCP tool.
+// process, up how long, its version — the jobs by status, then the plans
+// with their tasks and the "needs you" queue, plain text, one line each,
+// the sections rendered by api.StatusSections like the foreman's MCP tool.
+// When the engine or a connected runner is another build than this command
+// (or reports no version), one extra line after the first names the
+// versions and the way to run this build.
 // The plans list keeps the newest finished plans only; --all lists
 // every finished plan, the MCP tool's all=true.
 func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -35,7 +40,7 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	noStart := fs.Bool("no-start", false, "do not start the engine on demand; fail when none is running")
 	line := fs.Bool("line", false, "print one short line for a terminal status bar; never starts the engine")
 	all := fs.Bool("all", false, "list every finished plan, not only the three most recent")
-	plan := fs.Int64("plan", 0, "show one plan's compact summary only: task counts, blockers, land head, spend and recent transitions")
+	plan := fs.Int64("plan", 0, "show one plan's compact summary only: task counts, blockers, land head, spend, remaining shape and recent transitions")
 	asJSON := fs.Bool("json", false, "print the status as JSON, plan-scoped with --plan, instead of text")
 	reportsSince := fs.Int64("reports-since", -1, "with --json, add the whole foreman reports whose event id is above ID as reports, oldest first (0: from the first)")
 	if code, stop := common.parse(stdout, stderr, args); stop {
@@ -101,7 +106,10 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if started := parseStartedAt(st.StartedAt); !started.IsZero() {
 		uptime = formatUptime(time.Since(started))
 	}
-	fmt.Fprintf(stdout, "engine pid %d up %s\n", st.Pid, uptime)
+	fmt.Fprintf(stdout, "engine pid %d up %s %s\n", st.Pid, uptime, api.EngineVersionNote(st))
+	if line := api.AnotherBuildLine(st.EngineVersion, version.String(), st.RunnerVersions...); line != "" {
+		fmt.Fprintln(stdout, line)
+	}
 	counts := make([]string, 0, len(jobStatusOrder))
 	for _, s := range jobStatusOrder {
 		counts = append(counts, fmt.Sprintf("%s %d", s, st.Jobs[s]))
@@ -464,7 +472,7 @@ func runHistory(ctx context.Context, args []string, stdout, stderr io.Writer) in
 				titles.Tasks[t.ID] = t.Title
 			}
 		}
-		widths = history.StatusWidths(titles)
+		widths = tableview.StatusWidths(titles)
 		style = term.New(detectCaps(stdout))
 	}
 	since := ""
@@ -486,7 +494,7 @@ func runHistory(ctx context.Context, args []string, stdout, stderr io.Writer) in
 				}
 			}
 			if all {
-				err = history.WriteTable(stdout, pageRows, widths, style)
+				err = tableview.WriteTable(stdout, pageRows, widths, style)
 				break
 			}
 			rows = append(rows, pageRows...)
@@ -503,7 +511,7 @@ func runHistory(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		since = page.NextCursor
 	}
 	if bare && !all {
-		if err := history.WriteTable(stdout, rows, history.FitWidths(rows), style); err != nil {
+		if err := tableview.WriteTable(stdout, rows, tableview.FitWidths(rows), style); err != nil {
 			return fail(stderr, err)
 		}
 	}

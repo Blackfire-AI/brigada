@@ -1,6 +1,8 @@
 package api
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +50,137 @@ func TestStatusLine(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := StatusLine(tc.st, now); got != tc.want {
 				t.Errorf("StatusLine = %q\nwant         %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestEngineVersionNote pins the version parenthetical of the engine
+// line: the reported version, or "version not reported" for an answer
+// that carries none (an older engine).
+func TestEngineVersionNote(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		want    string
+	}{
+		{"1.4.2", "(1.4.2)"},
+		{"0.0.0-dev", "(0.0.0-dev)"},
+		{"0.0.0-dev+abc123abc123-modified", "(0.0.0-dev+abc123abc123-modified)"},
+		{"", "(version not reported)"},
+	} {
+		if got := EngineVersionNote(Status{EngineVersion: tc.version}); got != tc.want {
+			t.Errorf("EngineVersionNote(%q) = %q, want %q", tc.version, got, tc.want)
+		}
+	}
+}
+
+// TestAnotherBuildLine pins the extra line's rules: equal version texts
+// are the same build and give no line — two plain 0.0.0-dev and any equal
+// -modified pair included; a differing text names both versions and the
+// way out, saying "another build", never "older" or "newer"; an engine
+// that reported no version says it "doesn't report its version".
+func TestAnotherBuildLine(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		engineVersion string
+		own           string
+		wantEmpty     bool
+		contains      []string
+		notContains   []string
+	}{
+		{name: "two plain dev", engineVersion: "0.0.0-dev", own: "0.0.0-dev", wantEmpty: true},
+		{name: "equal release", engineVersion: "1.4.2", own: "1.4.2", wantEmpty: true},
+		{name: "equal modified", engineVersion: "0.0.0-dev+abc123abc123-modified", own: "0.0.0-dev+abc123abc123-modified", wantEmpty: true},
+		{name: "another build", engineVersion: "1.4.1", own: "1.4.2",
+			contains:    []string{"another build", "1.4.1", "1.4.2", "brigada stop --engine --drain", "brigada start"},
+			notContains: []string{"older", "newer"}},
+		{name: "no version reported", engineVersion: "", own: "1.4.2",
+			contains:    []string{"doesn't report its version", "1.4.2", "brigada stop --engine --drain", "brigada start"},
+			notContains: []string{"older", "newer"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := AnotherBuildLine(tc.engineVersion, tc.own)
+			if tc.wantEmpty {
+				if got != "" {
+					t.Fatalf("AnotherBuildLine(%q, %q) = %q, want no line", tc.engineVersion, tc.own, got)
+				}
+				return
+			}
+			if got == "" {
+				t.Fatalf("AnotherBuildLine(%q, %q) = no line, want one", tc.engineVersion, tc.own)
+			}
+			for _, want := range tc.contains {
+				if !strings.Contains(got, want) {
+					t.Errorf("line %q lacks %q", got, want)
+				}
+			}
+			for _, unwanted := range tc.notContains {
+				if strings.Contains(got, unwanted) {
+					t.Errorf("line %q must not say %q", got, unwanted)
+				}
+			}
+		})
+	}
+}
+
+// TestAnotherBuildLineWithRunners covers the line once runners join the
+// comparison: a runner alone adds no second line, both mismatches share
+// one line, equal runner texts are skipped, and every runner mismatch
+// keeps "another build" (or "doesn't report its version"), this command's
+// version and the hand-started runner way out.
+func TestAnotherBuildLineWithRunners(t *testing.T) {
+	const own = "1.4.2"
+	for _, tc := range []struct {
+		name          string
+		engineVersion string
+		runners       []engine.RunnerVersion
+		wantEmpty     bool
+		contains      []string
+		notContains   []string
+	}{
+		{name: "runner same build only", engineVersion: own, runners: []engine.RunnerVersion{{Name: "r1", Version: own}}, wantEmpty: true},
+		{
+			name:          "only runner differs",
+			engineVersion: own,
+			runners:       []engine.RunnerVersion{{Name: "hand-runner", Version: "1.4.1"}},
+			contains:      []string{"hand-runner", "1.4.1", own, "another build", "start your own runner", "`brigada start`", "`brigada resume`"},
+			notContains:   []string{"the engine is another build", "the engine doesn't report", "older", "newer"},
+		},
+		{
+			name:          "runner reports none",
+			engineVersion: own,
+			runners:       []engine.RunnerVersion{{Name: "quiet-runner", Version: ""}},
+			contains:      []string{"quiet-runner", "doesn't report its version", own, "start your own runner"},
+			notContains:   []string{"older", "newer"},
+		},
+		{
+			name:          "engine and two runners differ",
+			engineVersion: "1.4.0",
+			runners:       []engine.RunnerVersion{{Name: "r-b", Version: "1.4.1"}, {Name: "r-same", Version: own}, {Name: "r-a", Version: ""}},
+			contains:      []string{"the engine", "1.4.0", "r-b", "1.4.1", "r-a", own, "doesn't report its version"},
+			notContains:   []string{"r-same", "older", "newer"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			line := AnotherBuildLine(tc.engineVersion, own, tc.runners...)
+			if tc.wantEmpty {
+				if line != "" {
+					t.Fatalf("line = %q, want none", line)
+				}
+				return
+			}
+			if strings.Contains(line, "\n") {
+				t.Errorf("not one line: %q", line)
+			}
+			for _, want := range tc.contains {
+				if !strings.Contains(line, want) {
+					t.Errorf("line %q lacks %q", line, want)
+				}
+			}
+			for _, unwanted := range tc.notContains {
+				if strings.Contains(line, unwanted) {
+					t.Errorf("line %q contains unwanted %q", line, unwanted)
+				}
 			}
 		})
 	}
@@ -403,6 +536,36 @@ func TestStatusSectionsPlanReviewFindings(t *testing.T) {
 	}
 }
 
+// TestStatusSectionsForemanReportPreview pins the shared status report
+// block: the renderer keeps the engine's five-line preview and its single
+// history pointer verbatim, renders an uncut report whole without one,
+// and says "foreman report: none" when there is no report.
+func TestStatusSectionsForemanReportPreview(t *testing.T) {
+	const stamp = "2026-10-20T15:00:00.000000000Z"
+	pointer := "… (full: brigada history --job 41)"
+	st := Status{Report: &engine.StatusReport{
+		ProjectID: 1, JobID: 41, CreatedAt: stamp,
+		Text: "l1\nl2\nl3\nl4\nl5" + pointer,
+	}}
+	want := "foreman report:\n" + stamp + " project #1: l1\n  l2\n  l3\n  l4\n  l5" + pointer + "\n"
+	if got := StatusSections(st); !strings.Contains(got, want) {
+		t.Errorf("status sections = %q, want the bounded report block:\n%s", got, want)
+	}
+	if n := strings.Count(StatusSections(st), "(full: brigada history --job 41)"); n != 1 {
+		t.Errorf("the pointer shows %d times, want once", n)
+	}
+
+	st.Report.Text = "l1\nl2\nl3"
+	want = "foreman report:\n" + stamp + " project #1: l1\n  l2\n  l3\n"
+	if got := StatusSections(st); !strings.Contains(got, want) || strings.Contains(got, "full: brigada history") {
+		t.Errorf("an uncut report should render whole with no pointer:\n%s", got)
+	}
+
+	if got := StatusSections(Status{}); !strings.Contains(got, "foreman report: none\n") {
+		t.Errorf("an empty status should say no report:\n%s", got)
+	}
+}
+
 // TestOneLineCutsOnARune: a cut that falls inside a multi-byte character,
 // on its lead byte or after it, backs off to the character's start, so
 // the line stays valid UTF-8.
@@ -431,10 +594,12 @@ func TestStatusSectionsCoolingNamesScope(t *testing.T) {
 	got := StatusSections(Status{Cooling: []engine.CoolingAgent{
 		{ID: 1, Harness: "opencode", Model: "zai-coding-plan/glm-5.4", Account: "work", QuotaScope: "opencode/zai-coding-plan", Until: "U1"},
 		{ID: 2, Harness: "claude", Model: "sonnet", Account: "work", Until: "U2"},
+		{ID: 3, Harness: "claude", Model: "claude-opus-5-5", Account: "work", CoolingModel: "opus", Until: "U3"},
 	}})
 	for _, want := range []string{
 		"cooling: opencode/zai-coding-plan/glm-5.4 until U1 (scope opencode/zai-coding-plan)",
 		"cooling: claude/sonnet until U2 (account work)",
+		"cooling: claude/claude-opus-5-5 until U3 (account work, model opus)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("status = %q, want the line %q", got, want)
@@ -573,5 +738,125 @@ func TestBaseSummary(t *testing.T) {
 	st := Status{RoleInstructions: []engine.StatusRoleInstructions{{Role: "worker", ProjectID: 1, State: "file", Bytes: 4, Digest: "d", Base: "default", BaseVersion: "1.6.0", BaseDigest: "ab"}}}
 	if got := StatusSections(st); !strings.Contains(got, "worker instructions (project #1): base default 1.6.0, sha256 ab, file, 4 bytes, sha256 d") {
 		t.Errorf("row = %q", got)
+	}
+}
+
+// TestStatusSectionsShowsWaitsOn: a parked task's link (§6.1) rides its
+// line as "waiting for task N to land"; a task without one shows none.
+func TestStatusSectionsShowsWaitsOn(t *testing.T) {
+	st := Status{Plans: []engine.StatusPlan{{ID: 1, Tasks: []engine.StatusTask{
+		{ID: 1, Title: "parked", State: "needs_foreman", WaitsOn: 7},
+		{ID: 2, Title: "plain", State: "needs_foreman"},
+	}}}}
+	got := StatusSections(st)
+	if !strings.Contains(got, "task #1 needs_foreman parked (waiting for task 7 to land)") {
+		t.Errorf("status lacks the link:\n%s", got)
+	}
+	if strings.Count(got, "waiting for task") != 1 {
+		t.Errorf("a task without a link shows one:\n%s", got)
+	}
+}
+
+// TestStatusSectionsShowsWaitOver: once the awaited task ended, the
+// parked task's line says how (§6.1).
+func TestStatusSectionsShowsWaitOver(t *testing.T) {
+	st := Status{Plans: []engine.StatusPlan{{ID: 1, Tasks: []engine.StatusTask{
+		{ID: 1, Title: "parked", State: "needs_foreman", WaitsOn: 7, WaitOver: &engine.StatusWaitOver{Event: 40, Ended: "cancelled"}},
+	}}}}
+	if got := StatusSections(st); !strings.Contains(got, "task #1 needs_foreman parked (waited for task 7, which was cancelled)") {
+		t.Errorf("status lacks the wait's end:\n%s", got)
+	}
+}
+
+// TestStatusSectionsShowChangedNeverLands: a done task that never lands
+// but changed files is a needs-you line with the warning's own words.
+func TestStatusSectionsShowChangedNeverLands(t *testing.T) {
+	st := Status{NeedsYou: []engine.NeedsYouItem{
+		{Kind: "task", ID: 7, State: "done", Reason: engine.ChangedNeverLandsText(7, "answer", 2, "brigada/task-7")},
+	}}
+	want := "needs you:\ntask #7 done: task 7 (class answer) changed 2 paths on branch brigada/task-7; answer never lands"
+	if got := StatusSections(st); !strings.HasSuffix(got, want) {
+		t.Errorf("status sections end %q, want the needs-you block %q", got, want)
+	}
+}
+
+// abandonedEntry is the engine's needs-you entry of an abandoned drain,
+// as the engine words it (§8.3).
+var abandonedEntry = engine.NeedsYouItem{Kind: "engine", ID: 12, State: "abandoned_drain", Title: "the engine",
+	Reason: "a drain paused the engine at 2026-11-09T10:00:00.000000000Z and never stopped it; 2 queued jobs held: `brigada start` or `brigada resume`"}
+
+// TestStatusShowsAnAbandonedDrain: the status text marks the pause and
+// lists the engine's entry with its whole reason and no task or plan
+// number; --line counts it; a drain that is not abandoned and a user's
+// pause read as before; the JSON field is there only when true.
+func TestStatusShowsAnAbandonedDrain(t *testing.T) {
+	now := time.Date(2026, 11, 9, 10, 30, 0, 0, time.UTC)
+	const started = "2026-11-09T10:00:00.000000000Z"
+	drain := engine.LivePause{Origin: engine.PauseOriginDrain, StartedAt: started, Drained: true, Queued: 2}
+	abandoned := drain
+	abandoned.Abandoned = true
+	user := engine.LivePause{Origin: engine.PauseOriginUser, StartedAt: started, Drained: true, Queued: 2}
+	cases := []struct {
+		name      string
+		st        Status
+		wantLine  string
+		wantEntry bool
+		wantLn    string
+	}{
+		{"abandoned drain", Status{Pauses: []engine.LivePause{abandoned}, NeedsYou: []engine.NeedsYouItem{abandonedEntry}},
+			"paused: engine since " + started + " (drain, abandoned); drained; 2 queued", true, "brigada: needs you: 1"},
+		{"drain not abandoned", Status{Pauses: []engine.LivePause{drain}},
+			"paused: engine since " + started + " (drain); drained; 2 queued", false, "brigada: idle"},
+		{"user's pause", Status{Pauses: []engine.LivePause{user}},
+			"paused: engine since " + started + "; drained; 2 queued", false, "brigada: idle"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := StatusSections(tc.st)
+			if !strings.Contains(got, tc.wantLine+"\n") {
+				t.Errorf("status = %q, want the line %q", got, tc.wantLine)
+			}
+			wantEntry := "engine abandoned_drain: " + abandonedEntry.Reason
+			if has := strings.Contains(got, wantEntry); has != tc.wantEntry {
+				t.Errorf("status = %q, entry present %v, want %v (%q)", got, has, tc.wantEntry, wantEntry)
+			}
+			if strings.Contains(got, "engine #") {
+				t.Errorf("status = %q, want no number on the engine's entry", got)
+			}
+			if !tc.wantEntry && !strings.Contains(got, "needs you: nothing") {
+				t.Errorf("status = %q, want `needs you: nothing`", got)
+			}
+			if line := StatusLine(tc.st, now); line != tc.wantLn {
+				t.Errorf("StatusLine = %q, want %q", line, tc.wantLn)
+			}
+			if b, _ := json.Marshal(tc.st.Pauses[0]); strings.Contains(string(b), `"abandoned":true`) != (tc.name == "abandoned drain") {
+				t.Errorf("pause JSON = %s", b)
+			}
+		})
+	}
+}
+
+// TestStatusShowsALiveRelease: a live release has one line with its state
+// and, when held, why; its needs-you entry is its line alone; and a status
+// with no live release reads as before, its JSON without the field.
+func TestStatusShowsALiveRelease(t *testing.T) {
+	none := StatusSections(Status{})
+	if b, _ := json.Marshal(Status{}); strings.Contains(none, "release") || strings.Contains(string(b), "releases") {
+		t.Errorf("with no live release: %q, %s", none, b)
+	}
+	r := engine.StatusRelease{ID: 5, ProjectID: 1, State: "ci_wait", SHA: "0123456789ab", LandTarget: "staging", DefaultBranch: "main"}
+	head := fmt.Sprintf("release 5 (project %c%d): ", '#', 1)
+	waiting := head + "ci_wait, staging@0123456789ab -> main\n"
+	got := StatusSections(Status{Releases: []engine.StatusRelease{r}})
+	if strings.Replace(got, waiting, "", 1) != none || !strings.Contains(got, waiting) {
+		t.Errorf("status = %q, want %q added to %q", got, waiting, none)
+	}
+	r.State, r.Reason = "held", "gate_release is now never"
+	entry := engine.NeedsYouItem{Kind: "release", ID: 5, State: "held", Reason: "release 5: the line"}
+	got = StatusSections(Status{Releases: []engine.StatusRelease{r}, NeedsYou: []engine.NeedsYouItem{entry}})
+	for _, want := range []string{head + "held, staging@0123456789ab -> main: gate_release is now never\n", "needs you:\nrelease 5: the line"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("status = %q, want %q", got, want)
+		}
 	}
 }

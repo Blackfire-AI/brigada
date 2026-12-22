@@ -129,6 +129,15 @@ type FileConfig struct {
 	// by host[:port], lowercased: keychain:<item> or file:<path>. Never a
 	// value; ResolveTrackerToken reads one when the engine fetches.
 	TrackerTokens map[string]string
+	// TrackerWriteTokens holds the references of
+	// tracker.<host>.write_token, as TrackerTokens; a write to the forge
+	// takes it, and ResolveTrackerWriteToken reads it.
+	TrackerWriteTokens map[string]string
+	// TrackerRoleWriteTokens holds the references of
+	// tracker.<host>.write_token.<login> by host[:port] then
+	// login, both lowercased: the token of the forge user <login>, as
+	// TrackerTokens. ResolveTrackerRoleWriteToken reads one.
+	TrackerRoleWriteTokens map[string]map[string]string
 	// Permission is the resolved permission= default per "harness/model"
 	// (§5.2): permission.<harness>/<model>, or the deprecated
 	// tools.claude/<model> spelling mapped onto it. A pair the file never
@@ -137,8 +146,8 @@ type FileConfig struct {
 	// ReadScope is read_scope.<harness>/<model> (#131): the read-scope hook
 	// per agent. A pair the file never names has no entry, which is on.
 	ReadScope map[string]bool
-	// Warnings are the deprecation notices the file earned, one per
-	// deprecated key, each naming the key and its replacement.
+	// Warnings are the notices the file earned: deprecated keys naming
+	// their replacement, and legacy messaging.* keys accepted and ignored.
 	Warnings []string
 }
 
@@ -178,9 +187,11 @@ type RoundsConfig struct {
 }
 
 // timeCapMargin is the gap the engine's hard cap keeps over the runner's
-// class cap (§5.6): the runner stops a run first and saves its work, and
-// the engine's own cap is the backstop that fails the job if the runner
-// never does.
+// own limits (§5.6): the class cap, and for a work or fix job the limits
+// of the setup and the check its lease carries, which the engine adds at
+// the lease. The runner stops a run first and saves its work, and the
+// engine's own cap is the backstop that fails the job if the runner never
+// does.
 const timeCapMargin = 5 * time.Minute
 
 // TimeCapConfig holds the per-kind job time caps the config file names
@@ -240,9 +251,10 @@ func (t TimeCapConfig) ClassCaps() map[engine.Kind]time.Duration {
 
 // HardCaps derives the engine's hard caps from ClassCaps plus the
 // 5-minute margin (§5.6): the runner's effective cap is the one source,
-// so the engine's cap can never drift from it, and the runner stops first
-// and saves the work. A kind with no runner cap keeps no hard cap unless
-// the file names one.
+// so the engine's cap can never drift from it, and the runner stops the
+// worker first and saves the work. To a work or fix job's the engine adds,
+// at each lease, the limits of the setup and the check the lease carries.
+// A kind with no runner cap keeps no hard cap unless the file names one.
 func (t TimeCapConfig) HardCaps() map[engine.Kind]time.Duration {
 	caps := t.ClassCaps()
 	out := make(map[engine.Kind]time.Duration, len(caps))
@@ -286,7 +298,7 @@ func ToolsRefusal(harness string) string {
 	case "kimi":
 		return "the kimi harness takes no tools scope: workers run headless with -p, which takes no approval prompts, so brigada has no tool list to narrow"
 	case "opencode":
-		return "the opencode harness takes no tools scope: brigada sets its OPENCODE_PERMISSION rules from the agent's own permission= (ask, allow or deny, per tool), not a project tools list, so an agent's own tools= has no effect"
+		return "the opencode harness takes no tools scope: brigada sets its permission rules (OPENCODE_CONFIG_CONTENT's permission key) from the agent's own permission= (ask, allow or deny, per tool), not a project tools list, so an agent's own tools= has no effect"
 	case "qwen-code":
 		return "the qwen-code harness takes no tools scope: workers run headless `qwen -p` with the auto-approve flag, which takes no approval prompts, so brigada has no tool list to narrow"
 	default:
@@ -361,6 +373,8 @@ func loadConfigFile(path string, required bool) (FileConfig, error) {
 			if err == nil {
 				cfg.NotifyWebhook = value
 			}
+		case strings.HasPrefix(key, "messaging."):
+			err = setLegacyMessaging(&cfg, key, value)
 		case key == "snapshot_dir":
 			if value != "" && !filepath.IsAbs(value) {
 				err = fmt.Errorf("want an absolute directory, got %q", value)
@@ -418,10 +432,16 @@ func loadConfigFile(path string, required bool) (FileConfig, error) {
 			err = setReadScope(&cfg, key, value)
 		case strings.HasPrefix(key, "env."):
 			err = setEnvRef(&cfg, key, value)
+		case strings.HasPrefix(key, "tracker.") && strings.Contains(key, ".write_token."):
+			// Before the two below: a login may hold '.' and '_', and
+			// such a key is no tracker.<host>.token.
+			err = setTrackerRoleWriteToken(&cfg, key, value)
+		case strings.HasPrefix(key, "tracker.") && strings.HasSuffix(key, ".write_token"):
+			err = setTrackerWriteToken(&cfg, key, value)
 		case strings.HasPrefix(key, "tracker."):
 			err = setTrackerToken(&cfg, key, value)
 		default:
-			return FileConfig{}, fmt.Errorf("config %s: line %d: unknown key %q; want state_dir, idle_minutes, notify, notify.webhook, snapshot_dir, retention_days, headroom, task_auto_retry, foreman_wakes_per_day, default_reviewer, rounds.fix, rounds.review, rounds.restart, a time_cap_minutes.<kind>, review.tier, review.effort, review.family, a caps.<layer>, a cost.<harness>/<model>, a tier.<harness>/<model>, a tools.claude/<model>, a permission.<harness>/<model>, a read_scope.<harness>/<model>, an env.<harness>.<VAR> or a tracker.<host>.token", path, n+1, key)
+			return FileConfig{}, fmt.Errorf("config %s: line %d: unknown key %q; want state_dir, idle_minutes, notify, notify.webhook, a legacy messaging.webhook or messaging.matrix key, snapshot_dir, retention_days, headroom, task_auto_retry, foreman_wakes_per_day, default_reviewer, rounds.fix, rounds.review, rounds.restart, a time_cap_minutes.<kind>, review.tier, review.effort, review.family, a caps.<layer>, a cost.<harness>/<model>, a tier.<harness>/<model>, a tools.claude/<model>, a permission.<harness>/<model>, a read_scope.<harness>/<model>, an env.<harness>.<VAR>, a tracker.<host>.token, a tracker.<host>.write_token or a tracker.<host>.write_token.<login>", path, n+1, key)
 		}
 		if err != nil {
 			return FileConfig{}, fmt.Errorf("config %s: line %d: %s: %v", path, n+1, key, err)
@@ -442,6 +462,55 @@ func loadConfigFile(path string, required bool) (FileConfig, error) {
 		cfg.Permission[pair] = alias
 	}
 	return cfg, nil
+}
+
+// setLegacyMessaging handles the removed messaging adapters' keys
+// (§13.1): an explicit off and the adapter sub-keys are accepted and
+// ignored with a warning, while on is refused with a removal and
+// migration message. No warning or refusal quotes a URL, a secret or a
+// token.
+func setLegacyMessaging(cfg *FileConfig, key, value string) error {
+	switch key {
+	case "messaging.webhook", "messaging.matrix":
+		switch value {
+		case "on":
+			return fmt.Errorf("the messaging webhook and Matrix adapters were removed; %s = on is no longer supported: remove the messaging.webhook and messaging.matrix keys (operator notifications use notify.webhook)", key)
+		case "off":
+			cfg.Warnings = append(cfg.Warnings, legacyMessagingWarning(key+" = off"))
+			return nil
+		default:
+			return fmt.Errorf("want on or off")
+		}
+	}
+	if !knownLegacyMessagingKey(key) {
+		return unknownMessagingKey()
+	}
+	cfg.Warnings = append(cfg.Warnings, legacyMessagingWarning(key))
+	return nil
+}
+
+func legacyMessagingWarning(key string) string {
+	return fmt.Sprintf("%s is accepted for compatibility and ignored: the messaging webhook and Matrix adapters were removed", key)
+}
+
+func knownLegacyMessagingKey(key string) bool {
+	if id, ok := strings.CutPrefix(key, "messaging.webhook.identity."); ok {
+		return id != ""
+	}
+	if account, ok := strings.CutPrefix(key, "messaging.matrix.token."); ok {
+		return account != ""
+	}
+	switch key {
+	case "messaging.webhook.url", "messaging.webhook.secret", "messaging.webhook.listen",
+		"messaging.matrix.homeserver", "messaging.matrix.registration_token", "messaging.matrix.appservice":
+		return true
+	}
+	return false
+}
+
+// unknownMessagingKey names every legacy messaging key there is.
+func unknownMessagingKey() error {
+	return fmt.Errorf("unknown messaging key; legacy keys are messaging.webhook (= off), messaging.webhook.url, messaging.webhook.secret, messaging.webhook.listen, a messaging.webhook.identity.<outside id>, messaging.matrix (= off), messaging.matrix.homeserver, messaging.matrix.registration_token, messaging.matrix.appservice or a messaging.matrix.token.<account>")
 }
 
 // setPermission sets one permission.<harness>/<model> key.

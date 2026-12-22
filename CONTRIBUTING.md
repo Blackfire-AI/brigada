@@ -3,6 +3,10 @@
 Thanks for helping with brigada. Coding agents working on this repository
 should also read [AGENTS.md](AGENTS.md), which holds the agent-specific notes.
 
+brigada is developed outside this repository, which gets one commit per
+release. An accepted outside change is applied where development happens
+and ships in the next release.
+
 ## Setup
 
 You need Go at the version in `go.mod`, and `git`.
@@ -27,6 +31,7 @@ CI runs these. Run them before you push:
     test -z "$(gofmt -l .)"
     go run ./internal/tools/guard
     go vet ./...
+    go -C internal/tools/licenses vet ./...
     go test -count=1 ./...
     CGO_ENABLED=1 go test -race -count=1 ./...
     (cd internal/tools/licenses && go test -count=1 .)
@@ -56,6 +61,9 @@ the notices from the nested module:
 - Put tests beside the code they test.
 - Update the docs in the same PR when behaviour changes.
 - Add no new dependency without a reason. Say why in the PR.
+- Say which issue the PR completes or helps with.
+- An accepted PR is not merged here: its change is applied where
+  development happens and ships in the next release.
 
 ## Review
 
@@ -63,19 +71,19 @@ Every change is reviewed by another model: one from a different family
 than its author's when one is available (`review.family=prefer`), else
 another agent of the author's family, or the author's own agent in a
 fresh session. `brigada review --branch <branch>`. A maintainer also
-reviews every change before it merges.
+reviews every change before it is accepted.
 
 ## Commits
 
 Use Conventional Commits with a scope, as in `git log`:
 `fix(init): ...`, `feat(engine): ...`, `docs: ...`. The subject says what
-the change does, in plain words. A commit that completes an issue ends
-its body with a line of its own, `Closes #N`, before any trailers; one
-that does part of it says `Refs #N`.
+the change does, in plain words.
 
 ## Releasing
 
-Maintainers tag a version and push the tag:
+Maintainers prepare each release from the development side: it reaches
+`main` through a pull request as one commit, `Release vX.Y.Z`. They then
+tag that commit and push the tag:
 
 ```sh
 git tag v1.0.0-rc.1

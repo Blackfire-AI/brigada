@@ -1,8 +1,12 @@
 schema: 1
 repo: "github.com/Blackfire-AI/brigada"
-default_check: 'test -z "$(gofmt -l .)" && go run ./internal/tools/guard && go vet ./... && go test ./...'
+default_check: 'test -z "$(gofmt -l .)" && go run ./internal/tools/guard && go vet ./... && go -C internal/tools/licenses vet ./... && go test -timeout 20m ./...'
+check_timeout_minutes: 30
 land_target: "brigada/landed"
 after_land: ".brigada/after-land.sh"
+approval_protected_paths:
+  - .brigada/skills/**
+  - .brigada/instructions/**
 instructions:
   foreman: .brigada/instructions/foreman.md
   plan_review: .brigada/instructions/plan_review.md

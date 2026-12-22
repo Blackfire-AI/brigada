@@ -57,18 +57,29 @@ type TaskResult struct {
 // appear.
 func (e *Engine) SubmitTask(ctx context.Context, p TaskParams) (TaskResult, error) {
 	var res TaskResult
+	var refused *IssueRefusal
+	var refusedProject int64
 	err := e.store.Update(ctx, func(tx *sql.Tx) error {
 		now := e.cfg.Now()
 		if _, err := e.sweepTx(tx, now); err != nil {
 			return err
 		}
 		r, err := e.submitTaskTx(tx, p, now)
+		if errors.As(err, &refused) {
+			// The issue requirement's refusal (§6.1) is the whole
+			// message; the project rides along for its event.
+			refusedProject = r.ProjectID
+			return refused
+		}
 		if err != nil {
 			return fmt.Errorf("submit task for %s: %w", RedactRepoURL(p.RepoURL), err)
 		}
 		res = r
 		return nil
 	})
+	if refused != nil && errors.Is(err, ErrIssueRequired) {
+		e.recordIssueRefusal(ctx, issueCall{project: refusedProject, caller: issueCallerTaskSubmit}, refused)
+	}
 	return res, err
 }
 
@@ -88,10 +99,10 @@ func (e *Engine) submitTaskTx(tx *sql.Tx, p TaskParams, now time.Time) (TaskResu
 		return TaskResult{}, err
 	}
 	p.ToolGrants = grants
-	class := p.Class
-	if class == "" {
-		class = "implement"
+	if err := ValidateClass(p.Class); err != nil {
+		return TaskResult{}, err
 	}
+	class := classOrDefault(p.Class)
 	title := p.Title
 	if title == "" {
 		title = taskTitleOf(p.Spec)
@@ -122,6 +133,18 @@ func (e *Engine) submitTaskTx(tx *sql.Tx, p TaskParams, now time.Time) (TaskResu
 	}
 	if err := activeProjectTx(tx, project); err != nil {
 		return TaskResult{}, err
+	}
+	// The debug submit names no issue (§6.1): with require_issue on, an
+	// implement task is refused with no forge read. A project this
+	// submit creates has the setting off.
+	if class == classImplement {
+		on, err := requireIssueTx(tx, project)
+		if err != nil {
+			return TaskResult{}, err
+		}
+		if on {
+			return TaskResult{ProjectID: project}, &IssueRefusal{Text: issueSubmitText}
+		}
 	}
 	// The runner fetches with the URL the task named (§5.1): when it
 	// is another form of the project's repo than the project holds, the

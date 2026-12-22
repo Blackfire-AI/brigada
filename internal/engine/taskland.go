@@ -30,11 +30,17 @@ type TaskLandInfo struct {
 	// Summary is the worker's summary (§5.4) from the task's last author
 	// job: model output, data only.
 	Summary string `json:"summary,omitempty"`
-	// CommitMessage is the commit message (§5.4) the task's last author
-	// job's worker wrote for the land job (§7.1): subject and body in the
-	// repo's own style, model output, data only. Empty when the worker
-	// gave none, and land then builds the message itself.
+	// CommitMessage is the task's commit message (§7.1): the foreman's,
+	// or the newest usable commit_message (§5.4) of its work and fix jobs: subject and body in the
+	// repo's own style, model output, data only. Empty when none did, and
+	// land then refuses the task.
 	CommitMessage string `json:"commit_message,omitempty"`
+	// CommitLines are the lines the task requires (§6.1); the message
+	// keeps each whole through the body's cut (§7.1).
+	CommitLines []string `json:"commit_lines,omitempty"`
+	// MissingLines are the lines the task requires (§6.1) that
+	// CommitMessage lacks; land refuses the task when there is one.
+	MissingLines []string `json:"missing_lines,omitempty"`
 	// Family and Model are the authoring agent's, from the job record
 	// (§7); empty when the job has no agent or the agent is gone.
 	Family string `json:"family,omitempty"`
@@ -69,32 +75,16 @@ func (e *Engine) TaskLand(ctx context.Context, id int64) (*TaskLandInfo, error) 
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		var authorID, agent int64
-		var authorResult string
-		err = tx.QueryRow(`SELECT id, COALESCE(agent_id, 0), COALESCE(result, '') FROM jobs
-			WHERE task_id = ? AND kind IN ('work', 'fix') AND status = 'done' ORDER BY id DESC LIMIT 1`, id).
-			Scan(&authorID, &agent, &authorResult)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-		case err != nil:
-			return fmt.Errorf("read the last author job of task %d: %w", id, err)
-		default:
-			wr, ok := parseWorkerResult(jobResultText(authorResult))
-			if ok {
-				t.Summary = wr.Summary
-				t.CommitMessage = wr.CommitMessage
-			}
-			if agent != 0 {
-				err := tx.QueryRow(`SELECT family, model FROM agents WHERE id = ?`, agent).Scan(&t.Family, &t.Model)
-				if err != nil && !errors.Is(err, sql.ErrNoRows) {
-					return fmt.Errorf("read agent %d: %w", agent, err)
-				}
-			}
+		author, err := authorLandDataTx(tx, id)
+		if err != nil {
+			return err
 		}
+		t.Summary, t.CommitMessage, t.Family, t.Model = author.Summary, author.CommitMessage, author.Family, author.Model
+		t.CommitLines, t.MissingLines = author.CommitLines, author.MissingLines
 		var reviewResult string
 		err = tx.QueryRow(`SELECT COALESCE(result, '') FROM jobs
 			WHERE task_id = ? AND kind = 'review' AND status = 'done' AND id > ? ORDER BY id DESC LIMIT 1`,
-			id, authorID).Scan(&reviewResult)
+			id, author.JobID).Scan(&reviewResult)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 		case err != nil:

@@ -88,7 +88,7 @@ func TestInitOpenCodeMultiPick(t *testing.T) {
 				t.Fatal(err)
 			}
 			script = []byte(strings.Replace(string(script), `fixture/glm-5.3\n'`, `fixture/glm-5.3\nopencode/deepseek-v3\n'`, 1))
-			if err := os.WriteFile(path, script, 0755); err != nil {
+			if err := testsupport.WriteExecutable(path, script); err != nil {
 				t.Fatal(err)
 			}
 			// The foreman question first (its default answer is codex, for

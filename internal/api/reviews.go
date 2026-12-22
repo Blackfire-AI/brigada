@@ -18,8 +18,9 @@ type reviewRequest struct {
 // handleReview queues a review of a branch with no plan or task behind
 // it (§7, §12.1). Only client and admin tokens reach it — the route's
 // roles — and it is idempotent like the other submits. The answer names
-// the job: the one created, or the live review of the branch a repeat
-// coalesced behind.
+// the job — the one created, or the live review of the branch a repeat
+// coalesced behind — and the base it diffs against, `base_ref`: the
+// project's effective land target.
 func (s *Server) handleReview(w http.ResponseWriter, r *http.Request, id identity) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
@@ -47,9 +48,10 @@ func (s *Server) handleReview(w http.ResponseWriter, r *http.Request, id identit
 }
 
 // ReviewBranch asks the engine for a standalone review of a branch
-// (§7) through /v1/reviews and returns the job it queued. An empty
-// repoURL names the engine's only project; idemKey, when set, makes a
-// retried call queue one review (§12.1).
+// (§7) through /v1/reviews and returns the job it queued and the base
+// it diffs against (BaseRef). An empty repoURL names the engine's only
+// project; idemKey, when set, makes a retried call queue one review
+// (§12.1).
 func (c *Client) ReviewBranch(ctx context.Context, repoURL, branch, idemKey string) (engine.ReviewBranchResult, error) {
 	var res engine.ReviewBranchResult
 	if err := c.callKeyed(ctx, http.MethodPost, "/v1/reviews", idemKey, reviewRequest{RepoURL: repoURL, Branch: branch}, &res); err != nil {

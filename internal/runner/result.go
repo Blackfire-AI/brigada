@@ -45,16 +45,29 @@ type WorkerResult struct {
 	Question string `json:"question,omitempty"`
 	Branch   string `json:"branch,omitempty"`
 	Reason   string `json:"reason,omitempty"`
+	// SalvageBranch is the branch a needs_help run's work was saved on.
+	// SalvageGuardRefused says the branch guard rejected that work as the
+	// answer's start, SalvageFailed that saving failed, and MergeAborted
+	// that salvage aborted an unfinished merge. The runner sets all four;
+	// a worker's own block never carries them.
+	SalvageBranch       string `json:"salvage_branch,omitempty"`
+	SalvageGuardRefused bool   `json:"salvage_guard_refused,omitempty"`
+	SalvageFailed       bool   `json:"salvage_failed,omitempty"`
+	MergeAborted        bool   `json:"merge_aborted,omitempty"`
 	// Discoveries is what the worker learned that matters beyond its own
 	// task (§5.4); the runner keeps it so the engine can hand it to the
 	// foreman (§4.2).
 	Discoveries string `json:"discoveries,omitempty"`
 	// CommitMessage is the commit message the worker wrote for the land
 	// job (§5.4): subject and body in the repo's own style, which the
-	// worker reads from the project's instructions and the log. The land
-	// job uses it when it is there and falls back to its own format when
-	// it is not (§7.1); the runner passes it on untouched.
+	// worker reads from the project's instructions and the log. A done
+	// result requires it: a task with no usable one is not landed and
+	// parks for the foreman (§7.1). The runner passes it on untouched.
 	CommitMessage string `json:"commit_message,omitempty"`
+	// WaitsOn is the task a needs_help run waits for (§5.4). The runner
+	// passes it on verbatim: the engine validates it as the park's link
+	// (§6.1), and a malformed one never costs the result.
+	WaitsOn json.RawMessage `json:"waits_on,omitempty"`
 	// Outside is a retro's outside findings (§14.2), the problems its
 	// texts cannot fix. The runner passes it on verbatim: the engine
 	// keeps what fits, and a malformed field never costs the result.

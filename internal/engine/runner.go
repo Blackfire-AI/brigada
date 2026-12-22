@@ -88,7 +88,7 @@ func (a AgentAdvert) classesJSON() (string, error) {
 // before it can lease.
 //
 // capabilities are what the runner can do beyond running agents (§12.3):
-// CapabilityRetro is the one the engine reads. Each register replaces the
+// CapabilityRetro and CapabilityRelease are the ones the engine reads. Each register replaces the
 // runner's set, so a runner that stops advertising one loses it.
 func (e *Engine) Register(ctx context.Context, name string, maxParallel int, agents []AgentAdvert, capabilities ...string) (int64, error) {
 	return e.RegisterStarted(ctx, name, time.Time{}, maxParallel, agents, capabilities...)
@@ -252,6 +252,31 @@ func (e *Engine) runnerDraining() bool {
 	e.drainMu.Lock()
 	defer e.drainMu.Unlock()
 	return len(e.draining) > 0
+}
+
+// SetRunnerVersion records the version a runner reported on its latest
+// call (§12.3), or "" for a call without the version header. The version
+// lives in memory only: it is true of the process talking to this engine
+// now, and an engine restart learns it again from the runner's next call.
+func (e *Engine) SetRunnerVersion(runner int64, version string) {
+	e.runnerVersionMu.Lock()
+	defer e.runnerVersionMu.Unlock()
+	if e.runnerVersions == nil {
+		e.runnerVersions = map[int64]string{}
+	}
+	e.runnerVersions[runner] = version
+}
+
+// runnerVersionsByID is a snapshot of the versions the engine has heard
+// from runners, keyed by runner id.
+func (e *Engine) runnerVersionsByID() map[int64]string {
+	e.runnerVersionMu.Lock()
+	defer e.runnerVersionMu.Unlock()
+	out := make(map[int64]string, len(e.runnerVersions))
+	for id, v := range e.runnerVersions {
+		out[id] = v
+	}
+	return out
 }
 
 // advertiseTx replaces the runner's agents with adverts, keyed by

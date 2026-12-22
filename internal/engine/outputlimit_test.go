@@ -23,7 +23,8 @@ func TestOutputLimitWorkFailureRestartsOnAnotherAgentWithoutEffortBump(t *testin
 	if agent := e.int("SELECT require_agent FROM jobs WHERE id = ?", retry); agent != otherAgent {
 		t.Errorf("retry pin = %d, want other agent %d", agent, otherAgent)
 	}
-	if p, ok := e.eventPayloadOf(evTaskRestarted); !ok || p.Reason != "output_limit: "+outputLimitText {
+	if p, ok := e.eventPayloadOf(evTaskRestarted); !ok || p.Reason != "output_limit: "+outputLimitText ||
+		p.RestartClass != restartTransientCLI || p.ErrorKind != "output_limit" {
 		t.Errorf("restart event = %+v (%t), want the kind and the text as reason", p, ok)
 	}
 	if n := e.countEvents(evTaskEffortBumped) + e.countEvents(evTaskTierBumped); n != 0 {

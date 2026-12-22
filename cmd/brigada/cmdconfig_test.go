@@ -53,7 +53,9 @@ func TestConfigSavedAgentsAndRunningRunnerOutsideRepo(t *testing.T) {
 	write(filepath.Join(home, ".kimi-code", "config.toml"), "default_model = 'kimi-code/k3'\n[models.\"kimi-code/k3\"]\ndefault_effort = 'high'\napi_key = 'never-print-this'\n")
 	state := testsupport.ShortStateDir(t)
 	config := filepath.Join(state, "machine-config")
-	write(config, "notify = none\nstate_dir = file-state\ncaps.global = 0\ncaps.account.work = 3\ncaps.model.opus = 2\ncost.claude/opus = 2\ntools.claude/sonnet = none\ntracker.git.example.invalid:3000.token = keychain:brigada-forge\n")
+	roleToken := filepath.Join(state, "alice-token")
+	write(roleToken, "never-print-this\n")
+	write(config, "notify = none\nstate_dir = file-state\ncaps.global = 0\ncaps.account.work = 3\ncaps.model.opus = 2\ncost.claude/opus = 2\ntools.claude/sonnet = none\ntracker.git.example.invalid:3000.token = keychain:brigada-forge\ntracker.git.example.invalid:3000.write_token = keychain:brigada-forge-write\ntracker.git.example.invalid:3000.write_token.alice = file:"+roleToken+"\n")
 	dir := filepath.Join(state, "runner")
 	if err := runnerstate.SaveAgents(dir, []string{
 		"harness=claude,model=sonnet,tools=none,account=work",
@@ -101,6 +103,10 @@ func TestConfigSavedAgentsAndRunningRunnerOutsideRepo(t *testing.T) {
 		"caps.model.<model> = no cap (default)", "cost.<harness>/<model> = light 1, standard 2, heavy 3 (default)",
 		// A tracker token key shows its reference, never a resolved secret.
 		"tracker.<host>.token = none (default)", "tracker.git.example.invalid:3000.token = keychain:brigada-forge",
+		"tracker.<host>.write_token = none (default)", "tracker.git.example.invalid:3000.write_token = keychain:brigada-forge-write",
+		// A forge user's key too, and the default row for the others.
+		"tracker.<host>.write_token.<forge user> = none: a role with that forge_user cannot write (default)",
+		"tracker.git.example.invalid:3000.write_token.alice = file:",
 	} {
 		if !strings.Contains(flat, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
@@ -171,6 +177,7 @@ func TestConfigProjectProvenance(t *testing.T) {
 	if !strings.Contains(out, "This project: run inside") || strings.Contains(out, "Foreman (") {
 		t.Fatalf("unregistered repository:\n%s", out)
 	}
+	knownProject(t, state, importOrigin)
 	do("project", "import")
 	if _, err := client.SetProjectForeman(ctx, importOrigin, "claude", "sonnet", "high"); err != nil {
 		t.Fatal(err)

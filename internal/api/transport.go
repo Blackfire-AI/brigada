@@ -33,8 +33,10 @@ const (
 	codeStalePlan        = "stale_plan" // a decision on a plan version the plan has moved past; nothing was applied
 	codeHoldBusy         = "hold_busy"  // an attached chat holds the foreman slot; no headless turn starts beside it
 	codeTooLarge         = "payload_too_large"
+	codeForgeFailed      = "forge_failed" // the forge did not take an issue write; answered 502, never 503
 	codeMethodNotAllowed = "method_not_allowed"
 	codeInternal         = "internal"
+	codeBusy             = "busy" // the store stayed busy; retry after Retry-After
 )
 
 // Listen serves the API on the Unix socket at socketPath (§12.1) until

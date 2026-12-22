@@ -194,7 +194,7 @@ func TestPlanReviewShowsToolGrants(t *testing.T) {
 		{Name: "plain", Spec: "no grants here"},
 	})
 	reviewPrompt := e.str("SELECT prompt FROM jobs WHERE key = ?", planReviewKey(res.PlanID))
-	if !strings.Contains(reviewPrompt, "tool grants: Bash(git merge --no-commit:*), Bash(git add:*)\nspec, verbatim:\nmerge the release branch") {
+	if !strings.Contains(reviewPrompt, "tool grants: Bash(git merge --no-commit:*), Bash(git add:*)\nIt names no issue and no commit line.\nspec, verbatim:\nmerge the release branch") {
 		t.Errorf("the plan review input lacks the task's tool grants:\n%s", reviewPrompt)
 	}
 	if strings.Count(reviewPrompt, "tool grants:") != 1 {

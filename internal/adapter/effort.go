@@ -19,7 +19,8 @@ import (
 //     brigada's accepted set, not a claim that every model supports every
 //     value — the CLI judges that.
 //   - opencode: `-m provider/model#variant` carries a provider-specific
-//     name as a #variant suffix on the model, validated separately rather
+//     name as a #variant suffix on the model (a 1.x takes it as --variant,
+//     or from the agent block in an attach), validated separately rather
 //     than restricted to a fixed list.
 //   - dsh: the patch file's reasoningEffort takes off, low, high, max (no
 //     medium); the adapter writes it into a per-job patch file.

@@ -58,6 +58,13 @@ retro_min_tasks: 3
 		{"max tasks not an integer", string(cfgFile("approval_max_tasks: many\n")), "approval_max_tasks takes an integer"},
 		{"max tasks quoted", string(cfgFile("approval_max_tasks: \"3\"\n")), "approval_max_tasks (line 3) must be an integer"},
 		{"max tasks list", string(cfgFile("approval_max_tasks: [3]\n")), "must be an integer"},
+		{"amendment growth accepted", string(cfgFile("amendment_growth_max_pct: 50\n")), ""},
+		{"amendment growth zero", string(cfgFile("amendment_growth_max_pct: 0\n")), "amendment_growth_max_pct takes a positive integer"},
+		{"amendment growth negative", string(cfgFile("amendment_growth_max_pct: -5\n")), "amendment_growth_max_pct takes a positive integer"},
+		{"amendment growth junk", string(cfgFile("amendment_growth_max_pct: 1.5\n")), "amendment_growth_max_pct takes a positive integer"},
+		{"amendment growth signed", string(cfgFile("amendment_growth_max_pct: +5\n")), "amendment_growth_max_pct takes a positive integer"},
+		{"amendment growth quoted", string(cfgFile("amendment_growth_max_pct: \"50\"\n")), "amendment_growth_max_pct (line 3) must be an integer"},
+		{"amendment growth list", string(cfgFile("amendment_growth_max_pct: [50]\n")), "must be an integer"},
 		{"batch max one", string(cfgFile("land_batch_max: 1\n")), ""},
 		{"batch max zero", string(cfgFile("land_batch_max: 0\n")), "land_batch_max"},
 		{"batch max over", string(cfgFile("land_batch_max: 21\n")), "land_batch_max"},
@@ -80,7 +87,8 @@ retro_min_tasks: 3
 		{"default check list", string(cfgFile("default_check: [a, b]\n")), "must be a string"},
 		{"default check empty", string(cfgFile("default_check:\n")), "has no value"},
 		{"worker tools empty scope", string(cfgFile("worker_tools: \"+\"\n")), "worker_tools"},
-		{"classes with a bad word", string(cfgFile("approval_classes: [\"has space\"]\n")), "not a class name"},
+		{"classes with a bad word", string(cfgFile("approval_classes: [\"has space\"]\n")), "is not a task class"},
+		{"classes with an unknown class", string(cfgFile("approval_classes: [implement, nosuch]\n")), `"nosuch" is not a task class`},
 		{"classes empty list", string(cfgFile("approval_classes: []\n")), "empty list"},
 		{"list item holding the separator", string(cfgFile("approval_protected_paths: [\"a+b\"]\n")), "separates list items"},
 		{"protected path absolute", string(cfgFile("approval_protected_paths: [/etc/passwd]\n")), "repo-relative"},
@@ -323,6 +331,60 @@ func TestImportLocalOverrideWinsWithConflict(t *testing.T) {
 	}
 }
 
+// amendment_growth_max_pct is a shared schema-1 key of
+// approval_max_tasks' class (§6.3), and imports like it: a first import
+// over a hand-set value asks first, a file change over a value still the
+// previous import's applies, and a local override wins over a later
+// import with the conflict reported.
+func TestImportAmendmentGrowthMaxPct(t *testing.T) {
+	e := newEnv(t)
+	file := func(pct string) []byte {
+		return cfgFile("amendment_growth_max_pct: " + pct + "\n")
+	}
+
+	// A first import over a hand-set value is a diff applied on accept.
+	e.set(map[string]string{SettingAmendmentGrowthMaxPct: "10"})
+	res := e.importCfg(file("25"), false)
+	if !res.NeedsConfirm || len(res.Diffs) != 1 || res.Diffs[0] != (ConfigChange{SettingAmendmentGrowthMaxPct, "10", "25"}) {
+		t.Fatalf("first import = %+v, want one diff and NeedsConfirm", res)
+	}
+	if res.Settings != nil || len(res.Applied) != 0 {
+		t.Fatalf("a pending import reports nothing applied: %+v", res)
+	}
+	res = e.importCfg(file("25"), true)
+	if res.NeedsConfirm || len(res.Conflicts) != 0 {
+		t.Fatalf("accepted import = %+v", res)
+	}
+	if s := settingOf(t, *res.Settings, SettingAmendmentGrowthMaxPct); s.Value != "25" || s.Source != SourceImported {
+		t.Errorf("amendment_growth_max_pct = %+v, want 25 imported", s)
+	}
+
+	// A file change over a value still the previous import's applies.
+	res = e.importCfg(file("40"), false)
+	if len(res.Conflicts) != 0 || len(res.Applied) != 1 || res.Applied[0] != (ConfigChange{SettingAmendmentGrowthMaxPct, "25", "40"}) {
+		t.Fatalf("applied = %+v, want 25 -> 40 applied", res.Applied)
+	}
+	if s := settingOf(t, *res.Settings, SettingAmendmentGrowthMaxPct); s.Value != "40" || s.Source != SourceImported {
+		t.Errorf("amendment_growth_max_pct = %+v, want 40 imported", s)
+	}
+
+	// A local override wins over a later import; the conflict is reported.
+	e.set(map[string]string{SettingAmendmentGrowthMaxPct: "10"})
+	res = e.importCfg(file("40"), false)
+	if len(res.Conflicts) != 1 || res.Conflicts[0] != (ConfigChange{SettingAmendmentGrowthMaxPct, "10", "40"}) {
+		t.Fatalf("conflicts = %+v", res.Conflicts)
+	}
+	if s := settingOf(t, *res.Settings, SettingAmendmentGrowthMaxPct); s.Value != "10" || s.Source != SourceLocal {
+		t.Errorf("after the conflict = %+v, want the local 10 kept", s)
+	}
+
+	// A set to the very value the import holds is still the user's.
+	e.set(map[string]string{SettingAmendmentGrowthMaxPct: "40"})
+	if got, _ := e.eng.ProjectSettings(e.ctx, envRepo); settingOf(t, *got, SettingAmendmentGrowthMaxPct).Source != SourceLocal {
+		t.Errorf("a set after the import should make the key local: %+v", got.Settings)
+	}
+}
+
 func TestReimportAfterFileChange(t *testing.T) {
 	e := newEnv(t)
 	v1 := cfgFile("default_check: make test\napproval_classes: [implement]\n")
@@ -454,5 +516,42 @@ func TestCheckTimeoutImportRoundTrip(t *testing.T) {
 	e.importCfg(cfgFile("check_timeout_minutes: 7\n"), false)
 	if s := settingOf(t, *mustSettings(t, e), SettingCheckTimeout); s.Value != "7" || s.Source != SourceImported {
 		t.Errorf("after import = %+v, want 7 imported", s)
+	}
+}
+
+// check_max_parallel is a schema-1 key the file carries as it carries
+// check_timeout_minutes: a positive whole number imports with its
+// provenance, and a value that is not one is refused naming the key,
+// leaving the store as it was.
+func TestCheckMaxParallelImportRoundTrip(t *testing.T) {
+	e := newEnv(t)
+	res := e.importCfg(cfgFile("check_max_parallel: 2\n"), false)
+	if s := settingOf(t, *res.Settings, SettingCheckMaxParallel); s.Value != "2" || s.Source != SourceImported || s.Default {
+		t.Errorf("after import = %+v, want 2 imported", s)
+	}
+	// The file drops the key: nobody overrode it, so it is unset again.
+	res = e.importCfg(cfgFile(""), false)
+	if s := settingOf(t, *res.Settings, SettingCheckMaxParallel); s.Value != "none" || !s.Default {
+		t.Errorf("after the file drops the key = %+v, want none from the default", s)
+	}
+	e.importCfg(cfgFile("check_max_parallel: 2\n"), false)
+	before := e.str("SELECT settings || '|' || settings_prov FROM projects WHERE id = ?", e.project)
+	// A value that is no positive whole number is refused naming the key.
+	for _, body := range []string{"check_max_parallel: 0\n", "check_max_parallel: -1\n", "check_max_parallel: two\n", "check_max_parallel: 1.5\n"} {
+		_, err := e.eng.ImportProjectConfig(e.ctx, envRepo, cfgFile(body), true)
+		if !errors.Is(err, ErrInvalidSetting) || !strings.Contains(err.Error(), "check_max_parallel takes a positive whole number") {
+			t.Errorf("%q: err = %v, want the positive-whole-number refusal naming the key", body, err)
+		}
+	}
+	// A quoted or a list value is refused by the file's own type check,
+	// which names the key and its line.
+	for _, body := range []string{"check_max_parallel: \"2\"\n", "check_max_parallel: [2]\n"} {
+		_, err := e.eng.ImportProjectConfig(e.ctx, envRepo, cfgFile(body), true)
+		if !errors.Is(err, ErrInvalidSetting) || !strings.Contains(err.Error(), "check_max_parallel (line 3) must be an integer") {
+			t.Errorf("%q: err = %v, want the integer refusal naming the key and the line", body, err)
+		}
+	}
+	if after := e.str("SELECT settings || '|' || settings_prov FROM projects WHERE id = ?", e.project); after != before {
+		t.Errorf("a refused import changed the store: %s -> %s", before, after)
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Blackfire-AI/brigada/internal/engine"
 )
 
 // repo1 and repo2 are the fixture projects' URLs.
@@ -171,6 +173,70 @@ func TestAttachRoutes(t *testing.T) {
 	code, _, data = e.do(http.MethodPost, "/v1/events", "alice", "", attachBody(map[string]any{"wait_seconds": 0}))
 	if code != http.StatusForbidden {
 		t.Errorf("events as the client = %d %s, want 403", code, data)
+	}
+}
+
+// TestReleaseUnstartedAttach: an attach rejected before its CLI ever ran
+// releases with unstarted=true: the events its opening prompt took go
+// back with no attempt counted, no live hold or token is left, the
+// session's row stays as it was and the wake is evaluated again. A body
+// without the field keeps consuming the rows and writing the session id.
+func TestReleaseUnstartedAttach(t *testing.T) {
+	e := newEnv(t)
+	e.parkNeedsHelp("which file?")
+	if err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO sessions (key, harness_session_id, state, created_at)
+			VALUES ('foreman:1', 'before-chat', 'active', '2026-01-01T00:00:00Z')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, data := e.attachAs("alice", repo1, true)
+	if code != http.StatusOK {
+		t.Fatalf("attach = %d %s, want 200", code, data)
+	}
+	res := decode[attachResponse](t, data)
+	if res.SessionID != "before-chat" || !strings.Contains(res.Prompt, "which file?") {
+		t.Fatalf("attach = %+v, want the prior session and the pending event", res)
+	}
+	if got := e.count(t, fmt.Sprintf("SELECT COUNT(*) FROM foreman_inbox WHERE hold_id = %d AND state = 'delivered'", res.HoldID)); got != 1 {
+		t.Fatalf("rows delivered to the hold = %d, want 1", got)
+	}
+
+	code, _, data = e.do(http.MethodPost, "/v1/foreman/release", "alice", "",
+		attachBody(map[string]any{"hold_id": res.HoldID, "session_id": "never-ran", "unstarted": true}))
+	if code != http.StatusOK || decode[answerBody](t, data).Answer != "ok" {
+		t.Fatalf("unstarted release = %d %s, want ok", code, data)
+	}
+	if got := e.count(t, fmt.Sprintf("SELECT COUNT(*) FROM attach_holds WHERE state = 'live'")); got != 0 {
+		t.Errorf("live holds after the unstarted release = %d, want 0", got)
+	}
+	if got := e.count(t, fmt.Sprintf("SELECT COUNT(*) FROM hold_tokens WHERE hold_id = %d", res.HoldID)); got != 0 {
+		t.Errorf("hold tokens left = %d, want 0", got)
+	}
+	if got := e.count(t, "SELECT COUNT(*) FROM sessions WHERE key = 'foreman:1' AND harness_session_id = 'before-chat'"); got != 1 {
+		t.Error("the unstarted release moved the foreman's session row")
+	}
+	if got := e.count(t, "SELECT COUNT(*) FROM foreman_inbox WHERE state = 'consumed' OR attempts != 0"); got != 0 {
+		t.Errorf("rows consumed or charged an attempt by the unstarted release = %d, want 0", got)
+	}
+	if got := e.count(t, "SELECT COUNT(*) FROM foreman_inbox WHERE hold_id IS NULL AND state = 'delivered'"); got != 1 {
+		t.Errorf("rows handed to the re-evaluated wake = %d, want 1", got)
+	}
+
+	// A normal release (no field) still consumes what the hold took.
+	code, data = e.attachAs("alice", repo1, true)
+	if code != http.StatusOK {
+		t.Fatalf("second attach = %d %s, want 200", code, data)
+	}
+	res = decode[attachResponse](t, data)
+	code, _, data = e.do(http.MethodPost, "/v1/foreman/release", "alice", "",
+		attachBody(map[string]any{"hold_id": res.HoldID, "session_id": "ran-chat"}))
+	if code != http.StatusOK || decode[answerBody](t, data).Answer != "ok" {
+		t.Fatalf("normal release = %d %s, want ok", code, data)
+	}
+	if got := e.count(t, "SELECT COUNT(*) FROM sessions WHERE key = 'foreman:1' AND harness_session_id = 'ran-chat'"); got != 1 {
+		t.Error("the normal release did not write the session id back")
 	}
 }
 
@@ -429,5 +495,41 @@ func TestEventsLongPollTimesOutEmpty(t *testing.T) {
 	events := decode[eventsResponse](t, data).Events
 	if events == nil || len(events) != 0 {
 		t.Errorf("the events = %v, want an empty (non-null) list", events)
+	}
+}
+
+// TestEventsFirstAskSweeps pins the events poll's first ask (§12.2): it
+// sweeps before it reads, so an events call that does not wait, as the
+// tool's default does, still keeps the store honest — here, a lapsed
+// lease is requeued by it.
+func TestEventsFirstAskSweeps(t *testing.T) {
+	e := newEnvTokensConfig(t, tokenFileBody, func(c *engine.Config) { c.LeaseTTL = time.Second })
+	code, data := e.attachAs("root", repo1, false)
+	if code != http.StatusOK {
+		t.Fatalf("attach = %d %s, want 200", code, data)
+	}
+	secret := decode[attachResponse](t, data).ForemanToken
+	e.register("r1")
+	job := e.submitWork()
+	if _, data := e.lease("r1", 0); !strings.Contains(string(data), fmt.Sprintf(`"job_id":%d`, job)) {
+		t.Fatalf("lease = %s, want job %d", data, job)
+	}
+	// Past the 1 s lease, well inside the hold's token and the
+	// suspension gap.
+	e.clock.Advance(2 * time.Second)
+
+	code, _, data, err := e.call(http.MethodPost, "/v1/events", "Bearer "+secret, "",
+		attachBody(map[string]any{"wait_seconds": 0}))
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("events = %d %s (%v), want 200", code, data, err)
+	}
+	var status string
+	if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+		return tx.QueryRow("SELECT status FROM jobs WHERE id = ?", job).Scan(&status)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if status != "queued" {
+		t.Errorf("job %d status after the events call = %q, want queued: the first ask did not sweep", job, status)
 	}
 }

@@ -3,6 +3,7 @@ package codex
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
 // No test in this package runs the codex binary: Command is only ever
@@ -22,7 +24,7 @@ import (
 func stubCLI(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte("#!/bin/sh\nexit 111\n"), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(dir, "codex"), []byte("#!/bin/sh\nexit 111\n")); err != nil {
 		t.Fatalf("write the CLI stub: %v", err)
 	}
 	t.Setenv("PATH", dir)
@@ -241,25 +243,38 @@ func TestCommandMCPConfigRejectsInvalidServers(t *testing.T) {
 	}
 }
 
+// TestCommandEnvIsTheRunnersMinusBrigada: the headless command's
+// environment is the runner's ambient set minus everything
+// brigada-prefixed, and the CODEX_HOME it runs with names the
+// brigada-owned directory, never the user's home: the ambient value
+// names the user's home, which the links point into, and is dropped.
+// CODEX_HOME is set to a directory of the test's own, so the ambient
+// value, set or unset, decides nothing.
 func TestCommandEnvIsTheRunnersMinusBrigada(t *testing.T) {
 	stubCLI(t)
-	t.Setenv("BRIGADA_RUNNER_TOKEN", "secret")
-	t.Setenv("CODEX_HOME", "/home/x/.codex")
+	t.Setenv("BRIGADA_RUNNER_TOKEN", "a-token-of-the-test-s-own")
+	user := t.TempDir()
+	t.Setenv("CODEX_HOME", user)
+	brigada := brigadaHome(t)
 	cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p"}, t.TempDir(), "")
 	if err != nil {
 		t.Fatalf("Command: %v", err)
 	}
-	var kept bool
+	var homes []string
 	for _, kv := range cmd.Env {
+		name, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(kv, "BRIGADA_") {
-			t.Errorf("env carries %q", kv)
+			t.Errorf("env carries the brigada variable %s", name)
 		}
-		if kv == "CODEX_HOME=/home/x/.codex" {
-			kept = true
+		if v, ok := strings.CutPrefix(kv, "CODEX_HOME="); ok {
+			homes = append(homes, v)
 		}
 	}
-	if !kept {
-		t.Error("env lost the CLI's own variables")
+	if len(homes) != 1 {
+		t.Fatalf("CODEX_HOME entries = %q, want exactly one", homes)
+	}
+	if homes[0] != brigada {
+		t.Errorf("CODEX_HOME = %q, want the brigada-owned directory %q, never the user's home %q", homes[0], brigada, user)
 	}
 }
 
@@ -432,11 +447,11 @@ func TestToolTextIsBounded(t *testing.T) {
 func TestErrorItemAndPlainFailure(t *testing.T) {
 	a := &Adapter{}
 	ev, ok := a.ParseEvent([]byte(`{"type":"item.completed","item":{"id":"i","type":"error","message":"rate limit exceeded"}}`))
-	if !ok || ev.Kind != adapter.EvError || ev.ErrorKind != adapter.ErrLimit {
-		t.Errorf("error item = %+v, %v; want a limit error", ev, ok)
+	if !ok || ev.Kind != adapter.EvWarning || ev.ErrorKind != "" {
+		t.Errorf("error item = %+v, %v; want a warning", ev, ok)
 	}
 	ev, ok = a.ParseEvent([]byte(`{"type":"error","message":"something odd"}`))
-	if !ok || ev.ErrorKind != adapter.ErrOther {
+	if !ok || ev.Kind != adapter.EvError || ev.ErrorKind != adapter.ErrOther {
 		t.Errorf("unsorted error = %+v, %v; want kind other", ev, ok)
 	}
 }
@@ -679,18 +694,27 @@ func TestAttachReadingCheckoutIsReadOnly(t *testing.T) {
 }
 
 // TestNoticeAndFinalMarks: the adapter is stateless, so it marks what
-// the runner's per-job turn decides on — the error event and item carry
-// Notice, turn.failed carries Final, stderr JSON errors carry neither —
-// and StartsTurn spots turn.started.
+// the runner's per-job turn decides on — a non-note error event before
+// turn.started carries Notice, a Reconnecting... n/m note and any error
+// item are warnings wherever they arrive, turn.failed carries Final,
+// stderr JSON errors carry neither — and StartsTurn spots turn.started.
 func TestNoticeAndFinalMarks(t *testing.T) {
 	a := &Adapter{}
+	for _, line := range []string{
+		`{"type":"error","message":"Model metadata not found"}`,
+	} {
+		ev, ok := a.ParseEvent([]byte(line))
+		if !ok || ev.Kind != adapter.EvError || !ev.Notice || ev.Final {
+			t.Errorf("ParseEvent(%s) = %+v, %v; want a Notice error", line, ev, ok)
+		}
+	}
 	for _, line := range []string{
 		`{"type":"error","message":"Reconnecting... 1/5"}`,
 		`{"type":"item.completed","item":{"type":"error","message":"Model metadata not found"}}`,
 	} {
 		ev, ok := a.ParseEvent([]byte(line))
-		if !ok || ev.Kind != adapter.EvError || !ev.Notice || ev.Final {
-			t.Errorf("ParseEvent(%s) = %+v, %v; want a Notice error", line, ev, ok)
+		if !ok || ev.Kind != adapter.EvWarning || ev.Notice || ev.Final {
+			t.Errorf("ParseEvent(%s) = %+v, %v; want a warning", line, ev, ok)
 		}
 	}
 	ev, ok := a.ParseEvent([]byte(`{"type":"turn.failed","error":{"message":"boom"}}`))
@@ -706,22 +730,83 @@ func TestNoticeAndFinalMarks(t *testing.T) {
 	}
 }
 
+// TestRetryNoteMarks: every Reconnecting... n/m note on stdout is a
+// warning whatever its detail says, while a lookalike prefix and a JSON
+// error on stderr stay errors.
+func TestRetryNoteMarks(t *testing.T) {
+	a := &Adapter{}
+	for _, note := range []string{
+		"Reconnecting... 1/5",
+		"Reconnecting... 2/5 (stream disconnected before completion)",
+		"Reconnecting... 3/5 (You've hit your usage limit. Try again later.)",
+		"Reconnecting... 4/5 (not logged in)",
+	} {
+		data, _ := json.Marshal(map[string]string{"type": "error", "message": note})
+		ev, ok := a.ParseEvent(data)
+		if !ok || ev.Kind != adapter.EvWarning || ev.ErrorKind != "" || ev.Notice || ev.Final {
+			t.Errorf("ParseEvent(%s) = %+v, %v; want a plain warning", note, ev, ok)
+		}
+	}
+	item, _ := json.Marshal(map[string]any{
+		"type": "item.completed",
+		"item": map[string]string{"type": "error", "message": "Reconnecting... 5/5 (request timed out)"},
+	})
+	if ev, ok := a.ParseEvent(item); !ok || ev.Kind != adapter.EvWarning {
+		t.Errorf("ParseEvent(item) = %+v, %v; want a warning", ev, ok)
+	}
+	for _, text := range []string{
+		"Reconnecting",
+		"Reconnecting...",
+		"Reconnecting... waiting for network",
+		"Reconnecting... a/b",
+		"Reconnecting... 1/5x",
+		"Reconnecting... /5",
+		"Reconnecting... 1/",
+	} {
+		data, _ := json.Marshal(map[string]string{"type": "error", "message": text})
+		if ev, ok := a.ParseEvent(data); !ok || ev.Kind != adapter.EvError || !ev.Notice {
+			t.Errorf("ParseEvent(%q) = %+v, %v; want a Notice error", text, ev, ok)
+		}
+	}
+	if ev, ok := a.ParseErrEvent([]byte(`{"type":"error","message":"Reconnecting... 1/5"}`)); !ok || ev.Kind != adapter.EvError || ev.Notice {
+		t.Errorf("stderr retry note = %+v, %v; want an error", ev, ok)
+	}
+}
+
 // TestPreTurnFixtures: the streams parse to the marks the runner needs.
 func TestPreTurnFixtures(t *testing.T) {
 	failed := parseFixture(t, "preturn-error-failed.jsonl")
-	var notices, finals int
+	var warnings, finals int
 	for _, ev := range failed {
-		if ev.Kind == adapter.EvError && ev.Notice {
-			notices++
+		if ev.Kind == adapter.EvWarning {
+			warnings++
 		}
 		if ev.Kind == adapter.EvError && ev.Final && ev.ErrorKind == adapter.ErrLimit && strings.Contains(ev.Text, "usage limit") {
 			finals++
 		}
 	}
-	if notices != 1 || finals != 1 {
-		t.Errorf("failed stream: %d notices, %d finals; want 1 and 1 (%+v)", notices, finals, failed)
+	if warnings != 1 || finals != 1 {
+		t.Errorf("failed stream: %d warnings, %d finals; want 1 and 1 (%+v)", warnings, finals, failed)
 	}
-	if !slices.ContainsFunc(parseFixture(t, "preturn-error-ok.jsonl"), func(e adapter.Event) bool { return e.Notice }) {
-		t.Error("ok stream: no Notice error")
+	if !slices.ContainsFunc(parseFixture(t, "preturn-error-ok.jsonl"), func(e adapter.Event) bool { return e.Kind == adapter.EvWarning }) {
+		t.Error("ok stream: no warning for the retry note")
+	}
+}
+
+// TestCommandMCPConfigCoordinatorFlag: the adapter copies the bridge's
+// MCPConfig args — here carrying `--coordinator` — verbatim into the
+// command.
+func TestCommandMCPConfigCoordinatorFlag(t *testing.T) {
+	stubCLI(t)
+	config := filepath.Join(t.TempDir(), "mcp.json")
+	if err := os.WriteFile(config, []byte(`{"mcpServers":{"brigada":{"command":"/bin/brigada","args":["mcp","--socket","/tmp/sock","--coordinator"],"env":{"BRIGADA_TOKEN":"secret"}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p", MCPConfig: config, Model: "gpt-5"}, t.TempDir(), "")
+	if err != nil {
+		t.Fatalf("Command: %v", err)
+	}
+	if args := strings.Join(cmd.Args[1:], " "); !strings.Contains(args, `mcp_servers.brigada.args=["mcp","--socket","/tmp/sock","--coordinator"]`) {
+		t.Errorf("args = %q; want the bridge's args as the config has them", args)
 	}
 }

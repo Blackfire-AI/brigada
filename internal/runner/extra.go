@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/Blackfire-AI/brigada/internal/api"
@@ -100,6 +101,17 @@ func (r *jobRun) extraDirs() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.extraReadDirs
+}
+
+// readDirs is every read dir the worker is granted: the extra
+// checkouts, then the session turn's own (turnReadDirs); nil when there
+// are none.
+func (r *jobRun) readDirs() []string {
+	extra := r.extraDirs()
+	if len(r.turnReadDirs) == 0 {
+		return extra
+	}
+	return append(slices.Clone(extra), r.turnReadDirs...)
 }
 
 // extraPromptOf is the fixed paragraph naming the checkouts, appended to

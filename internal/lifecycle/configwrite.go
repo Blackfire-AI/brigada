@@ -29,6 +29,11 @@ func CheckConfigWritePath(path string) error {
 // SetConfigValues updates only the supplied keys, preserving other lines,
 // comments and blanks. Missing keys share one init comment. Writes are atomic;
 // new files are private, while existing files retain their permissions.
+//
+// Its one caller outside tests is brigada init, which refuses the config
+// file the job guard's second mark names (guardConfigWrite in
+// cmd/brigada) before it asks or writes anything. A new caller has to add
+// that check.
 func SetConfigValues(path string, values map[string]string) (bool, error) {
 	if err := CheckConfigWritePath(path); err != nil {
 		return false, err

@@ -34,13 +34,18 @@ const (
 )
 
 // ReviewBranchResult is what ReviewBranch did: the review job created —
-// or the live one a repeat coalesced behind — and who it excludes and
-// why.
+// or the live one a repeat coalesced behind — the branch it diffs
+// against, and who it excludes and why.
 type ReviewBranchResult struct {
 	Answer    Answer `json:"answer"`
 	ProjectID int64  `json:"project_id"`
 	JobID     int64  `json:"job_id"`
 	Run       int    `json:"run,omitempty"`
+	// BaseRef is the branch the review diffs the reviewed branch
+	// against: the project's effective land target (§6.3) — land_target,
+	// else its default branch — named for a created review and a live
+	// one alike.
+	BaseRef string `json:"base_ref"`
 	// Family is the author's family the reviewer must differ from; empty
 	// when it could not be told and the default reviewer was taken.
 	Family string `json:"family,omitempty"`
@@ -65,7 +70,11 @@ type ReviewBranchResult struct {
 // today. Among the agents that qualify — and, as for any review, the
 // lease picks among them by the dispatcher's ranking — no such agent is
 // ErrNoReviewer. The project is the one with repoURL, or the engine's
-// only one.
+// only one. Work is cut from the project's effective land target (§6.3),
+// so that is the review's base everywhere a base is used — the trailer
+// read, the prompt, the grant and the answer — never the default branch
+// alone: a target ahead of it holds landed commits whose trailers name
+// authors of their own.
 func (e *Engine) ReviewBranch(ctx context.Context, repoURL, branch string) (ReviewBranchResult, error) {
 	branch = strings.TrimSpace(branch)
 	if branch == "" {
@@ -86,6 +95,11 @@ func (e *Engine) ReviewBranch(ctx context.Context, repoURL, branch string) (Revi
 		if err := tx.QueryRow("SELECT COALESCE(NULLIF(transport_url, ''), repo_url), default_branch FROM projects WHERE id = ?", project).
 			Scan(&in.repo, &in.base); err != nil {
 			return fmt.Errorf("read project %d: %w", project, err)
+		}
+		// The diff's base is the effective land target: the commits the
+		// branch holds beyond it are its own work alone.
+		if in.base, err = effectiveLandTargetTx(tx, project, in.base); err != nil {
+			return err
 		}
 		// The job record is the family's first witness (§7): the agent
 		// of the branch's newest work job.
@@ -110,7 +124,7 @@ func (e *Engine) ReviewBranch(ctx context.Context, repoURL, branch string) (Revi
 		if text, terr := read(ctx, in.repo, in.base, branch); terr == nil {
 			trailers = text
 		} else if e.cfg.Warnf != nil {
-			e.cfg.Warnf("read the Co-Authored-By trailers of %s: %v", branch, terr)
+			e.cfg.Warnf("read the Co-Authored-By trailers of %s beyond %s: %v", branch, in.base, terr)
 		}
 	}
 	var res ReviewBranchResult
@@ -224,7 +238,8 @@ func (e *Engine) ReviewBranch(ctx context.Context, repoURL, branch string) (Revi
 		if err != nil {
 			return fmt.Errorf("submit the review of %s: %w", branch, err)
 		}
-		res = ReviewBranchResult{Answer: sr.Answer, ProjectID: in.project, JobID: sr.JobID, Run: sr.Run, Family: family, Source: source}
+		res = ReviewBranchResult{Answer: sr.Answer, ProjectID: in.project, JobID: sr.JobID, Run: sr.Run, BaseRef: in.base,
+			Family: family, Source: source}
 		return nil
 	})
 	return res, err
@@ -307,8 +322,9 @@ func reviewGit(ctx context.Context, dir string, args ...string) (string, error) 
 // and its branch — saying what came of it. There is no task to move: a
 // changes verdict starts no fix round, and a review with no usable
 // verdict is not retried — it records a reliability failure like any
-// unusable review; the event says so and the person asking runs the
-// review again.
+// unusable review, unless the reviewer could not run or its CLI could not
+// take the prompt for its size; the event says so and the person asking
+// runs the review again.
 func (e *Engine) standaloneReviewCompletedTx(tx *sql.Tx, job *jobRow, c Completion, now time.Time) error {
 	var v verdictBlock
 	haveVerdict := c.Error == "" && json.Unmarshal([]byte(c.Result), &v) == nil &&
@@ -326,7 +342,7 @@ func (e *Engine) standaloneReviewCompletedTx(tx *sql.Tx, job *jobRow, c Completi
 		}
 		p.Status, p.Findings = verdictChanges, boundNote(v.Findings)
 	default:
-		if !reviewerUnavailable(c) {
+		if reviewFailureCharged(c) {
 			if err := recordReviewFailureTx(tx, job, now); err != nil {
 				return err
 			}

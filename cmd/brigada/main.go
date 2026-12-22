@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/Blackfire-AI/brigada"
 	"github.com/Blackfire-AI/brigada/internal/adapter/claude"
 	"github.com/Blackfire-AI/brigada/internal/logo"
 	"github.com/Blackfire-AI/brigada/internal/version"
@@ -111,6 +112,14 @@ Commands:
 	push approve [--repo URL]
 	                Release the push gate and queue the waiting landings'
 	                pushes.
+	release request [--issue N]... <sha>
+	                Ask for a release of the land target at <sha> to the
+	                default branch (--repo URL; experimental).
+	release approve <id>
+	                Approve a held release, whose push is then queued
+	                (experimental).
+	release reject <id>
+	                Reject a held release, which settles it (experimental).
 	logs <job-id>   Show what a job's worker did: the transcript as
 	                readable lines (--check, --tail N, --follow, --task N).
 	stats           Show attempts, successes, rate and confidence per
@@ -152,6 +161,8 @@ Commands:
 	                plan files; the engine must be stopped.
 	hold yield|confirm
 	                Kept for old hooks; does nothing, exits 0.
+	licenses        Print the licence files this binary ships (LICENSE,
+	                NOTICE, THIRD_PARTY_NOTICES.md) and exit.
 	version         Print the brigada version and exit.
 	help [command [subcommand]]
 	                Print top-level or command usage and exit.
@@ -216,7 +227,9 @@ var commands = map[string]command{
 	"diff":         {name: "diff", run: runDiff},
 	"land":         {name: "land", run: runLand},
 	"push":         {name: "push", run: runPush, subcommands: pushCommands},
+	"release":      {name: "release", run: runRelease, subcommands: releaseCommands},
 	"logs":         {name: "logs", run: runLogs},
+	"licenses":     {name: "licenses", run: runLicenses},
 	"version":      {name: "version", run: runVersion},
 }
 
@@ -272,6 +285,27 @@ func runVersion(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 	printBanner(stdout)
 	fmt.Fprintf(stdout, "brigada %s\n", version.String())
+	return 0
+}
+
+func runLicenses(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("licenses", "brigada licenses", "Print the licence files this binary ships (LICENSE, NOTICE, THIRD_PARTY_NOTICES.md), each under a === name === header, and exit.")
+	stderr = commandStderr(stderr, fs.Name())
+	common := addCommon(fs)
+	if code, stop := common.parse(stdout, stderr, args); stop {
+		return code
+	}
+	if len(fs.Args()) != 0 {
+		return usagef(stderr, "licenses takes no positional arguments")
+	}
+	for _, f := range []struct{ name, text string }{
+		{"LICENSE", brigada.License},
+		{"NOTICE", brigada.Notice},
+		{"THIRD_PARTY_NOTICES.md", brigada.ThirdPartyNotices},
+	} {
+		fmt.Fprintf(stdout, "=== %s ===\n", f.name)
+		fmt.Fprint(stdout, f.text)
+	}
 	return 0
 }
 

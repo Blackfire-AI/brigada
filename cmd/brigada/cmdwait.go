@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/engine"
+	"github.com/Blackfire-AI/brigada/internal/history"
 	"github.com/Blackfire-AI/brigada/internal/lifecycle"
 )
 
@@ -35,6 +37,7 @@ const (
 	waitPlanFinished         = "plan_finished"
 	waitTaskFinished         = "task_finished"
 	waitTaskNeedsHelp        = "task_needs_help"
+	waitWaitOver             = "wait_over"
 	waitReport               = "report"
 	waitNeedsYou             = "needs_you"
 	waitRunnerDown           = "runner_down"
@@ -48,7 +51,7 @@ const (
 var waitCategories = map[string][]string{
 	"approval":  {waitPlanAwaitingApproval},
 	"plan":      {waitPlanFinished},
-	"task":      {waitTaskFinished, waitTaskNeedsHelp},
+	"task":      {waitTaskFinished, waitTaskNeedsHelp, waitWaitOver},
 	"report":    {waitReport},
 	"needs_you": {waitNeedsYou},
 	"runner":    {waitRunnerDown},
@@ -70,7 +73,7 @@ var (
 const reportHeadLines = 8
 
 // waitEvent is one thing that happened, as `brigada wait` prints it: the
-// documented schema (docs/GUIDE.md, "Watching from a script or an agent").
+// documented schema (docs/guide/04-while-work-runs.md, "Watching from a script or an agent").
 // Fields that do not apply to the event are left out.
 type waitEvent struct {
 	Event   string `json:"event"`
@@ -84,7 +87,13 @@ type waitEvent struct {
 	Title   string `json:"title,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 	Agent   string `json:"agent,omitempty"`
+	Release int64  `json:"release,omitempty"`
 	Until   string `json:"until,omitempty"`
+	// WaitsOn and Ended are a wait_over's (§6.1): the task the parked
+	// one (Task) waited for, and how it ended — landed, cancelled,
+	// failed or retired.
+	WaitsOn int64  `json:"waits_on,omitempty"`
+	Ended   string `json:"ended,omitempty"`
 	// Head is a report's first lines; Truncated says the report goes on,
 	// and Command is how to print the whole.
 	Head      string `json:"head,omitempty"`
@@ -115,7 +124,13 @@ type waitState struct {
 	Needs   []string           `json:"n,omitempty"` // kind:id:state of the needs-you entries
 	Report  int64              `json:"r,omitempty"` // the newest report's event id
 	Cooling []string           `json:"c,omitempty"` // agents cooling with a job held on them
-	Runner  string             `json:"u,omitempty"` // "up", "down" or "" (unknown)
+	// CoolingTasks names, beside each agent in Cooling, the ids of the
+	// tasks whose jobs it holds — every scope's, so a cursor one scope
+	// wrote serves another. A cursor without it is an older one: the
+	// agent names alone are kept, and it is read.
+	CoolingTasks map[string][]int64 `json:"ct,omitempty"`
+	Runner       string             `json:"u,omitempty"` // "up", "down" or "" (unknown)
+	Waits        []int64            `json:"w,omitempty"` // the wait_over event ids of standing links
 }
 
 func encodeCursor(s waitState) string {
@@ -141,21 +156,28 @@ type waitView struct {
 	tasks    map[int64]engine.StatusTask
 	taskPlan map[int64]int64
 	needs    map[string]engine.NeedsYouItem
-	cooling  map[string]engine.HeldJob
+	cooling  map[string][]engine.HeldJob
 	report   int64
 	runner   string
+	// waitOvers are the parked tasks whose standing link's wait_over is
+	// appended (§6.1), by that event's id.
+	waitOvers map[int64]engine.StatusTask
 }
 
 func newWaitView(st api.Status, runner string) waitView {
 	v := waitView{
 		plans: map[int64]engine.StatusPlan{}, tasks: map[int64]engine.StatusTask{}, taskPlan: map[int64]int64{},
-		needs: map[string]engine.NeedsYouItem{}, cooling: map[string]engine.HeldJob{}, runner: runner,
+		needs: map[string]engine.NeedsYouItem{}, cooling: map[string][]engine.HeldJob{}, runner: runner,
+		waitOvers: map[int64]engine.StatusTask{},
 	}
 	for _, p := range st.Plans {
 		v.plans[p.ID] = p
 		for _, t := range p.Tasks {
 			v.tasks[t.ID] = t
 			v.taskPlan[t.ID] = p.ID
+			if t.WaitOver != nil {
+				v.waitOvers[t.WaitOver.Event] = t
+			}
 		}
 	}
 	for _, it := range st.NeedsYou {
@@ -163,9 +185,10 @@ func newWaitView(st api.Status, runner string) waitView {
 	}
 	for _, h := range st.Held {
 		if h.Layer == "cooling" && h.Agent != "" {
-			if _, ok := v.cooling[h.Agent]; !ok {
-				v.cooling[h.Agent] = h
-			}
+			// Every held job is kept: a scoped wait picks the in-scope
+			// one instead of dropping the agent because the first held
+			// job belongs to another plan or has no task.
+			v.cooling[h.Agent] = append(v.cooling[h.Agent], h)
 		}
 	}
 	if st.Report != nil {
@@ -196,10 +219,24 @@ func (v waitView) state() waitState {
 		s.Needs = append(s.Needs, k)
 	}
 	slices.Sort(s.Needs)
-	for a := range v.cooling {
+	for a, held := range v.cooling {
 		s.Cooling = append(s.Cooling, a)
+		var ids []int64
+		for _, h := range held {
+			if h.TaskID != 0 {
+				ids = append(ids, h.TaskID)
+			}
+		}
+		if len(ids) > 0 {
+			if s.CoolingTasks == nil {
+				s.CoolingTasks = map[string][]int64{}
+			}
+			slices.Sort(ids)
+			s.CoolingTasks[a] = ids
+		}
 	}
 	slices.Sort(s.Cooling)
+	s.Waits = sortedKeys(v.waitOvers)
 	return s
 }
 
@@ -312,8 +349,25 @@ func diffWait(seen waitState, v waitView, reports []engine.StatusReport, sc wait
 				ev.Project = it.ID
 			case "agent":
 				ev.Agent = it.Title
+			case "release":
+				ev.Release = it.ID
 			}
 			out = append(out, ev)
+		}
+	}
+	// A parked task's blocker ended (§6.1): one event per wait_over,
+	// in scope when the parked task or the one it waited for is.
+	if sc.wants(waitWaitOver) {
+		for _, ev := range sortedKeys(v.waitOvers) {
+			t := v.waitOvers[ev]
+			if slices.Contains(seen.Waits, ev) ||
+				(!sc.taskInScope(t.ID, v.taskPlan[t.ID]) && !sc.taskInScope(t.WaitsOn, v.taskPlan[t.WaitsOn])) {
+				continue
+			}
+			out = append(out, waitEvent{Event: waitWaitOver, Task: t.ID, Plan: v.taskPlan[t.ID], State: t.State, Title: t.Title,
+				WaitsOn: t.WaitsOn, Ended: t.WaitOver.Ended,
+				Reason:  history.WaitOverText(t.ID, t.WaitsOn, t.WaitOver.Ended),
+				Command: fmt.Sprintf("brigada history --task %d", t.ID)})
 		}
 	}
 	for _, id := range sortedKeys(v.tasks) {
@@ -354,16 +408,56 @@ func diffWait(seen waitState, v waitView, reports []engine.StatusReport, sc wait
 			agents = append(agents, a)
 		}
 		slices.Sort(agents)
+		scoped := sc.plan != 0 || sc.task != 0
 		for _, a := range agents {
-			h := v.cooling[a]
-			if seenCool[a] || (h.TaskID != 0 && !sc.taskInScope(h.TaskID, v.taskPlan[h.TaskID])) || (h.TaskID == 0 && (sc.plan != 0 || sc.task != 0)) {
-				continue
+			var h engine.HeldJob
+			if !scoped {
+				// No scope: one event per agent, the first held job kept.
+				if seenCool[a] {
+					continue
+				}
+				h = v.cooling[a][0]
+			} else {
+				// Scoped: one event per agent naming the in-scope held job
+				// with the lowest id, when a task in scope waits for the
+				// agent and none in scope did when the cursor was written.
+				// A held job without a task — a foreman turn, a plan
+				// review — names no plan, so it gives no event here.
+				inScope := make([]engine.HeldJob, 0, len(v.cooling[a]))
+				for _, x := range v.cooling[a] {
+					if x.TaskID != 0 && sc.taskInScope(x.TaskID, v.taskPlan[x.TaskID]) {
+						inScope = append(inScope, x)
+					}
+				}
+				slices.SortFunc(inScope, func(x, y engine.HeldJob) int { return cmp.Compare(x.ID, y.ID) })
+				if len(inScope) == 0 || !coolingNews(seen, a, inScope) {
+					continue
+				}
+				h = inScope[0]
 			}
 			out = append(out, waitEvent{Event: waitCooling, Agent: a, Task: h.TaskID, Plan: v.taskPlan[h.TaskID], Job: h.ID, Until: h.Until,
 				Reason: "a queued job waits for this cooling agent"})
 		}
 	}
 	return out
+}
+
+// coolingNews says whether a scoped cooling event is new: some task in
+// scope waiting for the agent now was not when the cursor was written.
+// A cursor written before the task ids were kept names the agent without
+// them; the waiting work is then reported once more, a repeat being
+// harmless where a missed event is the bug.
+func coolingNews(seen waitState, agent string, inScope []engine.HeldJob) bool {
+	have := map[int64]bool{}
+	for _, id := range seen.CoolingTasks[agent] {
+		have[id] = true
+	}
+	for _, h := range inScope {
+		if !have[h.TaskID] {
+			return true
+		}
+	}
+	return false
 }
 
 func sortedKeys[V any](m map[int64]V) []int64 {
@@ -444,6 +538,12 @@ func (l waitLoop) run(ctx context.Context) (waitOutput, int, error) {
 		if err != nil {
 			return failed(err)
 		}
+		// Without a cursor, the report the first read saw is the
+		// baseline's: what a later read returns after it is news.
+		var baseReport int64
+		if first && l.seen == nil && st.Report != nil {
+			baseReport = st.Report.EventID
+		}
 		known := &seen
 		if first {
 			known = l.seen
@@ -453,17 +553,14 @@ func (l waitLoop) run(ctx context.Context) (waitOutput, int, error) {
 			// watched plan or task that left it finished out of sight, so
 			// this one poll reads every plan.
 			since := seen.Report
-			if first && l.seen == nil && st.Report != nil {
-				since = st.Report.EventID
+			if first && l.seen == nil {
+				since = baseReport
 			}
 			full, err := l.reader.StatusSince(ctx, true, since)
 			if err != nil {
 				// Not the windowed view instead: the missing plan would
 				// leave the cursor unreported.
 				return failed(err)
-			}
-			if first && l.seen == nil {
-				full.Reports = nil
 			}
 			st = full
 			scopeRead = true
@@ -479,6 +576,8 @@ func (l waitLoop) run(ctx context.Context) (waitOutput, int, error) {
 				// queue, a stopped runner — and the scoped plan or task
 				// itself, which are reported at once.
 				seen = v.state()
+				// Not the view's report: a full read's may be newer.
+				seen.Report = baseReport
 				seen.Needs, seen.Runner = nil, ""
 				if l.scope.plan != 0 {
 					dropID(seen.Plans, l.scope.plan)
@@ -508,17 +607,25 @@ func (l waitLoop) run(ctx context.Context) (waitOutput, int, error) {
 }
 
 // advance is the seen state after a poll: the view, with the report id
-// moved past what the poll read. A read that came back full may have
-// left newer reports unread, so the id stops at the last one read and
-// the next poll or wait reads on from there.
+// moved past what the poll read. The status's report is read before the
+// reports are, so one that lands in between is only among the reports:
+// the id is never below the last of them. A read that came back full may
+// have left newer reports unread, so the id stops at the last one read
+// and the next poll or wait reads on from there.
 func advance(seen waitState, v waitView, reports []engine.StatusReport, sc waitScope) waitState {
 	s := v.state()
 	if v.runner == "" {
 		s.Runner = seen.Runner
 	}
 	s.Report = max(seen.Report, v.report)
-	if sc.wants(waitReport) && len(reports) >= engine.ReportsSinceLimit {
-		s.Report = reports[len(reports)-1].EventID
+	if n := len(reports); n > 0 {
+		// Oldest first: the last one read has the highest id.
+		last := reports[n-1].EventID
+		if sc.wants(waitReport) && n >= engine.ReportsSinceLimit {
+			s.Report = last
+		} else {
+			s.Report = max(s.Report, last)
+		}
 	}
 	return s
 }
@@ -649,7 +756,7 @@ func parseWaitFor(list string) (map[string]bool, error) {
 func runWait(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("wait",
 		"brigada wait [--plan ID] [--task ID] [--for LIST] [--cursor C] [--timeout D] [--interval D]",
-		"Wait until something needs the operator, then print one JSON line and exit 0: a plan awaiting approval or finished, a task finished or needing help, a new foreman report, a new needs-you entry, the runner stopped, a cooling agent holding work. Exit 3: the engine is not answering (it is never started); exit 4: --timeout passed.")
+		"Wait until something needs the operator, then print one JSON line and exit 0: a plan awaiting approval or finished, a task finished or needing help, a parked task's awaited task ended (wait_over), a new foreman report, a new needs-you entry, the runner stopped, a cooling agent holding work. Exit 3: the engine is not answering (it is never started); exit 4: --timeout passed.")
 	stderr = commandStderr(stderr, fs.Name())
 	common := addCommon(fs)
 	plan := fs.Int64("plan", 0, "report only this plan's events and its tasks' (a plan that does not exist yet is waited for)")

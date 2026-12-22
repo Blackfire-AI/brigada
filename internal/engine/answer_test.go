@@ -82,11 +82,13 @@ func TestAnswerResumesTheAuthorsSession(t *testing.T) {
 		t.Errorf("answer job require_agent = %d, want the author's %d", pin, e.agentOf(author))
 	}
 	// The prompt is the engine's own composition (§1.4, §5.3): the worker
-	// template, the spec, the answer verbatim in its own delimiters,
-	// introduced as the foreman's answer — and the worker's summary, which
-	// the result block also carried, is no input of it at all.
+	// template, the spec, the worker's question and the foreman's answer
+	// verbatim in their own delimiters, labeled as what each is — and the
+	// worker's summary, which the result block also carried, is no input of
+	// it at all.
 	if got, want := e.str("SELECT prompt FROM jobs WHERE id = ?", fix),
-		prompt.ComposeAnswerPrompt("the spec", "go test ./...", "Use the REST API over the Unix socket."); got != want {
+		prompt.ComposeAnswerPrompt("the spec", "go test ./...", "Use the REST API over the Unix socket.",
+			prompt.WithQuestion("which API should the client call?")); got != want {
 		t.Errorf("answer prompt = %q\nwant the composed\n%q", got, want)
 	}
 	if strings.Contains(e.str("SELECT prompt FROM jobs WHERE id = ?", fix), "I am stuck choosing") {
@@ -229,15 +231,15 @@ func TestAnswerRefusals(t *testing.T) {
 // back to ready with a task_restarted event, and the fresh attempt's
 // fix rounds counted from zero behind the restart (§6.1).
 func TestRestartTaskFreshAttempt(t *testing.T) {
-	// The agents serve the heavy tier the task asks: the floor never steps
-	// down to a lighter agent (issue #263).
+	// The author serves the heavy tier the task asks: the floor never steps
+	// down to a lighter agent (issue #263). The stranger joins that tier only
+	// after the park, so it does not supply the ladder's extra heavy attempt.
 	e := newEnvCfg(t, func(c *Config) {
-		c.Caps.Tier = map[string]string{"author/anthropic-1": "heavy", "stranger/meta-1": "heavy"}
+		c.Caps.Tier = map[string]string{"author/anthropic-1": "heavy"}
 	})
 	// Heavy tasks retain the park path; tier escalation has its own coverage.
 	e.exec("UPDATE tasks SET effective_tier = 'heavy', effective_effort = 'high' WHERE id = ?", e.task)
 	author := e.agented("author", "anthropic", "implement")
-	stranger := e.agented("stranger", "meta", "implement")
 
 	// Burn the fix rounds: two failed checks, two rounds, the third ask
 	// parks the task out of rounds (§7).
@@ -253,6 +255,8 @@ func TestRestartTaskFreshAttempt(t *testing.T) {
 	if n := e.int("SELECT COUNT(*) FROM jobs WHERE task_id = ? AND kind = 'fix' AND round <> ''", e.task); n != 2 {
 		t.Fatalf("spent fix rounds = %d, want the two the caps allowed", n)
 	}
+	e.eng.cfg.Caps.Tier["stranger/meta-1"] = "heavy"
+	stranger := e.agented("stranger", "meta", "implement")
 
 	note := "the last attempt failed because the frobnicator was off; avoid touching it"
 	res, err := e.eng.RestartTask(e.ctx, e.project, e.task, note)

@@ -55,6 +55,8 @@ type planTaskArg struct {
 	// two together refuses the whole call, naming the field.
 	Closes []int64 `json:"closes,omitempty"`
 	Refs   []int64 `json:"refs,omitempty"`
+	// CommitLines are the task's required commit lines (§6.1).
+	CommitLines []string `json:"commit_lines,omitempty"`
 	// Retro marks the task a retro (§14.1): the one task of a plan
 	// answering the open retro offer; default false.
 	Retro bool `json:"retro,omitempty"`
@@ -82,7 +84,8 @@ func extraRepos(in []extraRepoArg) []engine.ExtraRepo {
 
 // callPlanCreate runs the plan_create tool (§6.2, §12.2): the plan and
 // its tasks through /v1/plans, rendered as text naming the plan, its
-// tasks and their queued jobs (none for a task waiting on dependencies). The bridge mints the idempotency key per
+// tasks and their queued jobs (none for a task waiting on dependencies),
+// and ending with the plan's kept shape as JSON. The bridge mints the idempotency key per
 // logical call (§12.1) — the model never supplies it — so a repeated
 // call replays the first answer instead of planning twice.
 // canonical returns the call's arguments with their defaults applied
@@ -110,12 +113,15 @@ func callPlanCreate(ctx context.Context, c *api.Client, args json.RawMessage) (s
 	a = a.canonical()
 	p := api.PlanCreate{Title: a.Title, Tasks: make([]api.PlanTask, len(a.Tasks))}
 	for i, t := range a.Tasks {
-		p.Tasks[i] = api.PlanTask{Title: t.Title, Name: t.Name, Deps: t.Deps, Base: t.Base, Continue: t.Continue, Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: extraRepos(t.ExtraRepos), Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs, Retro: t.Retro}
+		p.Tasks[i] = api.PlanTask{Title: t.Title, Name: t.Name, Deps: t.Deps, Base: t.Base, Continue: t.Continue, Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: extraRepos(t.ExtraRepos), Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs, CommitLines: t.CommitLines, Retro: t.Retro}
 	}
 	res, err := c.CreatePlan(ctx, p, idemKey("plan_create", a))
 	if err != nil {
 		return "", err
 	}
+	// The kept shape (§6.2 "Plan shape") rides on every answer (§6.3
+	// "Summaries and invariants"), as the JSON the API sends it in.
+	shape := "\n" + summaryLine("shape", res.Shape)
 	if res.State == "pending_approval" {
 		// Over the approval limit (§6.3): nothing queued, and only the
 		// user's `brigada plan approve` starts it — the foreman has no
@@ -127,7 +133,7 @@ func callPlanCreate(ctx context.Context, c *api.Client, args json.RawMessage) (s
 				text += fmt.Sprintf("\ntask #%d %s%s", t.TaskID, t.Name, suffix)
 			}
 		}
-		return text, nil
+		return text + shape, nil
 	}
 	if res.State == "reviewing" {
 		// The plan review (§6.2): one plan_review job, no work
@@ -141,7 +147,7 @@ func callPlanCreate(ctx context.Context, c *api.Client, args json.RawMessage) (s
 				text += fmt.Sprintf("\ntask #%d %s%s", t.TaskID, t.Name, suffix)
 			}
 		}
-		return text, nil
+		return text + shape, nil
 	}
 	if len(res.Tasks) == 1 && taskTierEffort(a.Tasks[0].Tier, a.Tasks[0].Effort) != "" {
 		t := res.Tasks[0]
@@ -149,11 +155,11 @@ func callPlanCreate(ctx context.Context, c *api.Client, args json.RawMessage) (s
 		if t.Name != "" {
 			label += " " + t.Name
 		}
-		return fmt.Sprintf("plan %d %q: %s%s, work job %d %s", res.PlanID, a.Title, label, taskTierEffort(a.Tasks[0].Tier, a.Tasks[0].Effort), res.JobID, res.Answer), nil
+		return fmt.Sprintf("plan %d %q: %s%s, work job %d %s", res.PlanID, a.Title, label, taskTierEffort(a.Tasks[0].Tier, a.Tasks[0].Effort), res.JobID, res.Answer) + shape, nil
 	}
 	if len(res.Tasks) <= 1 {
 		return fmt.Sprintf("plan %d %q: task %d, work job %d %s",
-			res.PlanID, a.Title, res.TaskID, res.JobID, res.Answer), nil
+			res.PlanID, a.Title, res.TaskID, res.JobID, res.Answer) + shape, nil
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "plan %d %q: %d tasks", res.PlanID, a.Title, len(res.Tasks))
@@ -169,7 +175,22 @@ func callPlanCreate(ctx context.Context, c *api.Client, args json.RawMessage) (s
 			fmt.Fprintf(&b, "\n%s: work job %d", label, t.JobID)
 		}
 	}
-	return b.String(), nil
+	return b.String() + shape, nil
+}
+
+// summaryLine renders a planning tool's summary object (§6.3 "Summaries
+// and invariants") — a plan's kept shape, or an amendment's growth — as
+// one `name: ` line of JSON, the form the API sends it in, where an
+// unknown estimate is left out rather than zeroed: the bridge speaks
+// text alone, so the answer carries the object as its JSON.
+func summaryLine(name string, v any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		// Unreachable: a shape and a growth summary hold numbers and
+		// strings.
+		raw = []byte(fmt.Sprintf("%+v", v))
+	}
+	return name + ": " + string(raw)
 }
 
 // taskRef names a task of a plan — by name or by id — as the model writes
@@ -271,6 +292,8 @@ type planRespecArg struct {
 	// keeps each list, [] clears it. No omitempty: [] must survive.
 	Closes []int64 `json:"closes"`
 	Refs   []int64 `json:"refs"`
+	// CommitLines are the task's required commit lines (§6.1).
+	CommitLines []string `json:"commit_lines"`
 }
 
 type planAddArg struct {
@@ -299,6 +322,8 @@ type planAddArg struct {
 	// Closes and Refs as planTaskArg's.
 	Closes []int64 `json:"closes,omitempty"`
 	Refs   []int64 `json:"refs,omitempty"`
+	// CommitLines are the task's required commit lines (§6.1).
+	CommitLines []string `json:"commit_lines,omitempty"`
 }
 
 type planRetierArg struct {
@@ -323,8 +348,9 @@ type planRetargetArg struct {
 
 // callPlanAmend runs the plan_amend tool (§12.2): the amendment through
 // /v1/plans/{id}/amend, rendered as text naming what changed, what
-// started and the plan's state. The idempotency key is minted from the
-// arguments, as plan_create's is.
+// started and the plan's state, and ending with the kept shape the
+// amendment leaves and its growth summary as JSON. The idempotency key is
+// minted from the arguments, as plan_create's is.
 func callPlanAmend(ctx context.Context, c *api.Client, args json.RawMessage) (string, error) {
 	var a planAmendArgs
 	if len(args) > 0 {
@@ -348,7 +374,7 @@ func callPlanAmend(ctx context.Context, c *api.Client, args json.RawMessage) (st
 		am.Cancel = append(am.Cancel, api.PlanCancel{Task: string(c.Task), Reason: c.Reason})
 	}
 	for _, t := range a.Add {
-		am.Add = append(am.Add, api.PlanTask{Title: t.Title, Name: t.Name, Deps: refStrings(t.Deps), Base: string(t.Base), Continue: string(t.Continue), Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: extraRepos(t.ExtraRepos), Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs})
+		am.Add = append(am.Add, api.PlanTask{Title: t.Title, Name: t.Name, Deps: refStrings(t.Deps), Base: string(t.Base), Continue: string(t.Continue), Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: extraRepos(t.ExtraRepos), Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs, CommitLines: t.CommitLines})
 	}
 	for _, rt := range a.Retarget {
 		am.Retarget = append(am.Retarget, api.PlanRetarget{Task: string(rt.Task), Deps: refStrings(rt.Deps), Base: string(rt.Base), Continue: string(rt.Continue)})
@@ -357,7 +383,7 @@ func callPlanAmend(ctx context.Context, c *api.Client, args json.RawMessage) (st
 		am.Retier = append(am.Retier, api.PlanRetier{Task: string(rt.Task), Tier: rt.Tier, Effort: rt.Effort, ReviewTier: rt.ReviewTier, ReviewEffort: rt.ReviewEffort, Caps: rt.Caps, Skills: rt.Skills})
 	}
 	for _, rs := range a.Respec {
-		am.Respec = append(am.Respec, api.PlanRespec{Task: string(rs.Task), Spec: rs.Spec, Mode: rs.Mode, Skills: rs.Skills, ToolGrants: rs.ToolGrants, Closes: rs.Closes, Refs: rs.Refs})
+		am.Respec = append(am.Respec, api.PlanRespec{Task: string(rs.Task), Spec: rs.Spec, Mode: rs.Mode, Skills: rs.Skills, ToolGrants: rs.ToolGrants, Closes: rs.Closes, Refs: rs.Refs, CommitLines: rs.CommitLines})
 	}
 	for _, n := range a.Note {
 		am.Note = append(am.Note, api.PlanNote{Task: string(n.Task), Note: n.Note})
@@ -415,6 +441,12 @@ func callPlanAmend(ctx context.Context, c *api.Client, args json.RawMessage) (st
 	case res.State == "done":
 		b.WriteString("\nthe amendment closed the plan; its done report follows in your events")
 	}
+	// The kept shape the amendment leaves and its growth against the
+	// plan's approved shape (§6.3 "Summaries and invariants") ride as the
+	// JSON the API sends them in: exceeded is a list, empty when nothing
+	// is over, and never null.
+	b.WriteString("\n" + summaryLine("shape", res.Shape))
+	b.WriteString("\n" + summaryLine("growth", res.Growth))
 	return b.String(), nil
 }
 

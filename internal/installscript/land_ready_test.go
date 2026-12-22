@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
 func TestLandReady(t *testing.T) {
@@ -57,7 +59,7 @@ esac
 		}
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(stub), 0755); err != nil {
+			if err := testsupport.WriteExecutable(filepath.Join(dir, "gh"), []byte(stub)); err != nil {
 				t.Fatal(err)
 			}
 			missing := "no"

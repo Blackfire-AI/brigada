@@ -58,7 +58,7 @@ func TestPublishFailureEndsTheInfraStreak(t *testing.T) {
 	var n int
 	if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
 		var err error
-		n, _, err = infraStreakTx(tx, e.str("SELECT key FROM jobs ORDER BY id DESC LIMIT 1"))
+		n, err = infraStreakTx(tx, e.str("SELECT key FROM jobs ORDER BY id DESC LIMIT 1"))
 		return err
 	}); err != nil {
 		t.Fatal(err)

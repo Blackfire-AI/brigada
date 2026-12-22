@@ -25,6 +25,12 @@ var stopWait = 10 * time.Second
 // (§8.3). A var so a test could tighten it.
 var drainPollInterval = 250 * time.Millisecond
 
+// drainHealthWait is how long `stop --engine --drain` keeps probing an
+// engine that holds its lock but does not answer before it refuses to
+// stop anything (§8.3): a slow health answer must not skip the drain and
+// cut running jobs. A var so a test could tighten it.
+var drainHealthWait = 5 * time.Second
+
 // Tests can exercise the drain over an in-process API without a
 // listener.
 var connectStop = connect
@@ -159,11 +165,37 @@ func terminate(ctx context.Context, pid int, holds func() bool) (bool, error) {
 // engine with origin `drain`, then wait until it is drained — no job of
 // it leased or running — naming the jobs it still waits on as the set
 // changes. Over a user's pause the origin stays the user's; the
-// stopping that follows is `stop --engine`'s own. Nothing is drained
-// when no engine answers: nothing runs, and the stop says so.
+// stopping that follows is `stop --engine`'s own. A held lock with no
+// health answer is probed again for a short window, then stops nothing;
+// a free lock means no engine to drain and the stop proceeds, cutting a
+// runner an engine crash left mid-job as `stop --engine` does.
 func drainEngine(ctx context.Context, rt *runtime, stdout, stderr io.Writer) int {
 	if !lifecycle.EngineRunning(ctx, rt.paths.Socket) {
-		return 0
+		pid := lifecycle.EnginePid(rt.paths.Lock)
+		if pid <= 0 {
+			return 0
+		}
+		// The lock is held but the probe found no answer: a slow health
+		// answer must not read as no engine, so probe again for a short
+		// window before refusing to stop anything.
+		deadline := time.Now().Add(drainHealthWait)
+		for !lifecycle.EngineRunning(ctx, rt.paths.Socket) {
+			if ctx.Err() != nil {
+				return fail(stderr, ctx.Err())
+			}
+			pid = lifecycle.EnginePid(rt.paths.Lock)
+			if pid <= 0 {
+				return 0
+			}
+			if !time.Now().Before(deadline) {
+				return fail(stderr, fmt.Errorf("the engine (pid %d) holds its lock but does not answer; nothing stopped; `brigada stop --engine` stops it without waiting for its jobs", pid))
+			}
+			select {
+			case <-ctx.Done():
+				return fail(stderr, ctx.Err())
+			case <-time.After(drainPollInterval):
+			}
+		}
 	}
 	client, code := connectStop(ctx, rt, "client", true, stderr)
 	if code != 0 {
@@ -188,11 +220,20 @@ func drainEngine(ctx context.Context, rt *runtime, stdout, stderr io.Writer) int
 }
 
 // waitDrained waits until none of the engine's jobs is leased or
-// running (§8.3), naming the jobs it still waits on as it waits. An
-// interrupt stops nothing and leaves the pause in place, and says so.
+// running (§8.3), naming the jobs it still waits on as it waits. The
+// pause must stand: one lifted while it waited stops nothing and says
+// so. An interrupt stops nothing and leaves the pause in place, naming
+// the command that lifts the origin standing at that moment — `brigada
+// start` for a drain's pause, `brigada resume` for a user's. origin is
+// the pause's origin as the drain settled it, until the first status
+// look reads the standing one.
 func waitDrained(ctx context.Context, client *api.Client, origin string, stdout, stderr io.Writer) int {
 	interrupted := func() int {
-		fmt.Fprintf(stdout, "drain interrupted: nothing stopped; the engine stays paused (origin %s); `brigada start` lifts it\n", origin)
+		lift := "brigada start"
+		if origin == engine.PauseOriginUser {
+			lift = "brigada resume"
+		}
+		fmt.Fprintf(stdout, "drain interrupted: nothing stopped; the engine stays paused (origin %s); `%s` lifts it\n", origin, lift)
 		return 1
 	}
 	last := ""
@@ -204,12 +245,19 @@ func waitDrained(ctx context.Context, client *api.Client, origin string, stdout,
 			}
 			return fail(stderr, err)
 		}
+		paused := false
 		var draining []engine.PauseJob
 		for _, p := range st.Pauses {
 			if p.ProjectID == 0 {
+				paused = true
 				draining = p.Draining
+				origin = p.Origin
 				break
 			}
+		}
+		if !paused {
+			fmt.Fprintln(stdout, "the engine's pause was lifted while the drain waited; nothing stopped; run `brigada stop --engine --drain` again")
+			return 1
 		}
 		if len(draining) == 0 {
 			return 0

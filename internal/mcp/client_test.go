@@ -26,8 +26,8 @@ func startClient(t *testing.T, e *env) *session {
 
 // TestClientBridge: the client bridge offers ask_foreman, status and
 // history and nothing a foreman does; ask_foreman sends the user's
-// message, which wakes the seeded project's foreman, and the answer
-// says so; a message without text is the tool's own error.
+// message, which wakes the seeded project's foreman, and the answer says
+// so; a message without text is the tool's own error.
 func TestClientBridge(t *testing.T) {
 	s := startClient(t, newEnv(t))
 	a := s.call(1, "tools/list", nil)
@@ -41,10 +41,10 @@ func TestClientBridge(t *testing.T) {
 	for _, tool := range res.Tools {
 		names = append(names, tool.Name)
 	}
-	if got := strings.Join(names, ","); got != "ask_foreman,status,history" {
-		t.Fatalf("client tools = %s, want ask_foreman,status,history", got)
+	if got, want := strings.Join(names, ","), "ask_foreman,status,history"; got != want {
+		t.Fatalf("client tools = %s, want %s", got, want)
 	}
-	for _, name := range []string{"plan_create", "land_retry"} {
+	for _, name := range []string{"plan_create", "land_retry", "role_messages", "role_reply", "role_dismiss", "role_send"} {
 		a = s.call(2, "tools/call", map[string]any{"name": name, "arguments": map[string]any{}})
 		if a.Error == nil || a.Error.Code != codeInvalidParams {
 			t.Errorf("%s on the client bridge = %+v, want an unknown tool", name, a.Error)

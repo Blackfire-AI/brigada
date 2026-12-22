@@ -74,7 +74,7 @@ func TestArchivedProjectWorkGates(t *testing.T) {
 	}
 	calls := map[string]func() error{
 		"explicit plan recovery": func() error { _, _, err := e.eng.RecoverPlans(e.ctx, []string{archiveRepo}); return err },
-		"foreman turn":           func() error { _, err := e.eng.SubmitForemanTurn(e.ctx, e.project, nil); return err },
+		"foreman turn":           func() error { _, err := e.submitForemanTurn(e.project, nil); return err },
 		"review":                 func() error { _, err := e.eng.ReviewBranch(e.ctx, archiveRepo, "feature"); return err },
 		"plan": func() error {
 			_, err := e.eng.CreatePlan(e.ctx, e.project, "new plan", []PlanTask{{Spec: "work"}})
@@ -93,7 +93,7 @@ func TestArchivedProjectWorkGates(t *testing.T) {
 		"attach":       func() error { _, err := e.eng.Attach(e.ctx, e.project, true); return err },
 		"ask":          func() error { _, err := e.eng.AskForeman(e.ctx, archiveRepo, "help", "user"); return err },
 		"implicit ask": func() error { _, err := e.eng.AskForeman(e.ctx, "", "help", "user"); return err },
-		"ask user":     func() error { _, err := e.eng.AskUser(e.ctx, e.project, "help?"); return err },
+		"ask user":     func() error { _, err := e.eng.AskUser(e.ctx, e.project, "help?", 0); return err },
 		"answer":       func() error { _, err := e.eng.Answer(e.ctx, e.project, e.task, "yes"); return err },
 		"restart":      func() error { _, err := e.eng.RestartTask(e.ctx, e.project, e.task, "retry"); return err },
 		"events":       func() error { _, err := e.eng.ForemanEvents(e.ctx, e.project); return err },

@@ -1,0 +1,11 @@
+-- 0106_role_jobs_no_project: a role may be bound to no project
+-- (roles.md §5), and its turn is then a job of no project:
+-- jobs.project_id becomes nullable, and a new CHECK keeps NULL for the
+-- role kind alone, so every other job still names its project. A
+-- project-less role's job is told apart by project_id IS NULL; its role
+-- is the one its key, role:<id>, names. SQLite cannot drop NOT NULL or
+-- add a CHECK in place; Go edits the jobs table's stored definition in
+-- the migration's transaction (allowProjectlessRoleJobs), leaving every
+-- row, index and foreign key reference untouched, as 0105 did for the
+-- role kind. Every job a store holds before this migration names a
+-- project, so no row changes and each satisfies the new CHECK.

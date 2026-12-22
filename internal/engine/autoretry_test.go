@@ -342,23 +342,33 @@ func TestAutomaticRestartReasonIsBounded(t *testing.T) {
 	}
 }
 
+// TestAutomaticRestartUsesTheTaskClass: the retry goes to an agent
+// offering the task's class as the class table reads it. A stored class
+// outside the table — research, from before the list closed — reads
+// answer's row (§6.3 "Stored classes"): the retry is offered to an agent
+// advertising answer, never to one advertising only implement or only
+// the stored name.
 func TestAutomaticRestartUsesTheTaskClass(t *testing.T) {
 	e := newEnv(t)
 	e.exec("UPDATE tasks SET class = 'research' WHERE id = ?", e.task)
 	author := e.agented("author", "same-family", "implement")
 	implementer := e.agented("implementer", "same-family", "implement")
-	other := e.agented("researcher", "same-family", "research")
+	researcher := e.agented("researcher", "same-family", "research")
+	answerer := e.agented("answerer", "same-family", "answer")
 	e.submit(e.work())
 	e.complete(e.leaseAny(author), Completion{Error: "CLI crashed", ErrorKind: "other"})
 	if got := e.leaseAny(implementer); got != nil {
-		t.Fatalf("implement-only agent leased %+v, want the research retry pinned elsewhere", got)
+		t.Fatalf("implement-only agent leased %+v, want the retry on an answer agent", got)
 	}
-	fresh := e.leaseAny(other)
+	if got := e.leaseAny(researcher); got != nil {
+		t.Fatalf("research-only agent leased %+v, want the retry on an answer agent", got)
+	}
+	fresh := e.leaseAny(answerer)
 	if fresh == nil || fresh.Kind != KindWork || !strings.HasSuffix(fresh.Branch, "-r1") {
-		t.Fatalf("research retry = %+v, want fresh work on the other research agent", fresh)
+		t.Fatalf("retry = %+v, want fresh work on the answer agent", fresh)
 	}
-	if id := e.jobAgent(fresh.JobID); id != e.agentOf(other) {
-		t.Errorf("retry agent = %d, want the research-capable agent", id)
+	if id := e.jobAgent(fresh.JobID); id != e.agentOf(answerer) {
+		t.Errorf("retry agent = %d, want the answer-capable agent", id)
 	}
 }
 
@@ -378,11 +388,16 @@ func TestAutomaticRestartCanUseAnotherAgentOnTheSameRunner(t *testing.T) {
 	}
 }
 
+// TestAutomaticRestartRequiresTaskClassCandidate: a stored research
+// task retries as answer (§6.3 "Stored classes"), so with no agent
+// advertising answer — only implement, or only the stored name — there
+// is no retry and the task waits for the foreman.
 func TestAutomaticRestartRequiresTaskClassCandidate(t *testing.T) {
 	e := newEnv(t)
 	e.exec("UPDATE tasks SET class = 'research' WHERE id = ?", e.task)
 	author := e.agented("author", "a", "implement")
 	e.agented("other", "b", "implement")
+	e.agented("researcher", "c", "research")
 	e.submit(e.work())
 	g := e.leaseAny(author)
 	if g == nil {
@@ -390,10 +405,10 @@ func TestAutomaticRestartRequiresTaskClassCandidate(t *testing.T) {
 	}
 	e.complete(g, Completion{Error: "CLI crashed", ErrorKind: "other"})
 	if state := e.str("SELECT state FROM tasks WHERE id = ?", e.task); state != taskNeedsForeman {
-		t.Errorf("task state = %s, want needs_foreman without a research retry candidate", state)
+		t.Errorf("task state = %s, want needs_foreman without an answer retry candidate", state)
 	}
 	if n := e.countEvents(evTaskRestarted); n != 0 {
-		t.Errorf("restarts = %d, want no retry on an implement-only agent", n)
+		t.Errorf("restarts = %d, want no retry without an agent offering answer", n)
 	}
 }
 

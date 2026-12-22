@@ -39,6 +39,16 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+// keepWorkingDir guards the process's working directory for a test that
+// runs the runner or engine command in-process: it moves into the state
+// directory (moveToStateDir), which the test's cleanup removes, and a later
+// test would find its working directory gone. t.Chdir puts the original
+// back when the test ends.
+func keepWorkingDir(t testing.TB) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+}
+
 // TestRunnerHarnessRegisters covers both runner flag forms and verifies that
 // provider/model survives advertisement unchanged. No worker CLI is run.
 func TestRunnerHarnessRegisters(t *testing.T) {
@@ -103,6 +113,7 @@ func TestResolveRunnerAgentModels(t *testing.T) {
 }
 
 func testRunnerHarnessRegisters(t *testing.T, harness, wantModel, wantFamily, wantTier string, agentForm bool) {
+	keepWorkingDir(t)
 	// The startup line prints the configured tier; keep the developer's
 	// config file out of it.
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -234,6 +245,7 @@ func testRunnerHarnessRegisters(t *testing.T, harness, wantModel, wantFamily, wa
 // other harness, an agent file that does not exist fails at once rather
 // than at the first job, and an unknown harness names every supported adapter.
 func TestRunnerHarnessFlags(t *testing.T) {
+	keepWorkingDir(t)
 	state := testsupport.ShortStateDir(t)
 	dir := t.TempDir()
 	agentFile := filepath.Join(dir, "worker.md")
@@ -328,6 +340,7 @@ func TestRunnerHarnessFlags(t *testing.T) {
 // for each offered harness together with the runner's own name — what
 // the engine holds, not what the flag parser produced.
 func registeredAccounts(t *testing.T, harnesses []string, args ...string) (accounts map[string]string, runnerName string) {
+	keepWorkingDir(t)
 	t.Helper()
 	state := testsupport.ShortStateDir(t)
 	seedMigratedStore(t, lifecycle.PathsOf(state).Store)
@@ -397,7 +410,7 @@ func registeredAccounts(t *testing.T, harnesses []string, args ...string) (accou
 // one agent's quota cooling cannot reach another harness's login.
 func TestRunnerAccountLabels(t *testing.T) {
 	worker := filepath.Join(t.TempDir(), "worker.sh")
-	if err := os.WriteFile(worker, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(worker, []byte("#!/bin/sh\n")); err != nil {
 		t.Fatalf("write the worker script: %v", err)
 	}
 
@@ -441,6 +454,7 @@ func TestRunnerAccountLabels(t *testing.T) {
 // for the named harness's agent — what the engine holds, not what the
 // flag parser produced.
 func registeredClasses(t *testing.T, harness string, args ...string) []string {
+	keepWorkingDir(t)
 	t.Helper()
 	state := testsupport.ShortStateDir(t)
 	seedMigratedStore(t, lifecycle.PathsOf(state).Store)
@@ -623,6 +637,7 @@ func TestAgentSpecTools(t *testing.T) {
 // file or an empty classes list fails at once rather than at the first
 // job.
 func TestRunnerAgentFlag(t *testing.T) {
+	keepWorkingDir(t)
 	state := testsupport.ShortStateDir(t)
 	dir := t.TempDir()
 	agentFile := filepath.Join(dir, "worker.md")
@@ -630,7 +645,7 @@ func TestRunnerAgentFlag(t *testing.T) {
 		t.Fatalf("write the agent file: %v", err)
 	}
 	worker := filepath.Join(dir, "worker.sh")
-	if err := os.WriteFile(worker, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(worker, []byte("#!/bin/sh\n")); err != nil {
 		t.Fatalf("write the worker script: %v", err)
 	}
 
@@ -699,7 +714,7 @@ func TestRunnerAgentFlag(t *testing.T) {
 		{
 			name:    "tools under opencode names its permissions",
 			args:    []string{"runner", "--agent", "harness=opencode,tools=none", "--state-dir", state},
-			wantErr: "OPENCODE_PERMISSION rules from the agent's own permission=",
+			wantErr: "permission rules (OPENCODE_CONFIG_CONTENT's permission key) from the agent's own permission=",
 		},
 		{
 			name:    "an empty tools list is refused",
@@ -890,5 +905,49 @@ func TestRunnerAgentModelsAndNoClasses(t *testing.T) {
 	}
 	if initAgentRoles([]string{}) != "foreman only" {
 		t.Fatal("empty roles must render as foreman only")
+	}
+}
+
+// flagHelpEntry cuts one flag's entry out of a command's help: its
+// "  -name" line and the usage under it, up to the next flag's line.
+func flagHelpEntry(t *testing.T, out, name string) string {
+	t.Helper()
+	start := strings.Index(out, "\n  -"+name+" ")
+	if start < 0 {
+		t.Fatalf("help has no -%s entry:\n%s", name, out)
+	}
+	entry := out[start+1:]
+	if next := strings.Index(entry[1:], "\n  -"); next >= 0 {
+		entry = entry[:next+1]
+	}
+	return entry
+}
+
+// TestRunnerHelpRefusesDshJobs: dsh stays a value of --harness and
+// --agent with its default model, but no flag's help reads as though a
+// dsh job ran. Each of the three entries that name dsh carries the note
+// on its own, so a note on one flag alone fails.
+func TestRunnerHelpRefusesDshJobs(t *testing.T) {
+	out := helpOutput(t, "runner", "--help")
+	const note = "every dsh job is refused until a verified isolation exists"
+	for _, tc := range []struct{ flag, names string }{
+		{"harness", "dsh (experimental"},
+		{"model", "dsh default: deepseek-flash"},
+		{"agent", "effort is validated per harness"},
+	} {
+		t.Run("--"+tc.flag, func(t *testing.T) {
+			entry := flagHelpEntry(t, out, tc.flag)
+			if !strings.Contains(entry, tc.names) {
+				t.Errorf("--%s's entry no longer names dsh as it did:\n%s", tc.flag, entry)
+			}
+			if !strings.Contains(entry, note) {
+				t.Errorf("--%s's entry does not say that dsh jobs are refused:\n%s", tc.flag, entry)
+			}
+		})
+	}
+	for _, name := range []string{"dsh", "fake"} {
+		if !strings.Contains(out, name) {
+			t.Errorf("runner --help no longer lists %q:\n%s", name, out)
+		}
 	}
 }

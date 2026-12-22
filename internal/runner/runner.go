@@ -35,6 +35,17 @@ const leaseCheckEvery = 5 * time.Second
 // waiting for a job to end — looks for a restart request.
 const restartPollEvery = 500 * time.Millisecond
 
+// drainReportEvery is how often a draining runner repeats its drain
+// report while it waits out its running jobs, so a restarted engine on
+// the same store learns of the drain again (§5.1). drainReportTimeout is
+// the short time limit of each report call of its own, and drainCheckEvery
+// how often the drain loop re-checks its running job count.
+const (
+	drainReportEvery   = 30 * time.Second
+	drainReportTimeout = 5 * time.Second
+	drainCheckEvery    = 100 * time.Millisecond
+)
+
 // Config is what a runner needs to run (§5.1). The zero value is not
 // usable; Run fills the defaults for the tuning fields and refuses the
 // rest.
@@ -48,6 +59,16 @@ type Config struct {
 	// under mirrors/, the per-task worktrees under worktrees/ and the
 	// run records (transcripts, check logs) under records/.
 	StateDir string
+	// JobStateDir is the shared state directory, absolute: the one
+	// StateDir is the runner subdirectory of. The runner marks the
+	// environment of a job's harness, setup command and checks with it
+	// (JobStateDirVar, §5.8). Empty sets no mark, and an inherited mark
+	// is dropped all the same.
+	JobStateDir string
+	// JobConfig is the config file the runner resolved, absolute, whether
+	// or not it exists: the second mark (JobConfigVar, §5.8), set and
+	// dropped as JobStateDir is.
+	JobConfig string
 	// Agents is the runner's advertisement (§5.1): one entry per
 	// (adapter, harness, model) it offers, persisted by register.
 	Agents []api.Agent
@@ -123,6 +144,18 @@ type Config struct {
 	// landRetryPause, when set, replaces landRetryPause between a land
 	// batch's rejected pushes: the tests' seam for the five-push bound.
 	landRetryPause func(attempt int) time.Duration
+	// checkSlots is the runner process's one registry of the per-project
+	// check slots (the setting check_max_parallel): every project's
+	// bucket under one mutex, which every job run of the process
+	// reaches through r.cfg — worker and fix runs, a single landing and
+	// a land batch alike, all on this one Config. Run makes it in
+	// defaults, before any job exists. It is a pointer, so a Config
+	// copied by value after its registry exists shares it, while a copy
+	// made before gets its own on first use: no code of the runner
+	// copies a Config, since a second registry would let two checks of
+	// one project run past the project's cap. Unexported and a pointer
+	// because a lock inside Config would be copied with it.
+	checkSlots *checkSlotRegistry
 }
 
 func (cfg *Config) defaults() error {
@@ -181,6 +214,10 @@ func (cfg *Config) defaults() error {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
+	// One registry of the project's check slots per runner process
+	// (check_max_parallel), made before any job exists: every job run
+	// shares it through the Config it holds.
+	cfg.checkSlots = newCheckSlotRegistry()
 	return nil
 }
 
@@ -197,7 +234,8 @@ const (
 // tool call may stay open — the bound on the suspension it buys the
 // stall clock — and how long the whole run may wall. The shipped
 // defaults sit just under the engine's hard caps (§5.6: 45 m work and
-// fix, 25 m review, 30 m foreman), so a runner that reaches its cap
+// fix before the setup and the check their lease carries are added, 25 m
+// review, 30 m foreman), so a runner that reaches its cap
 // completes the job with a useful result instead of racing the engine's
 // cap to a lost lease. A negative ToolCap leaves an in-flight call
 // suspending the stall clock unbounded — silence inside a tool call is
@@ -221,6 +259,12 @@ func DefaultClassCaps() map[string]ClassCaps {
 		"plan_review": {ToolCap: defaultToolCap, TimeCap: 20 * time.Minute},
 		"foreman":     {ToolCap: defaultToolCap, TimeCap: 25 * time.Minute},
 	}
+}
+
+// stallClass is the class whose caps a job kind's run is watched under
+// (§5.6): the kind's own.
+func stallClass(caps map[string]ClassCaps, kind string) string {
+	return kind
 }
 
 // mergeClassCaps folds the configured per-class caps over the defaults:
@@ -470,8 +514,9 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		if !registered {
 			// The runner advertises retro (§14.3): it takes a retro's
-			// jobs, whose grants carry the retro's listed files.
-			if err := client.Register(ctx, cfg.Agents, cfg.MaxParallel, api.CapabilityRetro); err != nil {
+			// jobs, whose grants carry the retro's listed files. It
+			// advertises release (§7.1): it runs the release job's phases.
+			if err := client.Register(ctx, cfg.Agents, cfg.MaxParallel, api.CapabilityRetro, api.CapabilityRelease); err != nil {
 				if permanent := callerMistake(err); permanent != nil {
 					return permanent
 				}
@@ -573,9 +618,12 @@ func Run(ctx context.Context, cfg Config) error {
 // returns at once — the deferred cancellation kills the running jobs —
 // while drain first tells the engine, so status can say the runner is
 // restarting, then waits out the running jobs and returns; no lease is
-// taken in between. The request file is cleared either way: the starter
-// waits for the exit and starts the next runner.
-func restartExit(ctx context.Context, cfg *Config, client *api.Client, inflight *inflightJobs, mode string, backoff time.Duration) error {
+// taken in between. While jobs run, the drain report is repeated about
+// every 30s, each call with a short time limit of its own, and an error
+// on one never delays the exit or the next report. The request file is
+// cleared either way: the starter waits for the exit and starts the
+// next runner.
+func restartExit(ctx context.Context, cfg *Config, client *api.Client, inflight *inflightJobs, mode string, _ time.Duration) error {
 	switch mode {
 	case runnerstate.RestartNow:
 		cfg.Log.InfoContext(ctx, "restart requested (--now); stopping at once")
@@ -587,23 +635,19 @@ func restartExit(ctx context.Context, cfg *Config, client *api.Client, inflight 
 	default:
 		return nil // a mode the runner does not know is not its exit
 	}
-	cfg.Log.InfoContext(ctx, "restart requested; draining before exit")
-	// Tell the engine, best effort: the drain proceeds whether or not
-	// the report lands — an engine that is down loses only the status
-	// line, never the restart.
-	for try := 0; try < 5; try++ {
-		err := client.Draining(ctx)
-		if err == nil {
-			break
-		}
-		if callerMistake(err) != nil || ctx.Err() != nil {
-			break
-		}
-		if !sleepBackoff(ctx, backoff) {
-			return ctx.Err()
-		}
-		backoff = min(backoff*2, cfg.BackoffMax)
+	cfg.Clock.fill()
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
 	}
+	cfg.Log.InfoContext(ctx, "restart requested; draining before exit")
+	checkTicker := cfg.Clock.NewTicker(drainCheckEvery)
+	reportTicker := cfg.Clock.NewTicker(drainReportEvery)
+	defer checkTicker.Stop()
+	defer reportTicker.Stop()
+
+	// Best effort, like every repeat: the drain proceeds whether or not
+	// the report lands, and the exit waits on the jobs, never on reports.
+	_ = reportDraining(ctx, client)
 	for {
 		inflight.mu.Lock()
 		n := inflight.n
@@ -616,13 +660,27 @@ func restartExit(ctx context.Context, cfg *Config, client *api.Client, inflight 
 			// on its way out, like any other exit.
 			return err
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-reportTicker.Chan():
+			_ = reportDraining(ctx, client)
+		case <-checkTicker.Chan():
+		}
 	}
 	cfg.Log.InfoContext(ctx, "restart: the running jobs finished; exiting")
 	if err := runnerstate.ClearRestart(cfg.StateDir); err != nil {
 		cfg.Log.WarnContext(ctx, "clear the restart request", "err", err)
 	}
 	return nil
+}
+
+// reportDraining sends one drain report with a short time limit of its
+// own, so a silent engine cannot hold the drain or the exit open.
+func reportDraining(ctx context.Context, client *api.Client) error {
+	cctx, cancel := context.WithTimeout(ctx, drainReportTimeout)
+	defer cancel()
+	return client.Draining(cctx)
 }
 
 // callerMistake filters an API error for the ones retrying cannot fix:

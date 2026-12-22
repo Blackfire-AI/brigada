@@ -151,8 +151,8 @@ func TestInitDshKeyNoteAndPlan(t *testing.T) {
 				"dsh (experimental): init can't check sign-in.",
 				"    dsh       deepseek-flash",
 				"    dsh       deepseek-v4-pro",
-				"dsh is experimental and may change in any release.",
-				"dsh's workspace sandbox; reviews follow the agent's permission=",
+				"dsh is experimental and may change in any release; brigada refuses every dsh job until a verified isolation mechanism exists.",
+				"runs no job: brigada refuses every dsh job until a verified isolation of the CLI exists",
 			} {
 				if !strings.Contains(strings.Join(strings.Fields(out), " "), strings.Join(strings.Fields(want), " ")) {
 					t.Errorf("missing %q:\n%s", want, out)

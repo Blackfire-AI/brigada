@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -58,7 +59,9 @@ func TestPlanApproveAndReject(t *testing.T) {
 // rules print, one line each (§6.3).
 func TestPlanApproveStopAsking(t *testing.T) {
 	stub := &stubPlan{res: api.PlanDecisionResult{PlanID: 9, State: "active",
-		Settings: []string{"approval_classes=implement+review+answer+deploy", "gate_plan=auto"}}}
+		Settings: []string{"approval_classes=implement+review+answer", "gate_plan=auto"},
+		Unchanged: []string{"class spike is not a task class: the hold is released, approval_classes is unchanged",
+			"default_check is unchanged: one task's check never becomes every task's"}}}
 	var out, errb bytes.Buffer
 	if code := printPlanDecision(context.Background(), stub, "approve", 9, true, &out, &errb); code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, errb.String())
@@ -70,6 +73,37 @@ func TestPlanApproveStopAsking(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("stdout %q lacks %q", out.String(), want)
 		}
+	}
+	// The unchanged lines follow the settings lines, one line each.
+	if want := "rule changed: gate_plan=auto\n" +
+		"class spike is not a task class: the hold is released, approval_classes is unchanged\n" +
+		"default_check is unchanged: one task's check never becomes every task's\n"; !strings.HasSuffix(out.String(), want) {
+		t.Errorf("stdout %q, want it to end with %q", out.String(), want)
+	}
+}
+
+// TestPlanApproveStopAskingPrintsUnchangedGrowth: a growth hold's answer
+// reaches the CLI — the approval with --and-stop-asking prints the
+// engine's unchanged line for amendment_growth_max_pct, and no rule
+// changed line, as the coordinator's plan_approve returns it (§6.3).
+func TestPlanApproveStopAskingPrintsUnchangedGrowth(t *testing.T) {
+	const line = "amendment_growth_max_pct is unchanged: one amendment's growth never becomes every plan's allowance"
+	const plan = 11
+	stub := &stubPlan{res: api.PlanDecisionResult{PlanID: plan, State: "active", Unchanged: []string{line}}}
+	var out, errb bytes.Buffer
+	if code := printPlanDecision(context.Background(), stub, "approve", plan, true, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	if !stub.stopAsking {
+		t.Error("the flag did not reach the client")
+	}
+	// The approval's line, then the growth line alone.
+	want := fmt.Sprintf("plan #%d approved: 0 tasks queued\n", plan) + line + "\n"
+	if !strings.HasSuffix(out.String(), want) {
+		t.Errorf("stdout %q, want it to end with %q", out.String(), want)
+	}
+	if strings.Contains(out.String(), "rule changed:") {
+		t.Errorf("stdout %q prints a changed rule for a growth hold", out.String())
 	}
 }
 

@@ -7,9 +7,11 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/lifecycle"
 	"github.com/Blackfire-AI/brigada/internal/runnerstate"
+	"github.com/Blackfire-AI/brigada/internal/version"
 )
 
 // Tests can exercise the drain lift over an in-process API without a
@@ -51,7 +53,8 @@ func runStart(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	// already-running path below starts none. The normal path lifts it
 	// once its own engine is up.
 	drainLifted := false
-	if lifecycle.EngineRunning(ctx, rt.paths.Socket) {
+	engineUp := lifecycle.EngineRunning(ctx, rt.paths.Socket)
+	if engineUp {
 		liftDrainPause(ctx, rt, stdout, stderr)
 		drainLifted = true
 	}
@@ -60,8 +63,40 @@ func runStart(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if err != nil {
 		return fail(stderr, err)
 	}
-	if running {
+	if mode, pending := runnerstate.RestartRequested(dir); pending {
+		// A pending request whose starter gave up — Ctrl-C, its hour —
+		// left the old runner draining with nobody to start the next
+		// one: this start waits the exit out and then starts the runner
+		// from the agents file as it stands after the wait (§5.1). The
+		// check runs before EnsureRunner, which would queue behind the
+		// start.lock the first command still holds.
+		if running {
+			what := "finishes its running jobs before it exits (--now on the agents command cuts them)"
+			if mode == runnerstate.RestartNow {
+				what = "stops at once"
+			}
+			fmt.Fprintf(stdout, "a runner restart is pending: the runner (pid %d) %s; waiting for it, then starting the runner\n", rec.PID, what)
+		}
+		// The wait ends at the observed runner's exit — or the moment a
+		// fresh runner takes over, since another starter may win the race
+		// to start it. Then fall through to the normal start path, whose
+		// EnsureRunner serializes on start.lock and either starts the
+		// runner or reports the one already running. A bare Running check
+		// here could catch a fresh runner mid-Acquire holding runner.lock
+		// before it overwrote the old pid inside it, and print that old
+		// pid as running.
+		stale := runnerstate.StalePIDs(dir)
+		if rec.PID > 0 {
+			stale = append(stale, rec.PID)
+		}
+		if err := lifecycle.WaitRunnerExit(ctx, dir, stale); err != nil {
+			return fail(stderr, fmt.Errorf("waiting for the runner's running jobs to finish: %w", err))
+		}
+	} else if running {
 		fmt.Fprintf(stdout, "runner already running (pid %d)\n", rec.PID)
+		if engineUp {
+			noteAnotherBuild(ctx, rt, stdout, stderr)
+		}
 		return 0
 	}
 	saved, err := runnerstate.LoadAgents(dir)
@@ -70,6 +105,9 @@ func runStart(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	if len(saved) == 0 {
 		return fail(stderr, fmt.Errorf("no saved agents; run brigada init in a repository first"))
+	}
+	if err := checkBadClassLines(saved); err != nil {
+		return fail(stderr, err)
 	}
 	var agents agentSpecs
 	for _, spec := range saved {
@@ -103,7 +141,29 @@ func runStart(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stdout, "runner started (pid %d); log: %s\n",
 			result.Record.PID, filepath.Join(rt.stateDir, "runner.log"))
 	}
+	if engineUp {
+		noteAnotherBuild(ctx, rt, stdout, stderr)
+	}
 	return 0
+}
+
+// noteAnotherBuild prints start's one extra line when the engine that
+// answered or a connected runner is another build than this command (or
+// reports no version) — the same line status prints. It reads the
+// engine's status only, never starting an engine to compare; a status it
+// cannot read prints nothing.
+func noteAnotherBuild(ctx context.Context, rt *runtime, stdout, stderr io.Writer) {
+	client, code := connectStart(ctx, rt, "client", true, stderr)
+	if code != 0 {
+		return
+	}
+	st, err := client.Status(ctx)
+	if err != nil {
+		return
+	}
+	if line := api.AnotherBuildLine(st.EngineVersion, version.String(), st.RunnerVersions...); line != "" {
+		fmt.Fprintln(stdout, line)
+	}
 }
 
 // liftDrainPause is start's half of §8.3's stopping story: a pause of

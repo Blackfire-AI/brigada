@@ -8,6 +8,16 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
+)
+
+// Retry window for a contended exclusive lock: EnginePid probes with a
+// shared flock it drops within microseconds, and that probe must not read
+// as a second engine. A live engine holds its lock for its whole life, so
+// the window only delays the refusal, by lockRetryTries*lockRetryEvery at most.
+const (
+	lockRetryTries = 10
+	lockRetryEvery = 20 * time.Millisecond
 )
 
 // Lock is the single-instance lock (§13): an exclusive flock on a file
@@ -21,13 +31,16 @@ type Lock struct {
 
 // AcquireLock takes the exclusive lock at path. A lock another engine
 // holds is refused with its pid named (§13: "a second engine refuses
-// with a clear message naming the live one's pid").
+// with a clear message naming the live one's pid"). A contended lock is
+// retried for about 200ms first, so a momentary shared lock from an
+// EnginePid probe is waited out rather than mistaken for an engine.
 func AcquireLock(path string) (*Lock, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open the engine lock %s: %w", path, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	err = flockExclusive(f)
+	if err != nil {
 		pid := lockedPid(f)
 		f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
@@ -43,6 +56,20 @@ func AcquireLock(path string) (*Lock, error) {
 		return nil, fmt.Errorf("write our pid into %s: %w", path, err)
 	}
 	return &Lock{f: f}, nil
+}
+
+// flockExclusive tries the exclusive flock, retrying while it is merely
+// contended (EWOULDBLOCK/EAGAIN) for the bounded window above. Any other
+// error returns at once.
+func flockExclusive(f *os.File) error {
+	var err error
+	for i := 0; ; i++ {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil || !(errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)) || i >= lockRetryTries {
+			return err
+		}
+		time.Sleep(lockRetryEvery)
+	}
 }
 
 // Release drops the lock and closes its file. The lock file itself
@@ -93,7 +120,8 @@ func lockedPid(f *os.File) int {
 
 // EnginePid reads the pid of the engine holding the lock at path, or 0
 // when none does. Callers that need certainty take the lock instead;
-// this is for messages and tests.
+// this is for messages and tests. Its probe takes a shared flock for an
+// instant; AcquireLock retries past it, so a probe never refuses a start.
 func EnginePid(path string) int {
 	f, err := os.Open(path)
 	if err != nil {

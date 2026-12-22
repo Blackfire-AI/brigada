@@ -2,7 +2,6 @@ package runner
 
 import (
 	"database/sql"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -17,7 +16,7 @@ import (
 // clears it through the engine.
 func TestRunnerProbesAndClearsABrokenAgent(t *testing.T) {
 	probe := filepath.Join(t.TempDir(), "probe.sh")
-	if err := os.WriteFile(probe, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := writeExecutable(probe, []byte("#!/bin/sh\nexit 0\n")); err != nil {
 		t.Fatalf("write probe script: %v", err)
 	}
 	e := newTestEnv(t, engine.Config{ProbeDelay: 200 * time.Millisecond, ProbeMaxDelay: time.Second})
@@ -48,7 +47,7 @@ func TestRunnerProbesAndClearsABrokenAgent(t *testing.T) {
 // and the engine backs the next probe off (the delay, in seconds, grows).
 func TestRunnerProbesAndReportsAFailure(t *testing.T) {
 	probe := filepath.Join(t.TempDir(), "probe.sh")
-	if err := os.WriteFile(probe, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+	if err := writeExecutable(probe, []byte("#!/bin/sh\nexit 1\n")); err != nil {
 		t.Fatalf("write probe script: %v", err)
 	}
 	e := newTestEnv(t, engine.Config{ProbeDelay: 100 * time.Millisecond, ProbeMaxDelay: 10 * time.Second})

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -174,6 +175,15 @@ func landRetryPause(attempt int) time.Duration {
 	return pause
 }
 
+// retryPause is the pause func a push retry waits on: the config's
+// override where set (tests), landRetryPause otherwise.
+func (c *Config) retryPause() func(attempt int) time.Duration {
+	if c.landRetryPause != nil {
+		return c.landRetryPause
+	}
+	return landRetryPause
+}
+
 // runLandSquashPhase is the landing itself (§7.1): one attempt, then —
 // for as long as the target's movement rejects the push, up to
 // landPushAttempts attempts in all — another from a fresh fetch, a
@@ -253,7 +263,7 @@ func (r *jobRun) runLandSquashPhase(ctx context.Context) {
 		r.cfg.Log.WarnContext(ctx, "the landing push was rejected; retrying from a fresh fetch",
 			"job_id", grant.JobID, "attempt", attempt, "err", out.pushErr)
 		select {
-		case <-time.After(landRetryPause(attempt)):
+		case <-time.After(r.cfg.retryPause()(attempt)):
 		case <-ctx.Done():
 			r.gone(ctx, "waiting to retry the landing push")
 			r.finishWithError(ctx, "the run was no longer ours while the landing waited to retry its push")
@@ -358,9 +368,9 @@ func (r *jobRun) landAttempt(ctx context.Context, dir string) (*landOutcome, err
 			return nil, err
 		}
 	}
-	// The engine's record may mark the waiting ref stale (issue #205): a
-	// restart forgot the landings on it, so it goes before anything
-	// stacks, whatever the target makes of it.
+	// The engine's record may mark the waiting ref stale: the marked
+	// history goes before anything stacks. A commit-aware mark whose
+	// commit the target already holds is spent and keeps the ref.
 	if err := r.landDropMarkedWaiting(ctx, dir); err != nil {
 		return nil, err
 	}
@@ -533,68 +543,20 @@ func (r *jobRun) landSquashOnto(ctx context.Context, dir, onto string, s landSqu
 		return "", nil, "", err
 	}
 	commit = strings.TrimSpace(commit)
-	// The task's own diff, base...branch (§7.1). The recorded base can
-	// be a dependency's branch, and once that dependency landed as a
-	// squash — its branch never joining the target's history — or the
-	// task's own branch was rebuilt on the target, the base is no longer
-	// an ancestor of the branch: diffed against it, the three-dot diff
-	// would start at the stale merge-base and carry every change the
-	// target made since, conflicting in files the task never touched. A
-	// base the branch no longer sits on gives way to the base the squash
-	// lands on, whose merge-base with the branch is the task's own point
-	// of departure; a branch still stacked on its dependency's keeps it
-	// while the base below (the target, or the waiting stack) lacks the
-	// dependency's work. A dependency that has landed — its Brigada-Task
-	// trailer on the history the squash lands on — makes the branch's
-	// own base stale all the same: the branch may descend from the
-	// dependency's old lineage while its tree was rebuilt on that
-	// history's content, and the three-dot diff from the stale lineage
-	// conflicts in the very files the task touched. The patch is then
-	// the tree diff against the base the squash lands on — but only
-	// while the branch's tree still contains that base's whole content,
-	// for a branch that lacks the base's later changes (another task's
-	// landing between the dependency's and this one's) would otherwise
-	// carry their reverse; such a branch keeps its three-dot diff, which
-	// holds its own change alone.
-	diffBase := onto
-	treePatched := false
-	if s.baseRef == r.grant.LandTarget || s.baseRef == s.branch {
-		diffBase = "refs/heads/" + s.baseRef
-	} else if basePruned {
-		// The pruned base's task landed — its work is on the history the
-		// squash lands on — and the landing's Brigada-Branch trailer names
-		// the tip the branch had when it landed (§7.1, §13.2). While the
-		// task's branch still stacks on that tip, the pruned base's rule
-		// holds with the tip in the branch's place: the tree diff when
-		// the branch's tree holds the squash base's whole content, else
-		// the three-dot diff from the tip, which resolves as an ancestor
-		// of the branch. A branch rebuilt off the tip diffs against the
-		// squash base, as any base the branch no longer descends from
-		// does.
-		id, _, _ := engine.ParseTaskBranchRef(s.baseRef)
-		tip, err := landing.LandedBranchHead(ctx, dir, id)
-		if err != nil {
-			return "", nil, "", fmt.Errorf("read the landed tip of %s: %v", s.baseRef, err)
-		}
-		if tip != "" && r.landHasCommit(ctx, dir, tip) {
-			if stacked, err := r.landIsAncestor(ctx, dir, tip, "refs/heads/"+s.branch); err != nil {
-				return "", nil, "", fmt.Errorf("compare %s with %s: %v", s.baseRef, s.branch, err)
-			} else if stacked {
-				diffBase = tip
-				treePatched = r.landBranchEncodes(ctx, dir, onto, s.branch)
-			}
-		}
-	} else if stacked, err := r.landIsAncestor(ctx, dir, "refs/heads/"+s.baseRef, "refs/heads/"+s.branch); err != nil {
-		return "", nil, "", fmt.Errorf("compare %s with %s: %v", s.baseRef, s.branch, err)
-	} else if stacked {
-		diffBase = "refs/heads/" + s.baseRef
-		if id, _, ok := engine.ParseTaskBranchRef(s.baseRef); ok {
-			landed, err := landing.Landed(ctx, dir, id)
-			if err != nil {
-				return "", nil, "", fmt.Errorf("read the landed mark of task %d: %v", id, err)
-			}
-			treePatched = landed && r.landBranchEncodes(ctx, dir, onto, s.branch)
-		}
+	baseTask, _, _ := engine.ParseTaskBranchRef(s.baseRef)
+	diffBase, treePatched, err := landing.ChooseDiffBase(ctx, dir, landing.DiffBaseSpec{
+		Onto:                 onto,
+		Target:               r.grant.LandTarget,
+		BranchName:           s.branch,
+		BranchRef:            "refs/heads/" + s.branch,
+		BaseName:             s.baseRef,
+		BaseRef:              "refs/heads/" + s.baseRef,
+		BaseTask:             baseTask,
+		BasePruned:           basePruned,
+		LandedTipOnPlainBase: true,
+	})
+	if err != nil {
+		return "", nil, "", err
 	}
 	var patch []byte
 	if treePatched {
@@ -610,10 +572,11 @@ func (r *jobRun) landSquashOnto(ctx context.Context, dir, onto string, s landSqu
 	}
 	if len(patch) > 0 {
 		// The message the hand-driven land builds (§7.1), from the data
-		// the grant carries — the worker's own commit_message (§5.4)
-		// included, which Message puts in place of the built subject and
-		// body when the worker wrote one; the head is the fetched one,
-		// the runner's to say.
+		// the grant carries. Its subject and body are the task's commit
+		// message, the foreman's or that of the newest of the task's runs
+		// to return one: the engine parks a task with none, or with a
+		// required line missing, rather than lease its landing. The head
+		// is the fetched one, the runner's to say.
 		msg, _ := landing.Message(landing.Task{
 			ID:            s.taskID,
 			Title:         s.msg.Title,
@@ -624,6 +587,7 @@ func (r *jobRun) landSquashOnto(ctx context.Context, dir, onto string, s landSqu
 			CommitMessage: s.msg.CommitMessage,
 			Closes:        landing.IssueNumbers(s.msg.Closes),
 			Refs:          landing.IssueNumbers(s.msg.Refs),
+			CommitLines:   s.msg.CommitLines,
 			Family:        s.msg.Family,
 			Model:         s.msg.Model,
 		})
@@ -680,8 +644,10 @@ func (r *jobRun) landSquashOnto(ctx context.Context, dir, onto string, s landSqu
 // clone's HEAD (§7.1, §5.7): failed with the check's output when it
 // fails, its log saved as the job's check_log artifact under name with
 // header ahead of it — a batch names the member and commit it checked.
-// err is a setup that would not run (a landSetupError) or a run no
-// longer the runner's.
+// The check waits for one of the project's check slots
+// (check_max_parallel) after the setup, under the run's context. err is
+// a setup that would not run (a landSetupError), or a run no longer
+// the runner's — while it waited for a slot, or while the check ran.
 func (r *jobRun) landCheck(ctx context.Context, dir, name, header string) (failed bool, output string, err error) {
 	grant := r.grant
 	if grant.CheckCmd == "" {
@@ -696,8 +662,10 @@ func (r *jobRun) landCheck(ctx context.Context, dir, name, header string) (faile
 	if r.gone(ctx, "running the setup before the landing check") {
 		return false, "", errors.New("the run was no longer ours while the landing setup ran")
 	}
-	timeout := r.checkTimeout()
-	check := noteTimeout(runCheckIn(ctx, dir, grant.CheckCmd, timeout, r.cfg.commandEnv(r.extraEnvVars()...)), timeout)
+	check, ran := r.checkInSlot(ctx, dir)
+	if !ran {
+		return false, "", errors.New("the run was no longer ours while the landing check waited for one of the project's check slots")
+	}
 	if r.gone(ctx, "running the landing check") {
 		return false, "", errors.New("the run was no longer ours while the landing check ran")
 	}
@@ -1091,10 +1059,10 @@ func (r *jobRun) holdLandClone(ctx context.Context, dir string) func() {
 	}
 }
 
-// sweepLandClones removes the task landing clones a dead runner left
-// under the state directory (§7.1): every lands/task-* directory no
-// live job holds. The sync clones beside them (lands/sync-*) and any
-// other name stay.
+// sweepLandClones removes the task landing clones and the release clones
+// a dead runner left under the state directory (§7.1): every lands/task-*
+// and lands/release-* directory no live job holds. The sync clones beside
+// them (lands/sync-*) and any other name stay.
 func sweepLandClones(ctx context.Context, stateDir string, log *slog.Logger) {
 	root := filepath.Join(stateDir, "lands")
 	entries, err := os.ReadDir(root)
@@ -1106,7 +1074,7 @@ func sweepLandClones(ctx context.Context, stateDir string, log *slog.Logger) {
 	}
 	swept := 0
 	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "task-") {
+		if !e.IsDir() || (!strings.HasPrefix(e.Name(), "task-") && !strings.HasPrefix(e.Name(), "release-")) {
 			continue
 		}
 		dir := filepath.Join(root, e.Name())
@@ -1214,8 +1182,11 @@ func (r *jobRun) landFetch(ctx context.Context, dir string, refs ...string) erro
 		if strings.TrimSpace(string(out)) != "" {
 			break
 		}
-		if r.grant.DefaultBranch == "" || r.grant.DefaultBranch == target {
+		if r.grant.DefaultBranch == "" {
 			return fmt.Errorf("%s does not exist on %s and there is no default branch to create it from", target, redactURL(r.grant.RepoURL))
+		}
+		if r.grant.DefaultBranch == target {
+			return &engine.MissingDefaultBranchError{RepoURL: r.grant.RepoURL, Branch: r.grant.DefaultBranch}
 		}
 		fresh = true
 		refs = append(append([]string(nil), refs[:i]...), refs[i+1:]...)
@@ -1230,6 +1201,13 @@ func (r *jobRun) landFetch(ctx context.Context, dir string, refs ...string) erro
 		args = append(args, fmt.Sprintf("+refs/heads/%s:refs/heads/%s", ref, ref))
 	}
 	if out, err := r.landGit(ctx, dir, args...); err != nil {
+		if slices.Contains(refs, r.grant.DefaultBranch) {
+			if merr := missingDefaultBranch(ctx, r.grant.RepoURL, r.grant.DefaultBranch, func(ctx context.Context, args ...string) ([]byte, error) {
+				return r.landGit(ctx, dir, args...)
+			}); merr != nil {
+				return merr
+			}
+		}
 		return fmt.Errorf("fetch %s from %s: %v", strings.Join(refs, ", "), redactURL(r.grant.RepoURL), trimCmdError(out, err))
 	}
 	if fresh {
@@ -1364,26 +1342,42 @@ func (r *jobRun) landDropStaleWaiting(ctx context.Context, dir, target string) e
 	return r.landDeleteWaiting(ctx, dir, target, "dropped a stale waiting ref the target moved past")
 }
 
-// landDropMarkedWaiting deletes the target's waiting ref from the remote,
-// and the local copy, when the grant carries the engine's stale-ref mark
-// (issue #205): a restart forgot the landing that waited on the ref and
-// every landing stacked on it, so their commits must not be stacked on
-// again — even though the target may still fast-forward to the ref, which
-// the positional check (landDropStaleWaiting) would keep. Every attempt
-// acts on it: an attempt that pushed the waiting ref never retries, so a
-// ref found again on a retry was pushed by another landing — one leased
-// before the mark, its stack still carrying the forgotten commit — and
-// goes too. The drop is reported on the job's completion (staleDropped),
-// and the engine settles it as it settles a positional drop, forgetting
-// the landings that sat on the ref; a ref already gone is no drop, and the
-// landing spends the mark.
+// landDropMarkedWaiting applies the engine's stale-ref mark. An
+// unconditional mark drops as before. A commit-aware mark drops only while
+// the ref contains the forgotten commit and the target does not: once the
+// target holds it the mark is spent, and a restored mark cannot take a newer
+// waiting stack down.
 func (r *jobRun) landDropMarkedWaiting(ctx context.Context, dir string) error {
 	if !r.grant.DropWaitingRef {
 		return nil
 	}
 	target := r.grant.LandTarget
-	if !r.landHasCommit(ctx, dir, landWaitRef(target)) {
+	wait := landWaitRef(target)
+	if !r.landHasCommit(ctx, dir, wait) {
 		return nil
+	}
+	commit := r.grant.DropWaitingCommit
+	if commit != "" {
+		if !r.landHasCommit(ctx, dir, commit) {
+			return nil
+		}
+		contains, err := r.landIsAncestor(ctx, dir, commit, wait)
+		if err != nil {
+			return fmt.Errorf("compare the stale-ref commit with the waiting landings: %v", err)
+		}
+		if !contains {
+			return nil
+		}
+		head := "refs/heads/" + target
+		if r.landHasCommit(ctx, dir, head) {
+			held, err := r.landIsAncestor(ctx, dir, commit, head)
+			if err != nil {
+				return fmt.Errorf("compare the stale-ref commit with %s: %v", target, err)
+			}
+			if held {
+				return nil
+			}
+		}
 	}
 	return r.landDeleteWaiting(ctx, dir, target, "dropped the waiting ref a restart made stale")
 }
@@ -1424,42 +1418,6 @@ func (r *jobRun) landIsAncestor(ctx context.Context, dir, commit, ref string) (b
 		return false, nil
 	}
 	return false, trimCmdError(out, err)
-}
-
-// landBranchEncodes reports whether branch's tree already holds every
-// change base made since their merge-base (§7.1): the base's content is
-// contained in the branch — a branch rebuilt on it — so the tree diff
-// against the base carries the task's own changes alone and reverses
-// nothing. Decided by the trivial three-way merge of the two over their
-// merge-base: it must resolve without a conflict and its result must be
-// the branch's own tree, so a change of the base the branch lacks —
-// another task's landing between the dependency's and this one's, on a
-// branch never rebuilt — keeps the three-dot diff from the dependency's
-// branch, and so does an edit the trivial merge cannot resolve. The
-// index the merge writes is reset; the working tree is never touched.
-func (r *jobRun) landBranchEncodes(ctx context.Context, dir, base, branch string) bool {
-	mb, err := r.landText(ctx, dir, "merge-base", base, "refs/heads/"+branch)
-	if err != nil {
-		return false
-	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		_, _ = r.landGit(ctx, dir, "reset", "--quiet", "--mixed", "HEAD")
-	}()
-	if _, err := r.landGit(ctx, dir, "read-tree", "-m",
-		strings.TrimSpace(mb), base, "refs/heads/"+branch); err != nil {
-		return false
-	}
-	merged, err := r.landText(ctx, dir, "write-tree")
-	if err != nil {
-		return false
-	}
-	tree, err := r.landText(ctx, dir, "rev-parse", "refs/heads/"+branch+"^{tree}")
-	if err != nil {
-		return false
-	}
-	return strings.TrimSpace(merged) == strings.TrimSpace(tree)
 }
 
 // landGit runs one git command in the landing clone with the runner's

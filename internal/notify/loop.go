@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/store"
@@ -61,6 +62,22 @@ type eventPayload struct {
 	// Outside are a retro plan's outside findings; the banner only counts
 	// them, so their words stay unread here.
 	Outside []json.RawMessage `json:"outside,omitempty"`
+	// A release_settled's or release_held's release, who asked, the
+	// commit, the candidate, the branches and how it ended.
+	Release       int64  `json:"release,omitempty"`
+	Caller        string `json:"caller,omitempty"`
+	SHA           string `json:"sha,omitempty"`
+	Commit        string `json:"commit,omitempty"`
+	LandTarget    string `json:"land_target,omitempty"`
+	DefaultBranch string `json:"default_branch,omitempty"`
+	Outcome       string `json:"outcome,omitempty"`
+	AfterRelease  string `json:"after_release,omitempty"`
+	PushUnclear   bool   `json:"push_unclear,omitempty"`
+	// Announced marks a foreman's stop that notifies, WindowSeconds the
+	// retry window it outlasted, PromptLimit the limit its prompt broke.
+	Announced     bool  `json:"announced,omitempty"`
+	WindowSeconds int64 `json:"window_seconds,omitempty"`
+	PromptLimit   int64 `json:"prompt_limit,omitempty"`
 }
 
 // hookPost is one notification waiting for its webhook turn: the event
@@ -283,6 +300,13 @@ func eventsAfterTx(tx *sql.Tx, after, limit int64) ([]Event, error) {
 				ev.PlanID = p.Plan
 			}
 		}
+		if ev.Kind == KindAgentBroken {
+			// The fallback banner's reset command names the real pair.
+			var p eventPayload
+			if json.Unmarshal([]byte(payload), &p) == nil {
+				ev.Harness, ev.Model = p.Harness, p.Model
+			}
+		}
 		out = append(out, ev)
 	}
 	if err := rows.Err(); err != nil {
@@ -344,6 +368,15 @@ func reasonOf(kind, payload string) string {
 	if kind == KindForemanReport {
 		return p.Report
 	}
+	if kind == KindReleaseSettled {
+		return releaseWords(p)
+	}
+	if kind == KindReleaseHeld {
+		return heldWords(p)
+	}
+	if kind == KindForemanWakeStalled || kind == KindForemanOutageSpent || kind == KindForemanPromptTooBig {
+		return stopWords(kind, p)
+	}
 	if kind == KindForemanLimited {
 		return p.Until
 	}
@@ -358,10 +391,15 @@ func reasonOf(kind, payload string) string {
 		}
 		return ""
 	}
-	if kind == KindPlanAwaitingApproval {
+	if kind == KindPlanAwaitingApproval || kind == KindDrainAbandoned {
 		return oneLine(p.Reason, bodyLimit)
 	}
 	if kind == KindAgentBroken {
+		for _, cmd := range resetCommands {
+			if strings.HasSuffix(p.Reason, cmd+p.Harness+"/"+p.Model+"`") {
+				return p.Reason // names its agent in the command; Message cuts it
+			}
+		}
 		// "harness/model: reason" — the pair `brigada agent reset` takes.
 		return oneLine(p.Harness+"/"+p.Model+": "+p.Reason, bodyLimit)
 	}
@@ -381,4 +419,25 @@ func reasonOf(kind, payload string) string {
 		reason = "review placement " + p.Placement + ": " + reason // first, so the cut never drops it
 	}
 	return oneLine(reason, bodyLimit)
+}
+
+// stopWords is the fixed text of an announced stop of the foreman, "" for
+// an event that is not announced. It never carries the payload's reason:
+// a failed turn's words may hold what a command printed.
+func stopWords(kind string, p eventPayload) string {
+	if !p.Announced {
+		return ""
+	}
+	switch kind {
+	case KindForemanOutageSpent:
+		return fmt.Sprintf("the foreman stopped: its turns could not reach their remote for over %d hours; send `brigada ask`, or switch it with `brigada project foreman`", p.WindowSeconds/3600)
+	case KindForemanWakeStalled:
+		return fmt.Sprintf("the foreman stopped: %d turns in a row failed; see `brigada status`, then send `brigada ask` or switch it with `brigada project foreman`", p.Count)
+	}
+	text := "the foreman stopped: its prompt is too big for its CLI; switch it with `brigada project foreman`"
+	// With no limit named, status has no number to shorten by.
+	if p.PromptLimit > 0 {
+		text += ", or see `brigada status` for how much shorter it must be"
+	}
+	return text
 }

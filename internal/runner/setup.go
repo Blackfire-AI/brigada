@@ -136,13 +136,22 @@ func (r *jobRun) runSetup(ctx context.Context, dir string, first bool) string {
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "sh", "-c", spec.Command)
 	cmd.Dir = dir
-	cmd.Env = r.cfg.commandEnv(append([]string{cacheEnv + "=" + cache}, r.extraEnvVars()...)...)
+	cmd.Env = r.cfg.markedCommandEnv(append([]string{cacheEnv + "=" + cache}, r.extraEnvVars()...)...)
 	cmd.SysProcAttr = processGroup()
 	// A timeout or an abort kills the whole tree, not just sh; WaitDelay
 	// bounds the wait for pipes a straggler holds open (as for the check).
 	cmd.Cancel = func() error { return killGroup(cmd) }
 	cmd.WaitDelay = checkKillGrace
 	out, runErr := cmd.CombinedOutput()
+	// A setup command that ended 0 with something it started still
+	// holding a pipe passed (as for the check, above): name it on the
+	// captured output, without claiming the straggler was ended.
+	if errors.Is(runErr, exec.ErrWaitDelay) && cctx.Err() != context.DeadlineExceeded {
+		out = append(out, stragglerNoteLine...)
+		runErr = nil
+	}
+	// What the setup left running in the background ends with it.
+	terminateGroup(cmd, checkKillGrace)
 	timedOut := cctx.Err() == context.DeadlineExceeded && ctx.Err() == nil
 
 	state := "miss"

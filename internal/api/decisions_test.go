@@ -3,7 +3,10 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
+
+	"github.com/Blackfire-AI/brigada/internal/engine"
 )
 
 // The five decisions the user makes — a plan's yes or no, a landing's yes
@@ -27,6 +30,36 @@ func (e *env) awaitingPlan() int64 {
 	e.exec(`INSERT INTO tasks (plan_id, title, spec, check_cmd, class, state, base_ref, caps, created_at, updated_at)
 		VALUES (?, 'its task', 'spec', 'go test ./...', 'implement', 'pending', 'main', '{}', ?, ?)`, id, seedTS, seedTS)
 	return id
+}
+
+// TestPlanApproveAnswersUnchangedGrowth: a stop-asking approval of an
+// active plan whose amendment a growth hold holds answers, in
+// `unchanged`, the line saying why amendment_growth_max_pct was left
+// alone, with no `settings_changed` — the line the CLI and the
+// coordinator's plan_approve both show, carried whole by the API (§6.3).
+func TestPlanApproveAnswersUnchangedGrowth(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`UPDATE projects SET settings = '{"amendment_growth_max_pct": 50}' WHERE id = ?`, e.project1)
+	res, err := e.eng.CreatePlan(e.ctx, e.project1, "grow", []engine.PlanTask{{Spec: "x", Class: "answer"}})
+	if err != nil || res.State != "active" {
+		t.Fatalf("create plan = %+v, %v; want it active with its baseline", res, err)
+	}
+	am, err := e.eng.AmendPlan(e.ctx, e.project1, res.PlanID, engine.PlanAmendment{Add: []engine.PlanTask{{Spec: "y", Class: "answer"}}})
+	if err != nil || len(am.Held) != 1 {
+		t.Fatalf("amend plan = %+v, %v; want the added task held for growth", am, err)
+	}
+	code, _, data := e.do(http.MethodPost, fmt.Sprintf("/v1/plans/%d/approve", res.PlanID), "alice", "", []byte(`{"and_stop_asking":true}`))
+	if code != http.StatusOK {
+		t.Fatalf("approve = %d %s", code, data)
+	}
+	line := "amendment_growth_max_pct is unchanged: one amendment's growth never becomes every plan's allowance"
+	if !strings.Contains(string(data), `"unchanged":["`+line+`"]`) || strings.Contains(string(data), "settings_changed") {
+		t.Errorf("answer %s lacks unchanged %q alone", data, line)
+	}
+	got := decode[planDecisionResponse](t, data).result()
+	if len(got.Unchanged) != 1 || got.Unchanged[0] != line || len(got.Settings) != 0 {
+		t.Errorf("client result = unchanged %q settings %q, want [%q] and none", got.Unchanged, got.Settings, line)
+	}
 }
 
 func decisionActs() []decisionAct {

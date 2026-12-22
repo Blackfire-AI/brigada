@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/adapter/claude"
+	"github.com/Blackfire-AI/brigada/internal/adapter/codex"
 	"github.com/Blackfire-AI/brigada/internal/adapter/fake"
 	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/engine"
@@ -66,7 +68,7 @@ case "$prompt" in
 	git commit -qm 'fake work: add work.txt'
 	echo '{"type":"tool_end","name":"Edit"}'
 	br=$(git rev-parse --abbrev-ref HEAD)
-	printf '{"type":"result","text":"added work.txt: {\\"status\\":\\"done\\",\\"summary\\":\\"added work.txt\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
+	printf '{"type":"result","text":"added work.txt: {\\"status\\":\\"done\\",\\"summary\\":\\"added work.txt\\",\\"commit_message\\":\\"feat: work\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
 	;;
 esac
 `
@@ -613,6 +615,168 @@ func TestRunnerRunsTheAgentTheLeaseNamed(t *testing.T) {
 	}
 	if got := e.int64Of("SELECT COALESCE(agent_id, 0) FROM jobs WHERE id = ?", review); got != reviewAgent {
 		t.Errorf("the review job's agent = %d, want the other family's %d", got, reviewAgent)
+	}
+	e.assertNoWorktrees()
+}
+
+// claudeResultLine renders the claude CLI's final stream line with the
+// result block as its text, in Go: a shell's printf or echo reads the
+// JSON's own escapes differently wherever it runs (fakeResultScript).
+func claudeResultLine(result string) string {
+	line, _ := json.Marshal(struct {
+		Type      string `json:"type"`
+		Subtype   string `json:"subtype"`
+		SessionID string `json:"session_id"`
+		Result    string `json:"result"`
+	}{"result", "success", "sess-author", result})
+	return string(line)
+}
+
+// markerArgs reads the arguments a stand-in CLI recorded to its marker,
+// one per line: the prompt rides stdin, so no argument holds a space.
+func markerArgs(t *testing.T, markers, name string) []string {
+	t.Helper()
+	return strings.Fields(reviewerMarker(t, markers, name))
+}
+
+// hasFlag reports whether args carries flag followed by value.
+func hasFlag(args []string, flag, value string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag && args[i+1] == value {
+			return true
+		}
+	}
+	return false
+}
+
+// TestRunnerCrossFamilyReviewKeepsEachAgentsConfiguredValues is the
+// proof of the cross-family review under review.family=prefer (§7): the
+// author and the reviewer are agents of different families, each
+// carrying its own model=, permission= and env.<harness>.<VAR> entry,
+// and each on a real adapter — claude and codex — never the fake one.
+// The work round runs on the author and the review the family rule sends
+// to the other family runs on the reviewer, the pick
+// TestRunnerRunsTheAgentTheLeaseNamed pins. The two job commands, built
+// through the runner's job path, each keep their own three values and
+// carry none of the other agent's. The CLIs are stand-in scripts that
+// record their arguments and the two variables: no prompt reaches a
+// model.
+func TestRunnerCrossFamilyReviewKeepsEachAgentsConfiguredValues(t *testing.T) {
+	remote := newRemote(t)
+	e := newTestEnv(t, engine.Config{}) // review.family unset is prefer
+	e.seedProject(remote)
+	markers := markerDir(t)
+	task := e.seedTask("", `test "$(cat work.txt)" = hello`)
+	work := e.submitWork(task, prompt.ComposeWorkerPrompt("the task spec", "", ""))
+
+	const (
+		authorVar, reviewerVar     = "CLAUDE_AUTHOR_VAR", "CODEX_REVIEWER_VAR"
+		authorValue, reviewerValue = "the-author-agents-value", "the-reviewer-agents-value"
+	)
+	// The author's stand-in claude: it records what it was started with,
+	// does the work and ends with a result block.
+	authorCLI := writeWorkerScript(t, `
+M="$BRIGADA_TEST_MARKERS"
+printf '%s\n' "$@" > "$M/author-args"
+cat > "$M/author-prompt"
+printf '%s' "$CLAUDE_AUTHOR_VAR" > "$M/author-own"
+printf '%s' "$CODEX_REVIEWER_VAR" > "$M/author-other"
+echo hello > work.txt
+git add -A
+git commit -qm 'fake work: add work.txt'
+cat <<'EOF_EVENTS'
+{"type":"system","subtype":"init","session_id":"sess-author"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"reading the task"}]}}
+`+claudeResultLine(`{"status":"done","summary":"added work.txt","commit_message":"feat: add work.txt"}`)+`
+EOF_EVENTS
+`)
+	// The reviewer's stand-in codex: the same record, then a verdict.
+	verdict := "reviewed the change. ```json\n" + `{"verdict":"approve","findings":"` + reviewFindings + `"}` + "\n```"
+	reviewerCLI := writeWorkerScript(t, `
+M="$BRIGADA_TEST_MARKERS"
+printf '%s\n' "$@" > "$M/reviewer-args"
+cat > "$M/reviewer-prompt"
+printf '%s' "$CODEX_REVIEWER_VAR" > "$M/reviewer-own"
+printf '%s' "$CLAUDE_AUTHOR_VAR" > "$M/reviewer-other"
+cat <<'EOF_EVENTS'
+{"type":"thread.started","thread_id":"thread-reviewer"}
+{"type":"turn.started"}
+`+codexMessageLine(verdict)+`
+{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
+EOF_EVENTS
+`)
+	p := e.startRunner("", 100*time.Millisecond, func(cfg *Config) {
+		cfg.Agents = []api.Agent{
+			{Adapter: "codex", Harness: "codex", Model: "gpt-5", Family: "openai", Account: "acct-codex",
+				Classes: []string{"review"}, Permission: "read-only"},
+			{Adapter: "claude", Harness: "claude", Model: "sonnet", Family: "anthropic", Account: "acct-claude",
+				Classes: []string{"implement"}, Permission: "acceptEdits"},
+		}
+		cfg.Adapters = []adapter.Adapter{&codex.Adapter{Binary: reviewerCLI}, &claude.Adapter{Binary: authorCLI}}
+		cfg.HarnessEnv = map[string][]string{
+			"codex":  {reviewerVar + "=" + reviewerValue},
+			"claude": {authorVar + "=" + authorValue},
+		}
+		// No class cap: both stand-ins answer at once, and a loaded host
+		// must not turn the review's whole run into a capped one. A run
+		// that went silent is still cut, and the test's own wait bounds a
+		// wedge.
+		cfg.StallAfter = 10 * time.Second
+	})
+	defer p.stop(t)
+
+	e.waitJob(work, func(j *engine.JobInfo) bool { return j.Status == "done" })
+	e.waitTaskState(task, "done")
+
+	// The pick today's test pins: the work ran on the author's agent, the
+	// review on the other family's, and its verdict finished the task.
+	author := e.int64Of("SELECT id FROM agents WHERE family = 'anthropic'")
+	reviewer := e.int64Of("SELECT id FROM agents WHERE family = 'openai'")
+	if author == 0 || reviewer == 0 {
+		t.Fatalf("agents = author %d, reviewer %d; want both registered", author, reviewer)
+	}
+	review := e.int64Of("SELECT id FROM jobs WHERE task_id = ? AND kind = 'review'", task)
+	if got := e.int64Of("SELECT COALESCE(agent_id, 0) FROM jobs WHERE id = ?", work); got != author {
+		t.Errorf("the work job's agent = %d, want the author's %d", got, author)
+	}
+	if got := e.int64Of("SELECT COALESCE(agent_id, 0) FROM jobs WHERE id = ?", review); got != reviewer {
+		t.Errorf("the review job's agent = %d, want the other family's %d", got, reviewer)
+	}
+	if want := `{"verdict":"approve","findings":"` + reviewFindings + `"}`; e.reviewResultOf(t, review) != want {
+		t.Errorf("review result = %q, want the verdict block\n%q", e.reviewResultOf(t, review), want)
+	}
+
+	// The two job commands, as the stand-in CLIs were started with them:
+	// each carries its own agent's model= and permission=, and never the
+	// other agent's.
+	authorArgs := markerArgs(t, markers, "author-args")
+	reviewerArgs := markerArgs(t, markers, "reviewer-args")
+	for _, own := range [][2]string{{"--model", "sonnet"}, {"--permission-mode", "acceptEdits"}} {
+		if !hasFlag(authorArgs, own[0], own[1]) {
+			t.Errorf("the author's command lacks its own %s %s: %q", own[0], own[1], authorArgs)
+		}
+		if hasFlag(reviewerArgs, own[0], own[1]) {
+			t.Errorf("the reviewer's command carries the author's %s %s: %q", own[0], own[1], reviewerArgs)
+		}
+	}
+	for _, own := range [][2]string{{"-m", "gpt-5"}, {"-s", "read-only"}} {
+		if !hasFlag(reviewerArgs, own[0], own[1]) {
+			t.Errorf("the reviewer's command lacks its own %s %s: %q", own[0], own[1], reviewerArgs)
+		}
+		if hasFlag(authorArgs, own[0], own[1]) {
+			t.Errorf("the author's command carries the reviewer's %s %s: %q", own[0], own[1], authorArgs)
+		}
+	}
+
+	// And each command's environment holds its own harness's
+	// env.<harness>.<VAR> entry and none of the other harness's.
+	for _, tc := range []struct{ marker, want string }{
+		{"author-own", authorValue}, {"author-other", ""},
+		{"reviewer-own", reviewerValue}, {"reviewer-other", ""},
+	} {
+		if got := reviewerMarker(t, markers, tc.marker); got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.marker, got, tc.want)
+		}
 	}
 	e.assertNoWorktrees()
 }

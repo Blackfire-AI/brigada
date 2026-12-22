@@ -1,8 +1,12 @@
 // Package codex drives the Codex CLI headless (design §5.2): one run per
 // job, `codex exec --json`, resumed by thread id when the job carries
-// one. The CLI's own login state — its subscription tokens, its
-// configuration — is the ambient environment's business; brigada adds
-// nothing of its own to it and takes the runner's share back out.
+// one. A headless job runs in a brigada-owned home (CODEX_HOME;
+// internal/adapter/harnesshome) holding links to the user's sign-in file
+// and session store, so the user's own configuration is out of reach of
+// a repository job. The sign-in is still the user's — the linked file
+// and directory, or the key variables of the ambient environment — and
+// the runner's share is taken back out of the environment. The
+// interactive attach keeps the user's own home and configuration.
 package codex
 
 import (
@@ -13,13 +17,16 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/adapter/harnesshome"
 )
 
 // Adapter drives the codex CLI (0.162.x) in its headless exec mode. The
@@ -83,7 +90,18 @@ func (a *Adapter) ProbeCommand(ctx context.Context) *exec.Cmd {
 // review remains available to MCP; sandbox and permission escalations are
 // rejected, so policy alone cannot turn the reading checkout writable.
 // The environment is the runner's ambient set minus brigada's own share
-// of it (§5.1): every BRIGADA_-prefixed variable is dropped.
+// of it (§5.1): every BRIGADA_-prefixed variable is dropped. Every
+// headless kind, a foreman turn included, then runs in a brigada-owned
+// home: CODEX_HOME names what harnesshome.Ensure returns for codex, a
+// directory holding links to the sign-in file (auth.json) and the
+// session store (sessions) of the user's codex home — the directory the
+// ambient CODEX_HOME names when set to a non-empty value, else .codex
+// under the home directory, read before the variable is replaced — each
+// link made only while its target exists. The variable is set after
+// workerEnv's set, its ambient entry dropped so the environment carries
+// exactly one, and before the KEY=value pairs the MCP config forwards;
+// the directory is ensured before the environment is built, and an
+// error there fails the command with the path named.
 func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*exec.Cmd, error) {
 	binary := a.Binary
 	if binary == "" {
@@ -98,11 +116,14 @@ func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*ex
 		}
 		args = append(args, "-s", sandbox)
 	} else {
-		configArgs, env, err := mcpConfigArgs(job.MCPConfig)
-		if err != nil {
-			return nil, err
+		var configArgs []string
+		if job.MCPConfig != "" {
+			var err error
+			configArgs, forwarded, err = mcpConfigArgs(job.MCPConfig)
+			if err != nil {
+				return nil, err
+			}
 		}
-		forwarded = env
 		args = append(args, foremanPermissions()...)
 		args = append(args, configArgs...)
 		// A foreman turn runs in the runner's scratch directory, which
@@ -125,13 +146,26 @@ func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*ex
 	// "-" makes the CLI read the prompt from stdin: argv is public to
 	// anyone listing processes.
 	args = append(args, "-")
+	// The user's codex home is read from the ambient environment before
+	// CODEX_HOME gives the command the brigada-owned one.
+	user, err := userCodexHome()
+	if err != nil {
+		return nil, fmt.Errorf("codex: %w", err)
+	}
+	home, err := harnesshome.Ensure("codex", harnesshome.Links{
+		"auth.json": filepath.Join(user, "auth.json"),
+		"sessions":  filepath.Join(user, "sessions"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("codex: %w", err)
+	}
 	cmd := exec.Command(binary, args...)
 	if cmd.Err != nil {
 		return nil, cmd.Err
 	}
 	cmd.Dir = workdir
 	cmd.Stdin = strings.NewReader(job.Prompt)
-	cmd.Env = append(workerEnv(os.Environ()), forwarded...)
+	cmd.Env = append(headlessEnv(workerEnv(os.Environ()), home), forwarded...)
 	return cmd, nil
 }
 
@@ -284,7 +318,7 @@ func (a *Adapter) AttachCommand(job adapter.Job, workdir, resumeSessionID, _ str
 		return nil, cmd.Err
 	}
 	cmd.Dir = workdir
-	cmd.Env = workerEnv(os.Environ())
+	cmd.Env = append(workerEnv(os.Environ()), job.Env...)
 	return cmd, nil
 }
 
@@ -293,7 +327,28 @@ func (a *Adapter) AttachCommand(job adapter.Job, workdir, resumeSessionID, _ str
 // environment. None of it is the worker's to see.
 const envPrefix = "BRIGADA_"
 
-// workerEnv is the ambient environment minus everything brigada-prefixed.
+// workerEnv is the ambient environment minus everything brigada-prefixed,
+// and both of the adapter's commands are built on it. A headless job
+// then runs in a brigada-owned home (CODEX_HOME; internal/adapter/
+// harnesshome), which Command sets after this set: the home holds links
+// to the user's sign-in file (auth.json) and session store (sessions)
+// and nothing else of the user's, so the user's own configuration is
+// out of reach of a repository job. The sign-in is still the user's:
+// the linked file and directory, or the key variables of the ambient
+// environment. The interactive attach keeps the user's own home and
+// configuration: AttachCommand adds no CODEX_HOME, and the ambient
+// value, set or unset, decides where the CLI reads its configuration.
+//
+// The limit, and one residual: that layout is the documented one and is
+// unverified against the live CLI, which the host the isolation was
+// built on lacks. An attach's thread resume finds a headless job's
+// threads through the sessions link while the link exists. On a machine
+// whose user codex home has no sessions directory yet, no link is made,
+// the CLI keeps a headless job's threads in a sessions directory of its
+// own inside the brigada directory, and an attach cannot see them, so
+// its resume of one falls back to a fresh run; from the first job that
+// starts after the user's store exists, Ensure replaces that directory
+// with the link.
 func workerEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
@@ -303,6 +358,36 @@ func workerEnv(env []string) []string {
 		out = append(out, kv)
 	}
 	return out
+}
+
+// codexHomeVar is the variable that names the directory the CLI takes as
+// its home: its configuration (config.toml, AGENTS.md, its skills), its
+// sign-in file auth.json and its session store sessions.
+const codexHomeVar = "CODEX_HOME"
+
+// userCodexHome is the user's own codex home, the directory the links of
+// a headless job's home point into: the directory the ambient CODEX_HOME
+// names when it is set to a non-empty value, else .codex under the home
+// directory. An error names what could not be resolved.
+func userCodexHome() (string, error) {
+	if home := os.Getenv(codexHomeVar); home != "" {
+		return home, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("the user's codex home: %w", err)
+	}
+	return filepath.Join(home, ".codex"), nil
+}
+
+// headlessEnv is workerEnv's set for a headless job, which runs in home,
+// the brigada-owned codex home: the ambient entry of CODEX_HOME, which
+// names the user's, is dropped and the adapter's own appended once, so
+// the command's environment carries exactly one. workerEnv itself is
+// left alone: the attach is built on it and keeps the user's own home.
+func headlessEnv(env []string, home string) []string {
+	env = slices.DeleteFunc(env, func(kv string) bool { return strings.HasPrefix(kv, codexHomeVar+"=") })
+	return append(env, codexHomeVar+"="+home)
 }
 
 // lineJSON is one line of the CLI's --json output: one event per line.
@@ -372,8 +457,9 @@ func firstLine(command string) string {
 //	item.completed command_execution  → tool end (the same text)
 //	item.started mcp_tool_call       → tool start (server/tool)
 //	item.completed mcp_tool_call     → tool end, naming the error when the call failed
-//	error, error item                 → an error event, sorted by its text;
-//	                                    marked Notice: a warning until turn.started
+//	error, error item                 → a Reconnecting... n/m note is a warning;
+//	                                    another error item is a warning; another
+//	                                    error event is marked Notice until turn.started
 //	turn.failed                       → the final error event, sorted by its text
 //	turn.completed                    → usage counters (not progress)
 //	turn.started                      → ignored
@@ -389,7 +475,7 @@ func (a *Adapter) ParseEvent(line []byte) (adapter.Event, bool) {
 	if err := json.Unmarshal(trimmed, &lj); err != nil {
 		// Not the CLI's JSON: noise, or a failure printed as prose.
 		// Prose sorts by the strict table only.
-		return phraseEvent(stderrPhrases, string(trimmed))
+		return adapter.PhraseEvent(stderrPhrases, string(trimmed), now(), limitReset)
 	}
 	switch lj.Type {
 	case "turn.completed":
@@ -435,15 +521,28 @@ func (a *Adapter) StartsTurn(line []byte) bool {
 
 var _ adapter.TurnMarker = (*Adapter)(nil)
 
-// streamError is an error event or error item. Before turn.started the
-// CLI is still starting up and its error is only a notice (a
-// model-metadata or reconnect warning): it carries Notice, so the runner
-// takes it for a warning, not the run's error, until the turn starts. A
-// turn.failed that follows names the failure.
+// streamError is an error event on stdout. A Reconnecting... n/m note
+// is a warning marked RetryNote; any other error event before
+// turn.started carries Notice, so the runner takes the startup notice
+// for a warning until the turn starts. A turn.failed names the failure.
 func (a *Adapter) streamError(text string) (adapter.Event, bool) {
+	if isRetryNote(text) {
+		return adapter.Event{Kind: adapter.EvWarning, Text: text, RetryNote: true}, true
+	}
 	ev, ok := errorEvent(text)
 	ev.Notice = true
 	return ev, ok
+}
+
+// retryNoteRe matches the CLI's mid-turn retry note, "Reconnecting...
+// 1/5" or "Reconnecting... 1/5 (the error)"
+// (https://raw.githubusercontent.com/openai/codex/rust-v0.177.4/codex-rs/core/src/responses_retry.rs,
+// read 2026-12-17). It is not the run's failure: the run may still end
+// clean, and one that does not ends on a turn.failed of its own.
+var retryNoteRe = regexp.MustCompile(`^Reconnecting\.\.\. \d+/\d+( |$)`)
+
+func isRetryNote(text string) bool {
+	return retryNoteRe.MatchString(text)
 }
 
 // itemEvent reads one item event.
@@ -487,7 +586,14 @@ func (a *Adapter) itemEvent(lj lineJSON) (adapter.Event, bool) {
 		if started {
 			return adapter.Event{}, false
 		}
-		return a.streamError(lj.Item.Message)
+		// codex emits error items for non-fatal errors too
+		// (CodexStatus::Running)
+		// (https://raw.githubusercontent.com/openai/codex/rust-v0.177.4/codex-rs/exec/src/event_processor_with_jsonl_output.rs,
+		// read 2026-12-17): warnings after turn.started as well.
+		if isRetryNote(lj.Item.Message) {
+			return adapter.Event{Kind: adapter.EvWarning, Text: lj.Item.Message, RetryNote: true}, true
+		}
+		return adapter.Event{Kind: adapter.EvWarning, Text: lj.Item.Message}, true
 	default:
 		return adapter.Event{}, false
 	}
@@ -537,79 +643,118 @@ func (a *Adapter) ParseErrEvent(line []byte) (adapter.Event, bool) {
 		}
 		return adapter.Event{}, false
 	}
-	return phraseEvent(stderrPhrases, string(trimmed))
-}
-
-// errorPhrase is one row of a phrase table: what a failure's text looks
-// like, case-insensitively, and the kind each sorts into. First match
-// wins; extend the table, not the code.
-type errorPhrase struct {
-	kind   adapter.ErrorKind
-	phrase string
+	return adapter.PhraseEvent(stderrPhrases, string(trimmed), now(), limitReset)
 }
 
 // errorPhrases is the broad table a JSON error's text sorts by: an
 // error event is the CLI's own verdict, so its text can afford loose
 // phrases.
-var errorPhrases = []errorPhrase{
+var errorPhrases = []adapter.ErrorPhrase{
 	// A resume the CLI cannot do: the thread is gone (§5.6), and
 	// the answer is a fresh run in place, not another resume.
-	{adapter.ErrResumeFailed, "no saved session found"},
-	{adapter.ErrResumeFailed, "session not found"},
-	{adapter.ErrResumeFailed, "no session found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "no saved session found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "session not found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "no session found"},
+	// Spent balances (https://raw.githubusercontent.com/openai/codex/rust-v0.177.4/codex-rs/protocol/src/error.rs,
+	// read 2026-12-16): QuotaExceeded ("Quota exceeded. Check your plan
+	// and billing details.") and APISpendLimitExceeded ("Your API key /
+	// project / organization has reached its spend limit.") are
+	// RetryPolicy::Never and name no reset window, so only a plan, billing
+	// or an admin's cap change brings the account back. They stand before
+	// the limit rows.
+	{Kind: adapter.ErrBalance, Phrase: "quota exceeded. check your plan and billing details."},
+	{Kind: adapter.ErrBalance, Phrase: "your api key has reached its spend limit."},
+	{Kind: adapter.ErrBalance, Phrase: "your api project has reached its spend limit."},
+	{Kind: adapter.ErrBalance, Phrase: "your api organization has reached its spend limit."},
+	// UsageNotIncluded is a ChatGPT plan entitlement, not a spent balance.
+	{Kind: adapter.ErrModel, Phrase: "to use codex with your chatgpt plan, upgrade"},
 	// The account's quota window (§8): the account cools, the job moves.
-	{adapter.ErrLimit, "usage limit"},
-	{adapter.ErrLimit, "rate limit"},
+	// RetryLimit is a server-directed 429 throttle and cools half an hour.
+	{Kind: adapter.ErrLimit, Phrase: "exceeded retry limit, last status: 429 too many requests", RetryAfter: throttleCooldown},
+	// The service overloaded (https://raw.githubusercontent.com/openai/codex/rust-v0.177.4/codex-rs/protocol/src/error.rs
+	// and codex-api/src/api_bridge.rs, read 2026-12-16): InternalServerError,
+	// every HTTP 500, is "We’re currently experiencing high demand, which
+	// may cause temporary errors.", a statement about the whole service, and
+	// PolicyCapacityUnavailable is "Policy-restricted capacity is
+	// unavailable. Please try again later.", which asks to wait. Both cool
+	// like a throttle.
+	{Kind: adapter.ErrLimit, Phrase: "currently experiencing high demand, which may cause temporary errors", RetryAfter: throttleCooldown},
+	{Kind: adapter.ErrLimit, Phrase: "policy-restricted capacity is unavailable. please try again later.", RetryAfter: throttleCooldown},
+	// UsageLimitReachedError's workspace credit and spend-cap branches
+	// name no reset and the source does not rule a window out.
+	{Kind: adapter.ErrLimit, Phrase: "your workspace is out of credits"},
+	{Kind: adapter.ErrLimit, Phrase: "you hit your spend cap"},
+	{Kind: adapter.ErrLimit, Phrase: "usage limit"},
+	{Kind: adapter.ErrLimit, Phrase: "rate limit"},
 	// The CLI's login (§8): the agent is broken until a probe passes.
-	{adapter.ErrAuth, "log in"},
-	{adapter.ErrAuth, "unauthorized"},
-	{adapter.ErrAuth, "invalid api key"},
+	{Kind: adapter.ErrAuth, Phrase: "log in"},
+	{Kind: adapter.ErrAuth, Phrase: "unauthorized"},
+	{Kind: adapter.ErrAuth, Phrase: "invalid api key"},
+	// The vendor not answering, retried as infra with no strike (error.rs,
+	// read 2026-12-16): ServerOverloaded, "Selected model is at capacity.
+	// Please try a different model.", and FlexUnavailable, "Flex capacity
+	// unavailable.", speak of one model or tier, not the whole service;
+	// RetryLimit is "exceeded retry limit, last status: {status}", which
+	// api_bridge.rs raises with status 500.
+	{Kind: adapter.ErrInfra, Phrase: "selected model is at capacity. please try a different model."},
+	{Kind: adapter.ErrInfra, Phrase: "flex capacity unavailable."},
+	{Kind: adapter.ErrInfra, Phrase: "exceeded retry limit, last status: 500 internal server error"},
+	// Broad table only, since codex's logs and tools print the same words:
+	// RequestTimeout is "request timed out", and UnexpectedStatusError is
+	// "unexpected status {status}: {body}" (error.rs, read 2026-12-16).
+	{Kind: adapter.ErrInfra, Phrase: "request timed out"},
+	{Kind: adapter.ErrInfra, Phrase: "unexpected status 500 internal server error"},
+	{Kind: adapter.ErrInfra, Phrase: "unexpected status 502 bad gateway"},
+	{Kind: adapter.ErrInfra, Phrase: "unexpected status 503 service unavailable"},
+	{Kind: adapter.ErrInfra, Phrase: "unexpected status 504 gateway timeout"},
+	{Kind: adapter.ErrInfra, Phrase: "unexpected status 529"},
 }
 
 // stderrPhrases is the strict table prose sorts by: only the failure
 // messages the CLI itself prints, named in full. The loose "rate limit"
 // and "unauthorized" earn no place here — a "rate limited, retrying"
 // note or an MCP server's 401 must not fail a run that ended clean.
-var stderrPhrases = []errorPhrase{
-	{adapter.ErrResumeFailed, "no saved session found"},
-	{adapter.ErrResumeFailed, "session not found"},
-	{adapter.ErrLimit, "hit your usage limit"},
-	{adapter.ErrLimit, "usage limit reached"},
-	{adapter.ErrAuth, "not logged in"},
-	{adapter.ErrAuth, "please log in"},
-	{adapter.ErrAuth, "invalid api key"},
+var stderrPhrases = []adapter.ErrorPhrase{
+	{Kind: adapter.ErrResumeFailed, Phrase: "no saved session found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "session not found"},
+	// The terminal failures of codex's error.rs (read 2026-12-16), named
+	// in full. UsageLimitReachedError writes "You’ve" with U+2019; the
+	// apostrophe-free "hit your usage limit" matches both spellings.
+	{Kind: adapter.ErrBalance, Phrase: "quota exceeded. check your plan and billing details."},
+	{Kind: adapter.ErrBalance, Phrase: "your api key has reached its spend limit."},
+	{Kind: adapter.ErrBalance, Phrase: "your api project has reached its spend limit."},
+	{Kind: adapter.ErrBalance, Phrase: "your api organization has reached its spend limit."},
+	{Kind: adapter.ErrModel, Phrase: "to use codex with your chatgpt plan, upgrade"},
+	{Kind: adapter.ErrLimit, Phrase: "exceeded retry limit, last status: 429 too many requests", RetryAfter: throttleCooldown},
+	// The service overloaded (https://raw.githubusercontent.com/openai/codex/rust-v0.177.4/codex-rs/protocol/src/error.rs
+	// and codex-api/src/api_bridge.rs, read 2026-12-16): InternalServerError,
+	// every HTTP 500, is "We’re currently experiencing high demand, which
+	// may cause temporary errors.", a statement about the whole service, and
+	// PolicyCapacityUnavailable is "Policy-restricted capacity is
+	// unavailable. Please try again later.", which asks to wait. Both cool
+	// like a throttle.
+	{Kind: adapter.ErrLimit, Phrase: "currently experiencing high demand, which may cause temporary errors", RetryAfter: throttleCooldown},
+	{Kind: adapter.ErrLimit, Phrase: "policy-restricted capacity is unavailable. please try again later.", RetryAfter: throttleCooldown},
+	{Kind: adapter.ErrLimit, Phrase: "your workspace is out of credits"},
+	{Kind: adapter.ErrLimit, Phrase: "you hit your spend cap"},
+	{Kind: adapter.ErrLimit, Phrase: "hit your usage limit"},
+	{Kind: adapter.ErrLimit, Phrase: "usage limit reached"},
+	{Kind: adapter.ErrAuth, Phrase: "not logged in"},
+	{Kind: adapter.ErrAuth, Phrase: "please log in"},
+	{Kind: adapter.ErrAuth, Phrase: "invalid api key"},
+	// As in the broad table.
+	{Kind: adapter.ErrInfra, Phrase: "selected model is at capacity. please try a different model."},
+	{Kind: adapter.ErrInfra, Phrase: "flex capacity unavailable."},
+	{Kind: adapter.ErrInfra, Phrase: "exceeded retry limit, last status: 500 internal server error"},
 }
 
 // errorEvent sorts a JSON error's text by the broad table; text that
 // names nothing is still a failure, of kind other.
 func errorEvent(text string) (adapter.Event, bool) {
-	if ev, ok := phraseEvent(errorPhrases, text); ok {
+	if ev, ok := adapter.PhraseEvent(errorPhrases, text, now(), limitReset); ok {
 		return ev, true
 	}
 	return adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrOther, Text: text}, true
-}
-
-// phraseEvent sorts one piece of text by one table. Text that names
-// nothing in the table is not an event. A limit's text also names its
-// reset time when it carries one, as LimitUntil.
-func phraseEvent(table []errorPhrase, text string) (adapter.Event, bool) {
-	if adapter.IsModelRejectedText(text) {
-		return adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrModel, Text: text}, true
-	}
-	lower := strings.ToLower(text)
-	for _, m := range table {
-		if strings.Contains(lower, m.phrase) {
-			ev := adapter.Event{Kind: adapter.EvError, ErrorKind: m.kind, Text: text}
-			if m.kind == adapter.ErrLimit {
-				ev.LimitUntil = limitReset(text, now())
-			}
-			return ev, true
-		}
-	}
-	if adapter.IsInfraText(text) {
-		return adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrInfra, Text: text}, true
-	}
-	return adapter.Event{}, false
 }
 
 // now is the clock limitReset reads; tests replace it.
@@ -663,6 +808,10 @@ const resetGrace = 15 * time.Minute
 
 // resetRetry delays a retry when the printed reset is at or just before now.
 const resetRetry = 2 * time.Minute
+
+// throttleCooldown is how long a server-directed 429 throttle cools the
+// account when its text names no reset time.
+const throttleCooldown = 30 * time.Minute
 
 // limitReset reads the reset time out of a limit message, as an
 // RFC3339 instant. The CLI prints its times in the machine's local

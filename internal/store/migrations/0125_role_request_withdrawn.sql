@@ -1,0 +1,11 @@
+-- 0125_role_request_withdrawn: a request or a verify its sender takes
+-- back is closed in a state of its own, 'withdrawn', beside sent, open,
+-- answered, overdue and dismissed in role_messages.state (roles.md §8,
+-- design §19.2). It is closed and not answered, the deadline sweep never
+-- marks it overdue, and a later reply still turns it to 'answered'.
+-- SQLite cannot change a CHECK in place; Go edits the table's stored
+-- definition in the migration's transaction
+-- (widenRoleMessageWithdrawn), leaving every row, index and foreign key
+-- reference untouched, as 0124 did: the role_messages_open partial
+-- index (state = 'open') stays as it is. No store before this migration
+-- holds a withdrawn message, so no row changes.

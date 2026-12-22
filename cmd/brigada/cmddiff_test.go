@@ -174,7 +174,7 @@ func TestDiffCanonicalRepositoryURLs(t *testing.T) {
 		"if [ \"$3\" = fetch ] || [ \"$3\" = ls-remote ]; then\n" +
 		"  exec " + shellQuote(git) + " -c \"url.$BRIGADA_DIFF_REMOTE.insteadOf=$BRIGADA_DIFF_ORIGIN\" \"$@\"\n" +
 		"fi\nexec " + shellQuote(git) + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(bin, "git"), []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))

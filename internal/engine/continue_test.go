@@ -26,7 +26,7 @@ func (e *env) continuePlan(class string) CreatePlanResult {
 // ending on the given harness session ("" for none).
 func (e *env) runBuild(author int64, session string) {
 	e.t.Helper()
-	g := e.lease(author, []string{"author"}, nil)
+	g := e.lease(author, []string{"claude"}, nil)
 	if g == nil {
 		e.t.Fatal("build's work job was not leased")
 	}
@@ -54,7 +54,7 @@ func (e *env) shipJob(res CreatePlanResult) int64 {
 // ended on — and the prompt says a new task follows in the same session.
 func TestContinueResumesDepAuthorSession(t *testing.T) {
 	e := newEnv(t)
-	author := e.agented("author", "claude", "implement")
+	author := e.claudeAgent("author", "claude", "implement")
 	res := e.continuePlan("answer")
 	ship := res.Tasks[1].TaskID
 
@@ -63,8 +63,8 @@ func TestContinueResumesDepAuthorSession(t *testing.T) {
 	if mode := e.str("SELECT mode FROM jobs WHERE id = ?", job); mode != string(ModeSession) {
 		t.Errorf("ship's work job mode = %q, want session", mode)
 	}
-	if harness := e.str("SELECT harness FROM jobs WHERE id = ?", job); harness != "author" {
-		t.Errorf("ship's work job harness = %q, want the dep author's own %q", harness, "author")
+	if harness := e.str("SELECT harness FROM jobs WHERE id = ?", job); harness != "claude" {
+		t.Errorf("ship's work job harness = %q, want the dep author's own %q", harness, "claude")
 	}
 	if agent := e.int("SELECT COALESCE(require_agent, 0) FROM jobs WHERE id = ?", job); agent != e.agentOf(author) {
 		t.Errorf("ship's work job required agent = %d, want the dep author's %d", agent, e.agentOf(author))
@@ -81,10 +81,10 @@ func TestContinueResumesDepAuthorSession(t *testing.T) {
 	if sid := e.str("SELECT harness_session_id FROM sessions WHERE key = ?", keyOf(ship)); sid != "hs-build-1" {
 		t.Errorf("ship's key session = %q, want hs-build-1", sid)
 	}
-	if g := e.lease(e.runner2, []string{"author"}, nil); g != nil {
+	if g := e.lease(e.runner2, []string{"claude"}, nil); g != nil {
 		t.Errorf("runner2 leased ship's job (%d), want the session's affinity to keep it", g.JobID)
 	}
-	g := e.lease(author, []string{"author"}, nil)
+	g := e.lease(author, []string{"claude"}, nil)
 	if g == nil || g.JobID != job {
 		t.Fatalf("the dep author leased %+v, want ship's job %d", g, job)
 	}
@@ -143,18 +143,18 @@ func TestContinueFallsBackFresh(t *testing.T) {
 			e.eng.cfg.Caps.Account = map[string]int{"claude": 0}
 		}},
 		{name: "agent outside the task's tier", session: "hs-build-1", mutate: func(t *testing.T, e *env) {
-			e.eng.cfg.Caps.Tier = map[string]string{"author/claude-1": "heavy"}
+			e.eng.cfg.Caps.Tier = map[string]string{"claude/claude-1": "heavy"}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
-			author := e.agented("author", "claude", "implement")
+			author := e.claudeAgent("author", "claude", "implement")
 			res := e.continuePlan("answer")
 			var g *LeaseGrant
 			if tc.agentLess {
 				g = e.leaseAny(e.runner1)
 			} else {
-				g = e.lease(author, []string{"author"}, nil)
+				g = e.lease(author, []string{"claude"}, nil)
 			}
 			if g == nil {
 				t.Fatal("build's work job was not leased")
@@ -185,7 +185,7 @@ func TestContinueFallsBackFresh(t *testing.T) {
 // fresh attempt (§5.6), never a resume of the dep author's session.
 func TestContinueRestartStartsFresh(t *testing.T) {
 	e := newEnv(t)
-	author := e.agented("author", "claude", "implement")
+	author := e.claudeAgent("author", "claude", "implement")
 	res := e.continuePlan("answer")
 	ship := res.Tasks[1].TaskID
 
@@ -196,7 +196,7 @@ func TestContinueRestartStartsFresh(t *testing.T) {
 	}
 	// Fail ship's run past every escalation step so it parks.
 	e.exec("UPDATE tasks SET effective_tier = 'heavy', effective_effort = 'high' WHERE id = ?", ship)
-	g := e.lease(author, []string{"author"}, nil)
+	g := e.lease(author, []string{"claude"}, nil)
 	if ans := e.complete(g, Completion{Result: `{"status":"failed","summary":"cannot"}`}); ans != AnsOK {
 		t.Fatalf("complete ship's first run: %s", ans)
 	}
@@ -286,7 +286,7 @@ func TestContinueValidationRefused(t *testing.T) {
 // done task's session the same way a created one does.
 func TestAmendAddedTaskContinues(t *testing.T) {
 	e := newEnv(t)
-	author := e.agented("author", "claude", "implement")
+	author := e.claudeAgent("author", "claude", "implement")
 	res, err := e.eng.CreatePlan(e.ctx, e.project, "amend continue", []PlanTask{
 		{Name: "build", Spec: "build it", Class: "answer"},
 	})
@@ -315,7 +315,7 @@ func TestAmendAddedTaskContinues(t *testing.T) {
 // not the default branch or the other dep's.
 func TestContinueMultiDepsBaseIsTheContinuedDep(t *testing.T) {
 	e := newEnv(t)
-	author := e.agented("author", "claude", "implement")
+	author := e.claudeAgent("author", "claude", "implement")
 	res, err := e.eng.CreatePlan(e.ctx, e.project, "multi", []PlanTask{
 		{Name: "a", Spec: "a", Class: "answer"},
 		{Name: "b", Spec: "b", Class: "answer"},
@@ -336,7 +336,7 @@ func TestContinueMultiDepsBaseIsTheContinuedDep(t *testing.T) {
 	// branch and resumes a's author session.
 	sessions := map[int64]string{a: "hs-a-1", b: "hs-b-1"}
 	for range []int{0, 1} {
-		g := e.lease(author, []string{"author"}, nil)
+		g := e.lease(author, []string{"claude"}, nil)
 		if g == nil {
 			t.Fatal("a dep's work job was not leased")
 		}
@@ -412,7 +412,7 @@ func TestContinueBaseConflictRefused(t *testing.T) {
 // dependent resumes the author's session id, never the reviewer's.
 func TestContinueAfterCheckReviewApproval(t *testing.T) {
 	e := newEnv(t)
-	author := e.agented("author", "anthropic", "implement")
+	author := e.claudeAgent("author", "anthropic", "implement")
 	reviewer := e.agented("reviewer", "google", "implement", "review")
 	res, err := e.eng.CreatePlan(e.ctx, e.project, "reviewed continue", []PlanTask{
 		{Name: "build", Spec: "build it"},
@@ -423,7 +423,7 @@ func TestContinueAfterCheckReviewApproval(t *testing.T) {
 	}
 	build, ship := res.Tasks[0].TaskID, res.Tasks[1].TaskID
 
-	g := e.lease(author, []string{"author"}, nil)
+	g := e.lease(author, []string{"claude"}, nil)
 	if g == nil {
 		t.Fatal("build's work job was not leased")
 	}
@@ -473,7 +473,7 @@ func TestContinueAfterCheckReviewApproval(t *testing.T) {
 	if got := e.lease(reviewer, []string{"reviewer"}, nil); got != nil {
 		t.Errorf("the reviewer leased ship's job (%d), want the author's pin to keep it", got.JobID)
 	}
-	ag := e.lease(author, []string{"author"}, nil)
+	ag := e.lease(author, []string{"claude"}, nil)
 	if ag == nil || ag.JobID != job {
 		t.Fatalf("the author leased %+v, want ship's job %d", ag, job)
 	}
@@ -486,12 +486,13 @@ func TestContinueAfterCheckReviewApproval(t *testing.T) {
 // author's latest work job's — an attempt that moved to another agent
 // continues from that agent, not the first.
 func TestContinuePlacementReadsTheDepAuthor(t *testing.T) {
-	// The agents serve the heavy tier the task asks (issue #263's floor).
+	// The author serves the heavy tier the task asks (issue #263's floor).
+	// The other agent joins it after the first park, so the continuation
+	// setup does not spend the ladder's extra heavy attempt.
 	e := newEnvCfg(t, func(c *Config) {
-		c.Caps.Tier = map[string]string{"author/claude-1": "heavy", "other/codex-1": "heavy"}
+		c.Caps.Tier = map[string]string{"claude/claude-1": "heavy"}
 	})
-	author := e.agented("author", "claude", "implement")
-	other := e.agented("other", "codex", "implement")
+	author := e.claudeAgent("author", "claude", "implement")
 	res := e.continuePlan("answer")
 	build, ship := res.Tasks[0].TaskID, res.Tasks[1].TaskID
 
@@ -500,7 +501,7 @@ func TestContinuePlacementReadsTheDepAuthor(t *testing.T) {
 	// continue placement matches its heavy author (issue #263's floor).
 	e.exec("UPDATE tasks SET effective_tier = 'heavy', effective_effort = 'high' WHERE id = ?", build)
 	e.exec("UPDATE tasks SET effective_tier = 'heavy' WHERE id = ?", ship)
-	g := e.lease(author, []string{"author"}, nil)
+	g := e.lease(author, []string{"claude"}, nil)
 	if g == nil {
 		t.Fatal("build's work job was not leased")
 	}
@@ -510,12 +511,14 @@ func TestContinuePlacementReadsTheDepAuthor(t *testing.T) {
 	if state := e.str("SELECT state FROM tasks WHERE id = ?", build); state != taskNeedsForeman {
 		t.Fatalf("build state = %q, want needs_foreman", state)
 	}
+	e.eng.cfg.Caps.Tier["claude/codex-1"] = "heavy"
+	other := e.claudeAgent("other", "codex", "implement")
 	if _, err := e.eng.RestartTask(e.ctx, e.project, build, "again"); err != nil {
 		t.Fatalf("restart build: %v", err)
 	}
 	// The restart is unpinned: the other agent takes it and authors the
 	// approved result, ending on its own session.
-	g = e.lease(other, []string{"other"}, nil)
+	g = e.lease(other, []string{"claude"}, nil)
 	if g == nil {
 		t.Fatal("the restart was not leased")
 	}
@@ -540,9 +543,9 @@ func TestContinuePlacementReadsTheDepAuthor(t *testing.T) {
 // task's own, so a heavy dep author still continues a heavy dependent.
 func TestContinueTierReadsTheTask(t *testing.T) {
 	e := newEnvCfg(t, func(c *Config) {
-		c.Caps.Tier = map[string]string{"author/claude-1": "heavy"}
+		c.Caps.Tier = map[string]string{"claude/claude-1": "heavy"}
 	})
-	author := e.agented("author", "claude", "implement")
+	author := e.claudeAgent("author", "claude", "implement")
 	res, err := e.eng.CreatePlan(e.ctx, e.project, "heavy continued", []PlanTask{
 		{Name: "build", Spec: "build it", Class: "answer", Tier: "heavy"},
 		{Name: "ship", Spec: "ship it", Class: "answer", Deps: []string{"build"}, Continue: "build", Tier: "heavy"},
@@ -554,5 +557,57 @@ func TestContinueTierReadsTheTask(t *testing.T) {
 	job := e.shipJob(res)
 	if mode := e.str("SELECT mode FROM jobs WHERE id = ?", job); mode != string(ModeSession) {
 		t.Errorf("mode = %q, want session: the heavy author is in the heavy task's tier", mode)
+	}
+}
+
+// TestContinueOnAnUnlistedHarnessStartsFresh: a dep author on a harness
+// not shown to work in the directory it is started in is not resumed: the
+// continuing task's first job is the ordinary fresh one, on the dep's
+// branch, and holds no session of the dep.
+func TestContinueOnAnUnlistedHarnessStartsFresh(t *testing.T) {
+	for _, harness := range []string{"codex", "opencode", "qwen-code", "kimi", "no-such-harness"} {
+		t.Run(harness, func(t *testing.T) {
+			e := newEnv(t)
+			author := e.agented(harness, "someone", "implement")
+			res := e.continuePlan("answer")
+			build, ship := res.Tasks[0].TaskID, res.Tasks[1].TaskID
+			g := e.lease(author, []string{harness}, nil)
+			if g == nil {
+				t.Fatal("build's work job was not leased")
+			}
+			c := doneOn(branchOf(build), "")
+			c.SessionID = "hs-build-1"
+			if ans := e.complete(g, c); ans != AnsOK {
+				t.Fatalf("complete build: %s", ans)
+			}
+			job := e.shipJob(res)
+			if got := e.str("SELECT mode || ':' || COALESCE(harness, '') || ':' || COALESCE(require_agent, 0) FROM jobs WHERE id = ?", job); got != "fresh::0" {
+				t.Errorf("mode, harness and pin = %q, want fresh::0", got)
+			}
+			if got, want := e.str("SELECT prompt FROM jobs WHERE id = ?", job), prompt.ComposeWorkerPrompt("ship it", "", ""); got != want {
+				t.Errorf("prompt = %q\nwant the ordinary worker prompt\n%q", got, want)
+			}
+			if got := e.str("SELECT base_ref FROM tasks WHERE id = ?", ship); got != branchOf(build) {
+				t.Errorf("base_ref = %q, want the continued dep's branch %q", got, branchOf(build))
+			}
+			if n := e.int("SELECT COUNT(*) FROM sessions WHERE key = ? AND harness_session_id = 'hs-build-1'", keyOf(ship)); n != 0 {
+				t.Errorf("ship's key holds the dep's session id")
+			}
+			st, err := e.eng.Status(e.ctx, e.project)
+			if err != nil {
+				t.Fatal(err)
+			}
+			named := ""
+			for _, p := range st.Plans {
+				for _, tk := range p.Tasks {
+					if tk.ID == ship {
+						named = tk.Continues
+					}
+				}
+			}
+			if named != "build" {
+				t.Errorf("status continues = %q, want build", named)
+			}
+		})
 	}
 }

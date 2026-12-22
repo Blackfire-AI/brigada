@@ -1,8 +1,20 @@
-// Package claude drives the Claude Code CLI headless (design §5.2): one
-// run per job, `claude -p` with stream-json output, resumed by session
-// id when the job carries one. The CLI's own login state — its tokens,
-// its configuration — is the ambient environment's business; brigada
-// adds nothing of its own to it and takes the runner's share back out.
+// Package claude drives the Claude Code CLI headless (design §5.2):
+// one run per job, `claude -p` with stream-json output, resumed by
+// session id when the job carries one. Everywhere but on macOS a
+// headless job runs with CLAUDE_CONFIG_DIR naming a brigada-owned
+// directory (internal/adapter/harnesshome) that holds two links to
+// the user's sign-in file and session store and nothing of the user's
+// settings, plugins, hooks, instructions or skills, so the user's own
+// configuration is out of reach of a repository job, while brigada's
+// own BRIGADA_ share is taken back out of the environment. The
+// sign-in is still the user's: the linked file, or the key variables
+// of the ambient environment. On macOS the CLI keeps the sign-in in
+// the Keychain, under an entry keyed to the configuration directory,
+// so a headless claude job there keeps the user's own directory and
+// still loads the user's claude settings, plugins, hooks and
+// instructions; the flags are the same on every system. The
+// interactive attach keeps the user's own directory and
+// configuration, whose settings it loads.
 package claude
 
 import (
@@ -12,13 +24,17 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
-	"github.com/Blackfire-AI/brigada/internal/mcp"
+	"github.com/Blackfire-AI/brigada/internal/adapter/harnesshome"
+	"github.com/Blackfire-AI/brigada/internal/bridge"
 )
 
 // Adapter drives the official claude CLI (2.x) in its headless print
@@ -30,12 +46,30 @@ type Adapter struct {
 	Binary string
 
 	// NoReadScope is the agent's read-scope= switch turned off (§4.1): a
-	// foreman session then installs no read-scope hook. The zero value
-	// keeps the hook, so the switch defaults to on.
+	// foreman session then installs no read-scope hook; an attach still
+	// refuses the unregistered tools. The zero value keeps the hook, so
+	// the switch defaults to on.
 	NoReadScope bool
+
+	// goos is the system Command builds for, a GOOS value; empty is the
+	// host's. Only tests set it, to pin both branches on any host.
+	goos string
 }
 
-// readScopeOn reports whether a foreman session installs the read-scope hook.
+// keepsUserHome reports whether a headless job runs on the user's own
+// claude configuration directory instead of a brigada-owned one: on
+// macOS, where the CLI's sign-in is a Keychain entry keyed to that
+// directory, so a job on another directory finds no sign-in.
+func (a *Adapter) keepsUserHome() bool {
+	goos := a.goos
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	return goos == "darwin"
+}
+
+// readScopeOn reports whether a foreman session installs the read-scope
+// hook.
 func (a *Adapter) readScopeOn() bool { return !a.NoReadScope }
 
 // workerPermissionMode is the --permission-mode a worker runs under when
@@ -65,20 +99,26 @@ func permissionFlags(perm string) (mode string, allowed []string) {
 	return perm, nil
 }
 
-// foremanToolScope is the foreman's tool scope (§4): brigada's MCP
-// tools — the bridge's whole offer, in the mcp__<server>__<tool>
+// headlessBuiltins is the closed --tools list of a headless foreman turn
+// (§4): no other built-in tool, later CLI additions, subagents or skills.
+// An attach has none.
+const headlessBuiltins = "Read,Grep,Glob,ToolSearch"
+
+// foremanToolScope is the foreman's allow and deny lists (§4): brigada's
+// MCP tools — the bridge's whole offer, in the mcp__<server>__<tool>
 // spelling the CLI names them by — alone. The read-only file tools
 // carry no allow rule: their confinement to the session's one allowed
 // root, the reading checkout, is the read-scope hook in the session's
-// settings (foremanSettingsJSON), which refuses a Read, Grep or Glob
-// outside the root whatever any allow rule says, and binds subagents
-// too. The deny side names the shell, every editing tool, the notebook
+// settings (foremanSettingsWith), which refuses a Read, Grep or Glob
+// outside the root whatever any allow rule says, and on an attach binds
+// subagents too (a headless turn offers none under headlessBuiltins).
+// The deny side names the shell, every editing tool, the notebook
 // reader and the web tools, so no permission mode and no allow rule the
 // user's own settings carry can let one through: the foreman never
-// edits code and reads no wider than the checkout.
+// edits code and reads no wider than the checkout. An attach leaves the unregistered tools to the hook.
 func foremanToolScope() (allowed, disallowed []string) {
-	for _, name := range mcp.ToolNames() {
-		allowed = append(allowed, "mcp__"+mcp.ServerName+"__"+name)
+	for _, name := range bridge.ToolNames() {
+		allowed = append(allowed, "mcp__"+bridge.ServerName+"__"+name)
 	}
 	return allowed, []string{"Bash", "Edit", "NotebookEdit", "NotebookRead", "Write", "WebFetch", "WebSearch"}
 }
@@ -131,8 +171,46 @@ func (a *Adapter) ProbeCommand(ctx context.Context) *exec.Cmd {
 // product (§1.4), not the worker's neighbors' business. The environment
 // is the runner's ambient set minus brigada's own share of it (§5.1):
 // every BRIGADA_-prefixed variable is dropped, so no runner token or
-// engine secret rides along, while the CLI's login state — untouched —
-// is exactly what it needs to run.
+// engine secret rides along.
+//
+// On macOS that set is the whole environment: an ambient
+// CLAUDE_CONFIG_DIR passes through unchanged, none is added when none is
+// set, and no brigada-owned directory is made. The CLI keeps the sign-in
+// in the Keychain there, under an entry keyed to the configuration
+// directory (its documentation; not tried on a Mac), so a job on another
+// directory would find no sign-in. A headless job on macOS therefore
+// still loads the user's claude settings, plugins, hooks and
+// instructions through --setting-sources user; the flags below are the
+// same and bind it as elsewhere.
+//
+// On every other system every headless kind runs with
+// CLAUDE_CONFIG_DIR naming a brigada-owned directory
+// (internal/adapter/harnesshome) that holds two links,
+// .credentials.json to the user's sign-in file and projects to the
+// session store, each made only while its target exists, and nothing
+// of the user's settings, plugins, hooks, instructions or skills, so
+// --setting-sources user loads no user settings file of theirs. The
+// user's claude home those links point into is the directory the
+// ambient CLAUDE_CONFIG_DIR names when it is set to a non-empty
+// value, else .claude under the home directory, read before the
+// variable is replaced. The variable is set after workerEnv: its
+// ambient entry is dropped and the adapter's appended once, and an
+// error ensuring the directory fails the command with the path named.
+// The sign-in is still the user's — the linked credential file or the
+// key variables of the ambient environment — while the interactive
+// attach keeps the user's own CLAUDE_CONFIG_DIR and configuration.
+// .claude.json follows CLAUDE_CONFIG_DIR (settled live on claude
+// 2.1.350, which created <CLAUDE_CONFIG_DIR>/.claude.json and left
+// <HOME>/.claude.json's existence, mtime and size unchanged), so the
+// job's global CLI state stays in the brigada directory too. A live
+// worker run of claude 2.1.350 on this layout ended with a success
+// result line through the linked sign-in, ran no planted SessionStart
+// hook, printed none of the planted canary sentence or skill, plugin,
+// agent or rule names, and left its transcript under
+// <HOME>/.claude/projects through the projects link, with only the
+// two links and the CLI's own runtime state (.claude.json,
+// .last-cleanup, backups/, plugins/, sessions/) in the brigada
+// directory and no process left behind.
 func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*exec.Cmd, error) {
 	binary := a.Binary
 	if binary == "" {
@@ -165,9 +243,9 @@ func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*ex
 	mode, allowed := permissionFlags(job.Permission)
 	var disallowed []string
 	foreman := job.MCPConfig != ""
-	if foreman && job.Permission == "" {
-		// A foreman turn with no agent mode takes acceptEdits, not the
-		// worker's bypass: its own tool scope below is brigada's.
+	if foreman {
+		// A foreman turn runs under acceptEdits whatever the agent's
+		// permission= says: its tool scope below is brigada's.
 		mode = "acceptEdits"
 	}
 	args = append(args, "--permission-mode", mode)
@@ -190,16 +268,23 @@ func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*ex
 	// A task's tool grants (§6.1) widen a pattern-scoped claude worker's
 	// allowlist — appended, never removing anything — and only when the
 	// resolved permission is a pattern list. A mode-valued permission
-	// (including the default bypassPermissions) and a foreman keep their
-	// own scope; a non-claude adapter never reads them at all.
+	// (including the default bypassPermissions) keeps its own scope, as
+	// a foreman keeps brigada's; a non-claude adapter never reads them at all.
 	if !foreman && len(job.ToolGrants) > 0 && len(allowed) > 0 {
 		allowed = append(allowed, job.ToolGrants...)
 	}
-	if len(allowed) > 0 {
-		args = append(args, append([]string{"--allowedTools"}, allowed...)...)
-	}
-	if len(disallowed) > 0 {
-		args = append(args, append([]string{"--disallowedTools"}, disallowed...)...)
+	if foreman {
+		// Close the built-in list and pass each scope list as one
+		// comma-separated value: Claude Code 2.1.333+ refuses some
+		// variadic lists at launch. Workers and reviews stay variadic.
+		args = append(args, "--tools", headlessBuiltins, "--allowedTools", strings.Join(allowed, ","), "--disallowedTools", strings.Join(disallowed, ","))
+	} else {
+		if len(allowed) > 0 {
+			args = append(args, append([]string{"--allowedTools"}, allowed...)...)
+		}
+		if len(disallowed) > 0 {
+			args = append(args, append([]string{"--disallowedTools"}, disallowed...)...)
+		}
 	}
 	// The extra repositories' checkouts (§5.8) sit outside the worktree
 	// the command runs in: one --add-dir per directory lets the file
@@ -207,13 +292,30 @@ func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*ex
 	for _, dir := range job.ReadDirs {
 		args = append(args, "--add-dir", dir)
 	}
+	env := workerEnv(os.Environ())
+	if !a.keepsUserHome() {
+		// The user's claude home is read from the ambient environment before
+		// CLAUDE_CONFIG_DIR gives the command the brigada-owned one.
+		user, err := userClaudeHome()
+		if err != nil {
+			return nil, fmt.Errorf("claude: %w", err)
+		}
+		home, err := harnesshome.Ensure("claude", harnesshome.Links{
+			".credentials.json": filepath.Join(user, ".credentials.json"),
+			"projects":          filepath.Join(user, "projects"),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("claude: %w", err)
+		}
+		env = headlessEnv(env, home)
+	}
 	cmd := exec.Command(binary, args...)
 	if cmd.Err != nil {
 		return nil, cmd.Err
 	}
 	cmd.Dir = workdir
 	cmd.Stdin = strings.NewReader(job.Prompt)
-	cmd.Env = workerEnv(os.Environ())
+	cmd.Env = env
 	return cmd, nil
 }
 
@@ -223,8 +325,9 @@ const statusLineRefreshSeconds = 3
 
 // AttachCommand implements adapter.Interactive (§4.2 item 1): the CLI
 // interactive — no -p, no stream to parse — with the opening prompt as
-// its initial prompt, carrying the bridge and the foreman's tool scope
-// exactly as a headless turn does. The session flags are the write-back
+// its initial prompt, carrying the bridge and the foreman's allow and
+// deny lists less the unregistered tools, without a headless turn's closed --tools list (so subagents
+// and the user's skills stay available). The session flags are the write-back
 // made possible (§4.2): a resume forks the CLI's session ids, so the
 // attach resumes the key's session and forks it onto the client's
 // --session-id, which the client generated and will release with —
@@ -286,13 +389,17 @@ func (a *Adapter) AttachCommand(job adapter.Job, workdir, resumeSessionID, newSe
 	// against any allow rule the user's own settings load, so the chat
 	// reads no wider than a headless turn does. The status bar rides
 	// the same settings, beside the hook, for this session alone; the
-	// user's own settings files are never touched.
-	settings, err := foremanSettingsWith(workdir, job.StatusLine, a.readScopeOn())
+	// user's own settings files are never touched. A second hook group
+	// refuses the unregistered tools, whatever the read-scope switch says.
+	settings, err := attachSettingsWith(workdir, job.StatusLine, a.readScopeOn())
 	if err != nil {
 		return nil, fmt.Errorf("claude: %w", err)
 	}
 	args = append(args, "--settings", settings)
 	allowed, disallowed := foremanToolScope()
+	disallowed = slices.DeleteFunc(disallowed, func(name string) bool {
+		return slices.Contains(unregisteredTools, name)
+	})
 	args = append(args, append([]string{"--allowedTools"}, allowed...)...)
 	args = append(args, append([]string{"--disallowedTools"}, disallowed...)...)
 	cmd := exec.Command(binary, args...)
@@ -300,18 +407,28 @@ func (a *Adapter) AttachCommand(job adapter.Job, workdir, resumeSessionID, newSe
 		return nil, cmd.Err
 	}
 	cmd.Dir = workdir
-	cmd.Env = workerEnv(os.Environ())
+	cmd.Env = append(workerEnv(os.Environ()), job.Env...)
 	return cmd, nil
 }
+
+// ChatProof implements adapter.ChatProver: claude starts the bridge only
+// once a chat is under way, past the question whether to trust the folder.
+func (a *Adapter) ChatProof(*exec.Cmd, string) adapter.ChatProof { return adapter.ProofBridge }
 
 // envPrefix marks brigada's own variables: the runner's token, the
 // engine's socket and anything else the orchestrator rides in its
 // environment. None of it is the worker's to see.
 const envPrefix = "BRIGADA_"
 
-// workerEnv is the ambient environment minus everything brigada-prefixed.
-// What is left is the machine's and the CLI's own — PATH, HOME, the
-// vendor's tokens — which the worker needs to run and to push (§5.3).
+// workerEnv is the ambient environment minus everything
+// brigada-prefixed. What is left is the machine's and the CLI's own —
+// PATH, HOME, the vendor's tokens, and the ambient CLAUDE_CONFIG_DIR
+// when one is set — which the worker needs to run and to push (§5.3).
+// On macOS Command runs a headless job on this set as it is;
+// elsewhere it adds the brigada-owned configuration directory after
+// this set, dropping that ambient CLAUDE_CONFIG_DIR entry and
+// appending the brigada directory's once; AttachCommand builds on
+// this set alone and keeps the user's own CLAUDE_CONFIG_DIR.
 func workerEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
@@ -321,6 +438,40 @@ func workerEnv(env []string) []string {
 		out = append(out, kv)
 	}
 	return out
+}
+
+// claudeConfigDirVar is the variable that names the directory the CLI
+// takes as its configuration home: its settings, plugins, hooks,
+// instructions and skills, its sign-in file .credentials.json and its
+// session store projects.
+const claudeConfigDirVar = "CLAUDE_CONFIG_DIR"
+
+// userClaudeHome is the user's own claude home, the directory the links
+// of a headless job's configuration directory point into: the directory
+// the ambient CLAUDE_CONFIG_DIR names when it is set to a non-empty
+// value, else .claude under the home directory. An error names what
+// could not be resolved.
+func userClaudeHome() (string, error) {
+	if home := os.Getenv(claudeConfigDirVar); home != "" {
+		return home, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("the user's claude home: %w", err)
+	}
+	return filepath.Join(home, ".claude"), nil
+}
+
+// headlessEnv is workerEnv's set for a headless job off macOS, which
+// runs with CLAUDE_CONFIG_DIR naming home, the brigada-owned
+// directory: the ambient entry of CLAUDE_CONFIG_DIR, which names the
+// user's, is dropped and the adapter's own appended once, so the
+// command's environment carries exactly one. workerEnv itself is left
+// alone: the attach is built on it and keeps the user's own
+// directory.
+func headlessEnv(env []string, home string) []string {
+	env = slices.DeleteFunc(env, func(kv string) bool { return strings.HasPrefix(kv, claudeConfigDirVar+"=") })
+	return append(env, claudeConfigDirVar+"="+home)
 }
 
 // lineJSON is one line of the CLI's stream-json output: one JSON object
@@ -432,11 +583,11 @@ func (a *Adapter) ParseErrEvent(line []byte) (adapter.Event, bool) {
 				return ev, true
 			}
 		case "error":
-			return phraseEvent(stderrPhrases, string(trimmed))
+			return textEvent(stderrPhrases, string(trimmed))
 		}
 		return adapter.Event{}, false
 	}
-	return phraseEvent(stderrPhrases, string(trimmed))
+	return textEvent(stderrPhrases, string(trimmed))
 }
 
 // assistantEvent reads one assistant message. A message that calls a
@@ -488,38 +639,100 @@ func resultEvent(lj lineJSON) (adapter.Event, bool) {
 	return adapter.Event{Kind: adapter.EvMessage, Text: lj.Result}, true
 }
 
-// errorPhrase is one row of a phrase table: what a failure's text looks
-// like, case-insensitively, and the kind each sorts into. First match
-// wins; extend the table, not the code.
-type errorPhrase struct {
-	kind   adapter.ErrorKind
-	phrase string
-}
-
 // errorPhrases is the broad table an error result's text sorts by: an
 // error result is the CLI's own verdict on the whole run, so its text
 // can afford loose phrases.
-var errorPhrases = []errorPhrase{
+var errorPhrases = []adapter.ErrorPhrase{
 	// A resume the CLI cannot do: the session is gone (§5.6), and
 	// the answer is a fresh run in place, not another resume.
-	{adapter.ErrResumeFailed, "no conversation found"},
-	{adapter.ErrResumeFailed, "conversation not found"},
-	{adapter.ErrResumeFailed, "session not found"},
-	{adapter.ErrResumeFailed, "no session found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "no conversation found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "conversation not found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "session not found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "no session found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "requires a valid session id or session title"},
+	// A spent Console prepaid balance (https://code.claude.com/docs/en/errors#credit-balance-is-too-low,
+	// read 2026-12-16: "Your Console organization has run out of prepaid
+	// credits", answered by adding credits): only money brings it back.
+	{Kind: adapter.ErrBalance, Phrase: "credit balance is too low"},
+	{Kind: adapter.ErrBalance, Phrase: "credit balance too low"},
+	// Missing usage-credit entitlements (https://code.claude.com/docs/en/errors,
+	// read 2026-12-16: "Usage credits required for 1M context" is "an
+	// entitlement check, not a quota exhaustion"; "Claude stopped here
+	// because <model> now requires usage credits" is answered by switching
+	// models or enabling credits), not an exhausted window or balance.
+	{Kind: adapter.ErrModel, Phrase: "usage credits required for 1m context"},
+	{Kind: adapter.ErrModel, Phrase: "now requires usage credits"},
 	// The account's quota window (§8): the account cools, the job moves.
-	{adapter.ErrLimit, "usage limit"},
-	{adapter.ErrLimit, "rate limit"},
-	{adapter.ErrLimit, "limit reached"},
-	{adapter.ErrLimit, "try again at"},
-	{adapter.ErrLimit, "hit your session limit"},
-	{adapter.ErrLimit, "hit your 5-hour limit"},
-	{adapter.ErrLimit, "hit your weekly limit"},
+	// A server-side throttle is a limit with no quota window of its own
+	// (https://code.claude.com/docs/en/errors, read 2026-12-16: "Server is
+	// temporarily limiting requests" is "a short-lived throttle that is
+	// unrelated to your plan quota", and "Request rejected (429)" means
+	// the provider, gateway or proxy is limiting requests): it cools half
+	// an hour unless the text names a reset time itself. Both rows stand
+	// before "usage limit" because the first text contains those words.
+	{Kind: adapter.ErrLimit, Phrase: "server is temporarily limiting requests", RetryAfter: throttleCooldown},
+	{Kind: adapter.ErrLimit, Phrase: "request rejected (429)", RetryAfter: throttleCooldown},
+	// The service at capacity (https://code.claude.com/docs/en/errors#api-error-repeated-529-overloaded-errors,
+	// read 2026-12-16: "API Error: Repeated 529 Overloaded errors. The API
+	// is at capacity", "The API is temporarily at capacity across all
+	// users"): the whole service says so, so it cools like a throttle. A
+	// 5xx answer prints "the status code and the API's error message"
+	// (#api-error-500-internal-server-error), 529 among them.
+	{Kind: adapter.ErrLimit, Phrase: "api error: repeated 529 overloaded errors", RetryAfter: throttleCooldown},
+	{Kind: adapter.ErrLimit, Phrase: "api error: 529 ", RetryAfter: throttleCooldown},
+	{Kind: adapter.ErrLimit, Phrase: "usage limit"},
+	{Kind: adapter.ErrLimit, Phrase: "rate limit"},
+	// Spend limits and pooled budgets (https://code.claude.com/docs/en/errors,
+	// read 2026-12-16): "When one of your plan's windows is what ran out,
+	// the message also says when that window resets ... and access returns
+	// then without anyone raising the limit", and a dated gateway cap
+	// resets at 00:00 UTC on that date, so they are limits, not balances.
+	// "Usage credits ran out before the response was finished." points at
+	// adding usage credits without ruling out a window reset. "spend limit
+	// reached" stands before "limit reached".
+	{Kind: adapter.ErrLimit, Phrase: "you've hit your monthly spend limit"},
+	{Kind: adapter.ErrLimit, Phrase: "you've hit your individual spend limit"},
+	{Kind: adapter.ErrLimit, Phrase: "you've hit your org's monthly spend limit"},
+	{Kind: adapter.ErrLimit, Phrase: "you've hit your channel's monthly spend limit"},
+	{Kind: adapter.ErrLimit, Phrase: "you've hit your individual usage limit"},
+	{Kind: adapter.ErrLimit, Phrase: "you've hit your team's shared budget"},
+	{Kind: adapter.ErrLimit, Phrase: "this request exceeds your group's budget"},
+	{Kind: adapter.ErrLimit, Phrase: "usage credits ran out before the response was finished."},
+	{Kind: adapter.ErrLimit, Phrase: "spend limit reached"},
+	{Kind: adapter.ErrLimit, Phrase: "limit reached"},
+	{Kind: adapter.ErrLimit, Phrase: "try again at"},
+	{Kind: adapter.ErrLimit, Phrase: "hit your session limit"},
+	{Kind: adapter.ErrLimit, Phrase: "hit your 5-hour limit"},
+	{Kind: adapter.ErrLimit, Phrase: "hit your weekly limit"},
+	// https://code.claude.com/docs/en/errors#usage-limits names the Opus
+	// and Sonnet limits as applying only to requests to that model family.
+	{Kind: adapter.ErrLimit, Phrase: "hit your opus limit"},
+	{Kind: adapter.ErrLimit, Phrase: "hit your sonnet limit"},
 	// The CLI's login (§8): the agent is broken until a probe passes.
-	{adapter.ErrAuth, "invalid api key"},
-	{adapter.ErrAuth, "please run /login"},
-	{adapter.ErrAuth, "not logged in"},
-	{adapter.ErrAuth, "authentication"},
-	{adapter.ErrAuth, "unauthorized"},
+	{Kind: adapter.ErrAuth, Phrase: "invalid api key"},
+	{Kind: adapter.ErrAuth, Phrase: "please run /login"},
+	{Kind: adapter.ErrAuth, Phrase: "not logged in"},
+	{Kind: adapter.ErrAuth, Phrase: "authentication"},
+	{Kind: adapter.ErrAuth, Phrase: "unauthorized"},
+	// The vendor not answering (https://code.claude.com/docs/en/errors,
+	// read 2026-12-16), retried as infra with no strike: a 5xx answer
+	// ("Claude Code shows the status code and the API's error message for
+	// any 5xx response", "API Error: 500 Internal server error", "API
+	// Error: 502 Bad Gateway"), which the page calls usually temporary and
+	// not a service-wide overload; "API Error: No response from API";
+	// "API Error: Stream idle timeout - no chunks received"; and "The
+	// response stalled before a response was produced".
+	{Kind: adapter.ErrInfra, Phrase: "api error: 500 "},
+	{Kind: adapter.ErrInfra, Phrase: "api error: 502 "},
+	{Kind: adapter.ErrInfra, Phrase: "api error: 503 "},
+	{Kind: adapter.ErrInfra, Phrase: "api error: 504 "},
+	{Kind: adapter.ErrInfra, Phrase: "api error: no response from api"},
+	{Kind: adapter.ErrInfra, Phrase: "api error: stream idle timeout - no chunks received"},
+	{Kind: adapter.ErrInfra, Phrase: "the response stalled before a response was produced"},
+	// "Request timed out" (#request-timed-out, read 2026-12-16: "The API
+	// didn't respond before the connection deadline"). Broad table only: a
+	// tool or MCP server prints the same words on stderr.
+	{Kind: adapter.ErrInfra, Phrase: "request timed out"},
 }
 
 // stderrPhrases is the strict table stderr sorts by: only the failure
@@ -528,84 +741,311 @@ var errorPhrases = []errorPhrase{
 // authentication", a "rate limited, retrying" note — and a warning must
 // not fail a run that ended clean, so the broad substrings an error
 // result's text can afford earn no place here.
-var stderrPhrases = []errorPhrase{
-	{adapter.ErrResumeFailed, "no conversation found"},
-	{adapter.ErrResumeFailed, "conversation not found"},
-	{adapter.ErrResumeFailed, "session not found"},
-	{adapter.ErrResumeFailed, "no session found"},
-	{adapter.ErrLimit, "usage limit reached"},
-	{adapter.ErrLimit, "hit your session limit"},
-	{adapter.ErrLimit, "hit your 5-hour limit"},
-	{adapter.ErrLimit, "hit your weekly limit"},
-	{adapter.ErrAuth, "invalid api key"},
-	{adapter.ErrAuth, "please run /login"},
-	{adapter.ErrAuth, "not logged in"},
+var stderrPhrases = []adapter.ErrorPhrase{
+	// A Claude Code older than --tools exits 1 on stderr before any model runs.
+	{Kind: adapter.ErrCLITooOld, Phrase: "unknown option '--tools'"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "no conversation found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "conversation not found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "session not found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "no session found"},
+	{Kind: adapter.ErrResumeFailed, Phrase: "requires a valid session id or session title"},
+	// The final failures Claude Code prints in a non-interactive -p run
+	// (https://code.claude.com/docs/en/errors, read 2026-12-16), named in
+	// full; "server is temporarily limiting requests" and "request
+	// rejected (429)" are shown only after automatic retries end.
+	{Kind: adapter.ErrBalance, Phrase: "credit balance is too low"},
+	{Kind: adapter.ErrBalance, Phrase: "credit balance too low"},
+	{Kind: adapter.ErrModel, Phrase: "usage credits required for 1m context"},
+	{Kind: adapter.ErrModel, Phrase: "now requires usage credits"},
+	{Kind: adapter.ErrLimit, Phrase: "server is temporarily limiting requests", RetryAfter: throttleCooldown},
+	{Kind: adapter.ErrLimit, Phrase: "request rejected (429)", RetryAfter: throttleCooldown},
+	// The service at capacity (https://code.claude.com/docs/en/errors#api-error-repeated-529-overloaded-errors,
+	// read 2026-12-16: "API Error: Repeated 529 Overloaded errors. The API
+	// is at capacity", "The API is temporarily at capacity across all
+	// users"): the whole service says so, so it cools like a throttle. A
+	// 5xx answer prints "the status code and the API's error message"
+	// (#api-error-500-internal-server-error), 529 among them.
+	{Kind: adapter.ErrLimit, Phrase: "api error: repeated 529 overloaded errors", RetryAfter: throttleCooldown},
+	{Kind: adapter.ErrLimit, Phrase: "api error: 529 ", RetryAfter: throttleCooldown},
+	{Kind: adapter.ErrLimit, Phrase: "usage limit reached"},
+	{Kind: adapter.ErrLimit, Phrase: "you've hit your monthly spend limit"},
+	{Kind: adapter.ErrLimit, Phrase: "you've hit your individual spend limit"},
+	{Kind: adapter.ErrLimit, Phrase: "you've hit your org's monthly spend limit"},
+	{Kind: adapter.ErrLimit, Phrase: "you've hit your channel's monthly spend limit"},
+	{Kind: adapter.ErrLimit, Phrase: "you've hit your individual usage limit"},
+	{Kind: adapter.ErrLimit, Phrase: "you've hit your team's shared budget"},
+	{Kind: adapter.ErrLimit, Phrase: "this request exceeds your group's budget"},
+	{Kind: adapter.ErrLimit, Phrase: "usage credits ran out before the response was finished."},
+	{Kind: adapter.ErrLimit, Phrase: "spend limit reached"},
+	{Kind: adapter.ErrLimit, Phrase: "hit your session limit"},
+	{Kind: adapter.ErrLimit, Phrase: "hit your 5-hour limit"},
+	{Kind: adapter.ErrLimit, Phrase: "hit your weekly limit"},
+	// https://code.claude.com/docs/en/errors#usage-limits names the Opus
+	// and Sonnet limits as applying only to requests to that model family.
+	{Kind: adapter.ErrLimit, Phrase: "hit your opus limit"},
+	{Kind: adapter.ErrLimit, Phrase: "hit your sonnet limit"},
+	{Kind: adapter.ErrAuth, Phrase: "invalid api key"},
+	{Kind: adapter.ErrAuth, Phrase: "please run /login"},
+	{Kind: adapter.ErrAuth, Phrase: "not logged in"},
+	// As in the broad table.
+	{Kind: adapter.ErrInfra, Phrase: "api error: 500 "},
+	{Kind: adapter.ErrInfra, Phrase: "api error: 502 "},
+	{Kind: adapter.ErrInfra, Phrase: "api error: 503 "},
+	{Kind: adapter.ErrInfra, Phrase: "api error: 504 "},
+	{Kind: adapter.ErrInfra, Phrase: "api error: no response from api"},
+	{Kind: adapter.ErrInfra, Phrase: "api error: stream idle timeout - no chunks received"},
+	{Kind: adapter.ErrInfra, Phrase: "the response stalled before a response was produced"},
 }
 
-// phraseEvent sorts one piece of text by one table. Text that names
-// nothing in the table is not an event.
-func phraseEvent(table []errorPhrase, text string) (adapter.Event, bool) {
-	if adapter.IsModelRejectedText(text) {
-		return adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrModel, Text: text}, true
-	}
-	lower := strings.ToLower(text)
+// modelLimitPhrases maps the model-family limit phrases the errors page
+// shows to their model lines. Only the limit phrase counts: advice later in
+// the message that names another model is not the limit's subject.
+var modelLimitPhrases = []struct{ phrase, line string }{
+	{"hit your opus limit", "opus"},     // https://code.claude.com/docs/en/errors#usage-limits: "You've hit your Opus limit"
+	{"hit your sonnet limit", "sonnet"}, // https://code.claude.com/docs/en/errors#usage-limits: "You've hit your Sonnet limit"
+}
+
+// limitModelLine reads the model line from the first limit phrase in the
+// text. A generic phrase later in the message does not hide a model limit,
+// and a model named only in later advice does not narrow a general limit.
+func limitModelLine(table []adapter.ErrorPhrase, lower string) string {
+	first := -1
+	line := ""
 	for _, m := range table {
-		if strings.Contains(lower, m.phrase) {
-			ev := adapter.Event{Kind: adapter.EvError, ErrorKind: m.kind, Text: text}
-			if m.kind == adapter.ErrLimit {
-				ev.LimitUntil = limitReset(text, now())
+		if m.Kind != adapter.ErrLimit {
+			continue
+		}
+		at := strings.Index(lower, m.Phrase)
+		if at < 0 || first >= 0 && at >= first {
+			continue
+		}
+		first = at
+		line = ""
+		for _, limit := range modelLimitPhrases {
+			if m.Phrase == limit.phrase {
+				line = adapter.QuotaModelLine(limit.line)
+				break
 			}
-			return ev, true
 		}
 	}
-	if adapter.IsInfraText(text) {
-		return adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrInfra, Text: text}, true
+	return line
+}
+
+// textEvent sorts one piece of text by one table, and names the model line
+// of a limit that only one model family has spent. Text that names nothing
+// is not an event.
+func textEvent(table []adapter.ErrorPhrase, text string) (adapter.Event, bool) {
+	ev, ok := adapter.PhraseEvent(table, text, now(), limitReset)
+	if ev.ErrorKind == adapter.ErrLimit {
+		ev.LimitModel = limitModelLine(table, strings.ToLower(text))
 	}
-	return adapter.Event{}, false
+	return ev, ok
 }
 
 // now is the clock limitReset reads; tests replace it.
 var now = time.Now
 
-// resetRe finds the CLI's reset note: "resets 6:40pm (Europe/Moscow)".
-var resetRe = regexp.MustCompile(`(?i)resets\s+(\d{1,2})(?::(\d{2}))?\s*([ap])m\s*\(([^)]+)\)`)
+// localZone is the zone the CLI prints its reset times in: the
+// machine's own. It is spelled through LoadLocation because the leak
+// guard's host rule would take the zone's usual spelling for a .local
+// hostname, and "Local" is LoadLocation's name for it. Tests replace
+// the variable.
+var localZone = func() *time.Location {
+	loc, err := time.LoadLocation("Local")
+	if err != nil {
+		return time.UTC // unreachable: "Local" always resolves
+	}
+	return loc
+}()
+
+// resetGrace allows for minute precision and clock skew in printed times.
+const resetGrace = 15 * time.Minute
+
+// resetRetry delays a retry when the printed reset is at or just before now.
+const resetRetry = 2 * time.Minute
+
+// throttleCooldown is how long a server-side throttle cools the account
+// when its text names no reset time: the API's own short window, not a
+// quota window, and a performer change resolves nothing.
+const throttleCooldown = 30 * time.Minute
+
+// resetDayRe finds the CLI's weekday reset note: "resets Monday 12:00am
+// (Europe/Moscow)", the weekday short or full, the zone in parentheses
+// optional.
+var resetDayRe = regexp.MustCompile(`(?i)resets\s+(mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\s+(\d{1,2})(?::(\d{2}))?\s*([ap])m(?:\s*\(([^)]+)\))?`)
+
+// resetClockRe finds the CLI's clock reset note: "resets 6:40pm
+// (Europe/Moscow)" or "resets at 9pm", the minutes and the zone
+// optional.
+var resetClockRe = regexp.MustCompile(`(?i)resets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap])m(?:\s*\(([^)]+)\))?`)
+
+// resetDateRe finds the CLI's dated reset note: "resets Dec 1", the zone
+// optional. The day runs to at most two digits (a year is not a day)
+// and the note ends there, after the zone, or at a period or semicolon —
+// a date followed by anything else, a clock included, is not this form.
+var resetDateRe = regexp.MustCompile(`(?i)resets\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+(\d{1,2})(\d*)(?:\s*\(([^)]+)\))?\s*[.;]?\s*$`)
+
+// resetDays maps the note's weekday, short or full, to its time.Weekday.
+var resetDays = map[string]time.Weekday{
+	"mon": time.Monday, "tue": time.Tuesday, "wed": time.Wednesday,
+	"thu": time.Thursday, "fri": time.Friday, "sat": time.Saturday,
+	"sun": time.Sunday,
+}
+
+// resetMonths maps the note's three-letter month to its time.Month.
+var resetMonths = map[string]time.Month{
+	"jan": time.January, "feb": time.February, "mar": time.March,
+	"apr": time.April, "may": time.May, "jun": time.June,
+	"jul": time.July, "aug": time.August, "sep": time.September,
+	"oct": time.October, "nov": time.November, "dec": time.December,
+}
 
 // limitReset reads the reset time out of a limit message, as an RFC3339
-// instant: the next occurrence of that wall-clock time in the named zone.
-// Best effort — anything that does not parse is "" (unknown), never an
-// error.
+// instant. The CLI prints the window's end in one of four forms (the
+// errors page's usage-limit list): a clock — "resets 6:40pm", "resets at
+// 9pm" — today or tomorrow by the grace; a weekday with a clock —
+// "resets Mon 12:00am" — the next such day, a week on once it is more
+// than the grace past; a date without a clock — "resets Dec 1" — 00:00
+// of that day, the next day when it is today, next year's when it is
+// further back; each with a zone in parentheses or, without one, in the
+// machine's own. Best effort — anything that does not parse is ""
+// (unknown), never an error.
 func limitReset(text string, at time.Time) string {
-	m := resetRe.FindStringSubmatch(text)
-	if m == nil {
-		return ""
+	if m := resetDayRe.FindStringSubmatch(text); m != nil {
+		return resetAtWeekday(m, at)
 	}
-	hour, _ := strconv.Atoi(m[1])
-	min := 0
-	if m[2] != "" {
-		min, _ = strconv.Atoi(m[2])
+	if m := resetClockRe.FindStringSubmatch(text); m != nil {
+		return resetAtClock(m, at)
+	}
+	if m := resetDateRe.FindStringSubmatch(text); m != nil {
+		return resetAtDate(m, at)
+	}
+	return ""
+}
+
+// resetZone reads the note's optional "(Zone)": without one the
+// machine's own zone; one that does not load is nil, and the note reads
+// as no time at all.
+func resetZone(name string) *time.Location {
+	if name == "" {
+		return localZone
+	}
+	loc, err := time.LoadLocation(strings.TrimSpace(name))
+	if err != nil {
+		return nil
+	}
+	return loc
+}
+
+// resetClock parses the note's hour and meridiem groups into a 24-hour
+// clock; a bad time is not one.
+func resetClock(hourS, minS, mer string) (hour, min int, ok bool) {
+	hour, _ = strconv.Atoi(hourS)
+	if minS != "" {
+		min, _ = strconv.Atoi(minS)
 	}
 	if hour < 1 || hour > 12 || min > 59 {
-		return ""
+		return 0, 0, false
 	}
 	hour %= 12
-	if strings.EqualFold(m[3], "p") {
+	if mer == "p" {
 		hour += 12
 	}
-	loc, err := time.LoadLocation(strings.TrimSpace(m[4]))
-	if err != nil {
+	return hour, min, true
+}
+
+// resetAtWeekday reads the weekday form's regex groups: the next
+// occurrence of that day at the given clock in the note's zone, a week
+// on once the printed time is past. An occurrence at or just before
+// now — the same day's, or the previous week's across the midnight —
+// is a retry soon.
+func resetAtWeekday(m []string, at time.Time) string {
+	loc := resetZone(m[5])
+	if loc == nil {
+		return ""
+	}
+	wd, ok := resetDays[strings.ToLower(m[1][:3])]
+	if !ok {
+		return ""
+	}
+	hour, min, ok := resetClock(m[2], m[3], strings.ToLower(m[4]))
+	if !ok {
+		return ""
+	}
+	local := at.In(loc)
+	ahead := (int(wd) - int(local.Weekday()) + 7) % 7
+	t := time.Date(local.Year(), local.Month(), local.Day()+ahead, hour, min, 0, 0, loc)
+	if (!t.After(at) && at.Sub(t) <= resetGrace) || at.Sub(t.AddDate(0, 0, -7)) <= resetGrace {
+		return at.Add(resetRetry).Format(time.RFC3339)
+	}
+	if !t.After(at) {
+		t = t.AddDate(0, 0, 7)
+	}
+	return t.Format(time.RFC3339)
+}
+
+// resetAtClock reads the clock form's regex groups: the next occurrence
+// of that wall-clock time in the note's zone, tomorrow once the printed
+// time is past. An occurrence at or just before now — today's, or
+// yesterday's across the midnight — is a retry soon.
+func resetAtClock(m []string, at time.Time) string {
+	loc := resetZone(m[4])
+	if loc == nil {
+		return ""
+	}
+	hour, min, ok := resetClock(m[1], m[2], strings.ToLower(m[3]))
+	if !ok {
 		return ""
 	}
 	local := at.In(loc)
 	t := time.Date(local.Year(), local.Month(), local.Day(), hour, min, 0, 0, loc)
+	if (!t.After(at) && at.Sub(t) <= resetGrace) || at.Sub(t.AddDate(0, 0, -1)) <= resetGrace {
+		return at.Add(resetRetry).Format(time.RFC3339)
+	}
 	if !t.After(at) {
 		t = time.Date(local.Year(), local.Month(), local.Day()+1, hour, min, 0, 0, loc)
 	}
 	return t.Format(time.RFC3339)
 }
 
+// resetAtDate reads the dated form's regex groups: 00:00 of the named
+// day in the note's zone — the next day when the named day is today,
+// next year's when it is further back. A day the calendar does not
+// have, and a day followed by more digits, are not a date.
+func resetAtDate(m []string, at time.Time) string {
+	loc := resetZone(m[4])
+	if loc == nil {
+		return ""
+	}
+	month, ok := resetMonths[strings.ToLower(m[1])]
+	if !ok {
+		return ""
+	}
+	if m[3] != "" {
+		return ""
+	}
+	day, _ := strconv.Atoi(m[2])
+	if day < 1 || day > 31 {
+		return ""
+	}
+	local := at.In(loc)
+	t := time.Date(local.Year(), month, day, 0, 0, 0, 0, loc)
+	if t.Month() != month || t.Day() != day {
+		return ""
+	}
+	if !t.After(at) {
+		if t.Year() == local.Year() && t.YearDay() == local.YearDay() {
+			t = t.AddDate(0, 0, 1)
+		} else {
+			t = t.AddDate(1, 0, 0)
+		}
+	}
+	return t.Format(time.RFC3339)
+}
+
 // errorFromText sorts an error result's text by the broad table.
 func errorFromText(text string) (adapter.Event, bool) {
-	return phraseEvent(errorPhrases, text)
+	return textEvent(errorPhrases, text)
 }
 
 // ResultText implements adapter.Adapter: the run's final text is the

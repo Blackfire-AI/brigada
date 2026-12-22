@@ -44,7 +44,9 @@ const planNeedsForeman = "needs_foreman"
 // (planbudget.go).
 const defaultApprovalMaxTasks = 0
 
-var defaultApprovalClasses = []string{"implement", "review", "answer"}
+// defaultApprovalClasses is the class table's default-approved classes
+// (class.go).
+var defaultApprovalClasses = defaultApprovedClasses()
 
 // Project setting keys, in the projects.settings JSON (§6.3 "Configurable
 // per project"):
@@ -52,6 +54,12 @@ var defaultApprovalClasses = []string{"implement", "review", "answer"}
 //	approval_max_tasks          int; more tasks than this need approval.
 //	                            Absent = 0, off: no count rule. Negative
 //	                            is off too; the other rules still apply.
+//	amendment_growth_max_pct    int; the percent an amendment of an active
+//	                            plan may grow the approved plan by (§6.3).
+//	                            Absent = 0, off: no growth rule. A stored
+//	                            0 is off too; the parser refuses a new 0,
+//	                            a negative and a non-integer. The growth
+//	                            rule reads it (plangrowth.go).
 //	approval_budget             the plan budget, the cost rule: a
 //	                            whole number of tokens, a $
 //	                            amount, or both joined with "+". Absent =
@@ -69,6 +77,9 @@ var defaultApprovalClasses = []string{"implement", "review", "answer"}
 //	                            of ToolGrantAllowlist; a task granting
 //	                            a pattern outside it needs approval
 //	                            (§6.3). Absent = none: every grant asks.
+//	requester_approval_rules    legacy list accepted on import and in the
+//	                            store, ignored since company roles were
+//	                            removed. Absent = none.
 //	gate_plan                   auto or ask; ask holds every plan at the
 //	                            plan gate (§6.3). Absent = auto.
 //	plan_review                 bool; the plan review before a plan's (or
@@ -91,28 +102,55 @@ var defaultApprovalClasses = []string{"implement", "review", "answer"}
 //	approval_retro              bool; a plan holding a retro task waits
 //	                            at the plan gate (§6.3, §14.3).
 //	                            Absent = false.
+//	require_issue               bool; a new implement task names an
+//	                            open issue (§6.1). Absent = false.
 //	land_target, after_land     the landing target branch and the command
 //	                            the runner runs after a successful land
 //	                            (§7.1). Absent: the default branch, none.
+//	gate_release                auto, ask or never: what follows green CI
+//	                            on a release's candidate commit. Absent =
+//	                            never.
+//	after_release_label         the runner label of the after_release job.
+//	                            Absent = git.
+//	release_notify              legacy list accepted in the store and
+//	                            ignored since company roles were removed.
+//	                            Absent = none.
+//	after_release               the command run after a release's push.
+//	                            Absent = none.
+//	release_ci_timeout_minutes  minutes a release waits for green CI.
+//	                            Absent = 60.
+//	release_required_checks     status contexts that must be present and
+//	                            successful. Absent = none.
 type approvalSettings struct {
-	MaxTasks          *int       `json:"approval_max_tasks"`
-	Budget            string     `json:"approval_budget"`
-	Classes           stringList `json:"approval_classes"`
-	ProtectedPaths    stringList `json:"approval_protected_paths"`
-	ToolGrants        stringList `json:"approval_tool_grants"`
-	GatePlan          string     `json:"gate_plan"`
-	GateLand          string     `json:"gate_land"`
-	GatePush          string     `json:"gate_push"`
-	PlanReview        *bool      `json:"plan_review"`
-	PlanReviewTier    string     `json:"plan_review.tier"`
-	PlanReviewEffort  string     `json:"plan_review.effort"`
-	ApprovalTiers     stringList `json:"approval_tiers"`
-	ApprovalRestarted bool       `json:"approval_restarted"`
-	ApprovalRetro     bool       `json:"approval_retro"`
-	LandTarget        string     `json:"land_target"`
-	AfterLand         string     `json:"after_land"`
-	LandReady         string     `json:"land_ready"`
-	DefaultCheck      string     `json:"default_check"`
+	MaxTasks              *int       `json:"approval_max_tasks"`
+	AmendmentGrowthMaxPct int        `json:"amendment_growth_max_pct"`
+	Budget                string     `json:"approval_budget"`
+	Classes               stringList `json:"approval_classes"`
+	ProtectedPaths        stringList `json:"approval_protected_paths"`
+	ToolGrants            stringList `json:"approval_tool_grants"`
+	GatePlan              string     `json:"gate_plan"`
+	GateLand              string     `json:"gate_land"`
+	GatePush              string     `json:"gate_push"`
+	PlanReview            *bool      `json:"plan_review"`
+	PlanReviewTier        string     `json:"plan_review.tier"`
+	PlanReviewEffort      string     `json:"plan_review.effort"`
+	ApprovalTiers         stringList `json:"approval_tiers"`
+	ApprovalRestarted     bool       `json:"approval_restarted"`
+	ApprovalRetro         bool       `json:"approval_retro"`
+	RequireIssue          bool       `json:"require_issue"`
+	LandTarget            string     `json:"land_target"`
+	AfterLand             string     `json:"after_land"`
+	LandReady             string     `json:"land_ready"`
+	// The release job's settings (§7.1). A release request, green CI, each
+	// push attempt and an approval read GateRelease, the CI wait
+	// ReleaseCITimeout and ReleaseRequiredChk, the last phase AfterRelease
+	// and its label.
+	GateRelease        string     `json:"gate_release"`
+	AfterReleaseLabel  string     `json:"after_release_label"`
+	AfterRelease       string     `json:"after_release"`
+	ReleaseCITimeout   *int       `json:"release_ci_timeout_minutes"`
+	ReleaseRequiredChk stringList `json:"release_required_checks"`
+	DefaultCheck       string     `json:"default_check"`
 	// ExtraRepos is the project's default list (§5.8): a repository a task
 	// names outside it needs approval.
 	ExtraRepos []ExtraRepo `json:"extra_repos"`
@@ -203,7 +241,7 @@ func (v approvalVerdict) reasons(allowed []string, defaultCheck string) []string
 		out = append(out, fmt.Sprintf("class %s outside %s", strings.Join(v.Classes, ", "), strings.Join(allowed, ",")))
 	}
 	if len(v.Paths) > 0 {
-		out = append(out, "protected paths: "+strings.Join(v.Paths, ", "))
+		out = append(out, protectedPathsReason(v.Paths))
 	}
 	for _, c := range v.Checks {
 		out = append(out, checkHoldReason(c, defaultCheck))
@@ -257,7 +295,9 @@ func (s approvalSettings) grantsOutside(grants []string) []string {
 }
 
 // projectApprovalTx reads the project's approval settings with the
-// defaults applied.
+// defaults of MaxTasks, Classes and GateRelease applied: GateRelease is
+// always the release gate in force, auto, ask or never, and never when the
+// key is unset.
 func projectApprovalTx(tx *sql.Tx, project int64) (approvalSettings, error) {
 	var raw string
 	if err := tx.QueryRow("SELECT settings FROM projects WHERE id = ?", project).Scan(&raw); err != nil {
@@ -275,6 +315,9 @@ func projectApprovalTx(tx *sql.Tx, project int64) (approvalSettings, error) {
 	}
 	if len(s.Classes) == 0 {
 		s.Classes = defaultApprovalClasses
+	}
+	if s.GateRelease != GateAuto && s.GateRelease != GateAsk {
+		s.GateRelease = GateNever
 	}
 	return s, nil
 }
@@ -356,10 +399,10 @@ func (s approvalSettings) evaluate(tasks []PlanTask) approvalVerdict {
 				v.Needed = true
 			}
 		}
-		class := t.Class
-		if class == "" {
-			class = classImplement
-		}
+		// The plan gate judges the class name as stored, not its class
+		// table row (§6.3 "Stored classes"): a name outside the table is
+		// held unless that exact name is in approval_classes.
+		class := classOrDefault(t.Class)
 		if !allowed[class] && !seenClass[class] {
 			seenClass[class] = true
 			v.Classes = append(v.Classes, class)
@@ -390,11 +433,39 @@ func (s approvalSettings) evaluate(tasks []PlanTask) approvalVerdict {
 	return v
 }
 
+// protectedPathsReason words the protected-path rule's hold (§6.3), the
+// same for a plan, a task held alone and a landing.
+func protectedPathsReason(paths []string) string {
+	return "protected paths: " + strings.Join(paths, ", ")
+}
+
 // maxTasksHoldReason words the task-count rule's hold (§6.3): the plan's
 // task count and the approval_max_tasks it is over, as the awaiting
 // plan's reason and an amendment's added tasks carry it.
 func maxTasksHoldReason(count, limit int) string {
 	return fmt.Sprintf("%d tasks, over the limit of %d", count, limit)
+}
+
+// maxTasksHold is the task-count envelope as it reaches an amendment's
+// added tasks (§6.3), at the amendment or at its plan review's verdict:
+// the hold reason when count, the plan's tasks not cancelled, is over a
+// positive approval_max_tasks, "" otherwise.
+func (s approvalSettings) maxTasksHold(count int) string {
+	if *s.MaxTasks <= 0 || count <= *s.MaxTasks {
+		return ""
+	}
+	return maxTasksHoldReason(count, *s.MaxTasks)
+}
+
+// planTaskCountTx counts the plan's tasks that are not cancelled, the
+// count approval_max_tasks limits (§6.3): the kept scope's rows, by the
+// one predicate the kept shape reads (planKeptTasksWhere).
+func planTaskCountTx(tx *sql.Tx, plan int64) (int, error) {
+	var count int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM tasks WHERE "+planKeptTasksWhere, plan, taskCancelled).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count the tasks of plan %d: %w", plan, err)
+	}
+	return count, nil
 }
 
 // checkDiffers reports whether a task's check is a command other than
@@ -433,32 +504,84 @@ func boundCheck(check string) string {
 	return check
 }
 
-// taskHoldReasons names the plan rules one added task trips (§6.3),
-// empty when it trips none: a class outside approval_classes, a
-// protected path its spec or check mentions, a check other than the
-// project's default_check, an extra repository outside the
-// project's default, or a tool grant outside approval_tool_grants. The whole-plan triggers — the task
-// count and gate_plan — are the plan's, not one task's, and never hold
-// an amendment of an active plan; the plan budget is not per task but
-// holds any task about to start, an added one included (planbudget.go).
-func (s approvalSettings) taskHoldReasons(t PlanTask) []string {
-	var out []string
-	class := t.Class
-	if class == "" {
-		class = classImplement
+// planHold is one rule that holds a task at the plan gate (§6.3): the
+// hold's kind and the words of its reason. taskHolds gives the per-task
+// rules; the task count and the amendment growth join them for an
+// amendment's added task, so holdKinds of the whole list is what the
+// task_plan_held event persists.
+type planHold struct {
+	kind, reason string
+}
+
+// holdReasons lists the reasons of the rules holding a task, in their
+// order and nil for none.
+func holdReasons(holds []planHold) []string {
+	if len(holds) == 0 {
+		return nil
 	}
+	reasons := make([]string, len(holds))
+	for i, h := range holds {
+		reasons[i] = h.reason
+	}
+	return reasons
+}
+
+// holdReason joins the reasons of the rules holding a task, as its hold
+// carries them.
+func holdReason(holds []planHold) string { return strings.Join(holdReasons(holds), "; ") }
+
+// holdKinds lists the kinds of the rules holding a task, once each, in
+// reason order.
+func holdKinds(holds []planHold) []string {
+	var kinds []string
+	for _, h := range holds {
+		kinds = appendKind(kinds, h.kind)
+	}
+	return kinds
+}
+
+// appendKind adds a kind to a hold's kinds unless it is there already.
+func appendKind(kinds []string, kind string) []string {
+	if !slicesContains(kinds, kind) {
+		kinds = append(kinds, kind)
+	}
+	return kinds
+}
+
+// joinReason joins one more reason to a task's hold reasons with "; ".
+func joinReason(reasons, reason string) string {
+	if reasons == "" {
+		return reason
+	}
+	return reasons + "; " + reason
+}
+
+// taskHolds names the plan rules one added or respecified task trips
+// (§6.3), empty when it trips none: a class outside approval_classes, a
+// protected path its spec or check mentions, a check other than the
+// project's default_check, an extra repository outside the project's
+// default, or a tool grant outside approval_tool_grants — each once, in
+// that order. The whole-plan triggers — the task count and gate_plan —
+// are the plan's, not one task's, and never hold an amendment of an
+// active plan; the plan budget is not per task but holds any task about
+// to start, an added one included (planbudget.go).
+func (s approvalSettings) taskHolds(t PlanTask) []planHold {
+	var out []planHold
+	// The name as stored, as the plan gate judges it (§6.3 "Stored
+	// classes"), not its class table row.
+	class := classOrDefault(t.Class)
 	allowed := map[string]bool{}
 	for _, c := range s.Classes {
 		allowed[c] = true
 	}
 	if !allowed[class] {
-		out = append(out, fmt.Sprintf("class %s outside %s", class, strings.Join(s.Classes, ",")))
+		out = append(out, planHold{holdClass, fmt.Sprintf("class %s outside %s", class, strings.Join(s.Classes, ","))})
 	}
-	for _, p := range matchProtected(s.ProtectedPaths, t.Spec+"\n"+t.Check) {
-		out = append(out, "touches "+p)
+	if paths := matchProtected(s.ProtectedPaths, t.Spec+"\n"+t.Check); len(paths) > 0 {
+		out = append(out, planHold{holdPath, protectedPathsReason(paths)})
 	}
 	if s.checkDiffers(t.Check) {
-		out = append(out, checkHoldReason(t.Check, s.DefaultCheck))
+		out = append(out, planHold{holdCheck, checkHoldReason(t.Check, s.DefaultCheck)})
 	}
 	inDefault := map[string]bool{}
 	for _, x := range s.ExtraRepos {
@@ -472,12 +595,17 @@ func (s approvalSettings) taskHoldReasons(t PlanTask) []string {
 		extras = append(extras, extraRepoDescription(x))
 	}
 	if len(extras) > 0 {
-		out = append(out, "extra repositories outside the project default: "+strings.Join(extras, ", "))
+		out = append(out, planHold{holdExtras, "extra repositories outside the project default: " + strings.Join(extras, ", ")})
 	}
 	if grants := s.grantsOutside(t.ToolGrants); len(grants) > 0 {
-		out = append(out, toolGrantsHoldReason(grants))
+		out = append(out, planHold{holdToolGrants, toolGrantsHoldReason(grants)})
 	}
 	return out
+}
+
+// taskHoldReasons is taskHolds' reasons alone, nil for none.
+func (s approvalSettings) taskHoldReasons(t PlanTask) []string {
+	return holdReasons(s.taskHolds(t))
 }
 
 // matchProtected returns the patterns that match a path the text
@@ -547,15 +675,17 @@ var (
 // PlanDecision is what approving or rejecting a plan did: the plan's
 // new state and, for an approval, the first wave's tasks with the work
 // job queued for each. Settings holds the key=value pairs an approval
-// that stops asking changed (§6.3).
+// that stops asking changed (§6.3), and Unchanged one line per released
+// hold whose setting it left alone, saying why.
 type PlanDecision struct {
 	PlanID int64
 	State  string
 	Tasks  []CreatedTask
 	// Held lists the released tasks the plan budget held again at once
 	// (§6.3): an active plan's spend still past approval_budget.
-	Held     []HeldTask
-	Settings []string
+	Held      []HeldTask
+	Settings  []string
+	Unchanged []string
 }
 
 // ApprovePlan is the user's yes (§6.3): the plan turns active and its
@@ -575,62 +705,84 @@ func (e *Engine) ApprovePlan(ctx context.Context, project, plan int64) (PlanDeci
 // not asked twice; without it the approval behaves as it always has.
 func (e *Engine) ApprovePlanVersion(ctx context.Context, project, plan, version int64, stopAsking bool) (PlanDecision, error) {
 	var res PlanDecision
-	var changed []string
 	err := e.store.Update(ctx, func(tx *sql.Tx) error {
 		now := e.cfg.Now()
 		if _, err := e.sweepTx(tx, now); err != nil {
 			return err
 		}
-		proj, held, err := approvablePlanTx(tx, project, plan, version)
-		if err != nil {
-			return err
-		}
-		if held != nil {
-			r, err := e.releasePlanHoldsTx(tx, proj, plan, held, stopAsking, now)
-			res = r
-			return err
-		}
-		if stopAsking {
-			s, asks, err := planHoldAsksTx(tx, proj, plan)
-			if err != nil {
-				return err
-			}
-			changed, err = e.stopAskingTx(tx, proj, s, asks, now)
-			if err != nil {
-				return fmt.Errorf("stop the plan gate asking: %w", err)
-			}
-		}
-		if _, err := tx.Exec(`UPDATE plans SET state = 'active', updated_at = ? WHERE id = ?`, fmtTime(now), plan); err != nil {
-			return fmt.Errorf("activate plan %d: %w", plan, err)
-		}
-		// The first wave: the pending tasks waiting for nothing open (a
-		// plan an amendment held may have tasks whose dependencies are
-		// already done). A plan's spend cannot have passed its budget
-		// yet — an awaiting plan has queued nothing — so nothing parks.
-		first, _, err := e.readyPlanTasksTx(tx, proj, plan, now)
-		if err != nil {
-			return err
-		}
-		res = PlanDecision{PlanID: plan, State: "active", Tasks: first, Settings: changed}
-		if err := inboxEventTx(tx, evPlanApproved, proj, 0, 0,
-			eventPayload{Plan: plan, Status: "active", Count: int64(len(first))}, now); err != nil {
-			return err
-		}
-		// An amendment may have left nothing to run (every task done,
-		// cancelled or stuck behind one): the approved plan is finished.
-		closed, err := e.finishPlanIfClosedTx(tx, proj, plan, 0, 0, now)
-		if err != nil {
-			return err
-		}
-		if closed {
-			res.State = planDone
-		}
-		return e.wakeForemanTx(tx, proj, now)
+		r, err := e.approvePlanTx(tx, project, plan, version, stopAsking, planDecider{}, now)
+		res = r
+		return err
 	})
 	if err != nil {
 		return PlanDecision{}, fmt.Errorf("approve plan %d: %w", plan, err)
 	}
 	return res, nil
+}
+
+// planDecider is the user's decision at the plan gate.
+type planDecider struct{}
+
+// payload is the decision event's payload: the plan and its state.
+func (d planDecider) payload(plan int64, status string) eventPayload {
+	return eventPayload{Plan: plan, Status: status}
+}
+
+// approvePlanTx is the approval's transaction body: the plan the
+// decision can act on — awaiting, or active with tasks a rule holds —
+// turns active with its first wave queued, or has its held tasks
+// released. stopAsking changes the settings each hold reason maps to.
+func (e *Engine) approvePlanTx(tx *sql.Tx, project, plan, version int64, stopAsking bool, d planDecider, now time.Time) (PlanDecision, error) {
+	proj, held, err := approvablePlanTx(tx, project, plan, version)
+	if err != nil {
+		return PlanDecision{}, err
+	}
+	if held != nil {
+		return e.releasePlanHoldsTx(tx, proj, plan, held, stopAsking, d, now)
+	}
+	var changed, unchanged []string
+	if stopAsking {
+		s, asks, checks, err := planHoldEvalTx(tx, proj, plan)
+		if err != nil {
+			return PlanDecision{}, err
+		}
+		changed, unchanged, err = e.stopAskingTx(tx, proj, s, asks, checks, false, now)
+		if err != nil {
+			return PlanDecision{}, fmt.Errorf("stop the plan gate asking: %w", err)
+		}
+	}
+	if _, err := tx.Exec(`UPDATE plans SET state = 'active', updated_at = ? WHERE id = ?`, fmtTime(now), plan); err != nil {
+		return PlanDecision{}, fmt.Errorf("activate plan %d: %w", plan, err)
+	}
+	// The first wave: the pending tasks waiting for nothing open (a
+	// plan an amendment held may have tasks whose dependencies are
+	// already done). A plan's spend cannot have passed its budget
+	// yet — an awaiting plan has queued nothing — so nothing parks.
+	first, _, err := e.readyPlanTasksTx(tx, proj, plan, now)
+	if err != nil {
+		return PlanDecision{}, err
+	}
+	res := PlanDecision{PlanID: plan, State: "active", Tasks: first, Settings: changed, Unchanged: unchanged}
+	payload := d.payload(plan, "active")
+	payload.Count = int64(len(first))
+	if err := inboxEventTx(tx, evPlanApproved, proj, 0, 0, payload, now); err != nil {
+		return PlanDecision{}, err
+	}
+	// An amendment may have left nothing to run (every task done,
+	// cancelled or stuck behind one): the approved plan is finished.
+	closed, err := e.finishPlanIfClosedTx(tx, proj, plan, 0, 0, now)
+	if err != nil {
+		return PlanDecision{}, err
+	}
+	if closed {
+		res.State = planDone
+	}
+	// The approved plan's kept shape is its baseline (§6.3), unless it has
+	// one or finished at once.
+	if err := e.initApprovedShapeTx(tx, plan); err != nil {
+		return PlanDecision{}, err
+	}
+	return res, e.wakeForemanTx(tx, proj, now)
 }
 
 // RejectPlan is the user's no (§6.3): the plan and its tasks are
@@ -649,20 +801,30 @@ func (e *Engine) RejectPlanVersion(ctx context.Context, project, plan, version i
 		if _, err := e.sweepTx(tx, now); err != nil {
 			return err
 		}
-		proj, err := awaitingPlanTx(tx, project, plan, version)
-		if err != nil {
-			return err
-		}
-		if err := e.cancelPlanTx(tx, proj, plan, evPlanRejected, now); err != nil {
-			return err
-		}
-		res = PlanDecision{PlanID: plan, State: planCancelled}
-		return e.wakeForemanTx(tx, proj, now)
+		r, err := e.rejectPlanTx(tx, project, plan, version, planDecider{}, "", now)
+		res = r
+		return err
 	})
 	if err != nil {
 		return PlanDecision{}, fmt.Errorf("reject plan %d: %w", plan, err)
 	}
 	return res, nil
+}
+
+// rejectPlanTx is the rejection's transaction body: an awaiting plan and
+// its tasks are cancelled, and the foreman hears it with the reason given
+// ("" when there is none).
+func (e *Engine) rejectPlanTx(tx *sql.Tx, project, plan, version int64, d planDecider, reason string, now time.Time) (PlanDecision, error) {
+	proj, err := awaitingPlanTx(tx, project, plan, version)
+	if err != nil {
+		return PlanDecision{}, err
+	}
+	payload := d.payload(plan, planCancelled)
+	payload.Reason = boundNote(reason)
+	if err := e.cancelPlanTx(tx, proj, plan, evPlanRejected, payload, now); err != nil {
+		return PlanDecision{}, err
+	}
+	return PlanDecision{PlanID: plan, State: planCancelled}, e.wakeForemanTx(tx, proj, now)
 }
 
 // approvablePlanTx finds the plan the user's yes can act on: one
@@ -702,33 +864,41 @@ func approvablePlanTx(tx *sql.Tx, project, plan, version int64) (int64, []int64,
 // releasePlanHoldsTx is the user's yes to an active plan's held tasks
 // (§6.3): they return to the ready rule, which queues the ones whose
 // dependencies are done and holds again what the plan budget still
-// holds. stopAsking changes the settings the held tasks' own rules map
+// holds, and the plan's approved-shape baseline is reset to its current
+// kept shape. stopAsking changes the settings the held tasks' own rules map
 // to — a task held for the task count maps to approval_max_tasks, one
 // held for a per-task rule to that rule's setting; gate_plan never
-// holds a task alone.
-func (e *Engine) releasePlanHoldsTx(tx *sql.Tx, proj, plan int64, held []int64, stopAsking bool, now time.Time) (PlanDecision, error) {
-	var changed []string
+// holds a task alone, and a growth hold changes no setting: its answer
+// is the unchanged line.
+func (e *Engine) releasePlanHoldsTx(tx *sql.Tx, proj, plan int64, held []int64, stopAsking bool, d planDecider, now time.Time) (PlanDecision, error) {
+	var changed, unchanged []string
 	if stopAsking {
-		s, asks, err := heldTaskAsksTx(tx, proj, plan, held)
+		s, asks, checks, growthHeld, err := heldTaskEvalTx(tx, proj, plan, held)
 		if err != nil {
 			return PlanDecision{}, err
 		}
-		if changed, err = e.stopAskingTx(tx, proj, s, asks, now); err != nil {
+		if changed, unchanged, err = e.stopAskingTx(tx, proj, s, asks, checks, growthHeld, now); err != nil {
 			return PlanDecision{}, fmt.Errorf("stop the plan gate asking: %w", err)
 		}
 	}
 	if err := e.releaseHeldTasksTx(tx, proj, held, now); err != nil {
 		return PlanDecision{}, err
 	}
+	// The user's yes covers the plan as it stands: its current kept shape
+	// becomes the approved baseline, for every task released together.
+	if err := e.writeApprovedShapeTx(tx, plan); err != nil {
+		return PlanDecision{}, err
+	}
 	queued, reheld, err := e.readyPlanTasksTx(tx, proj, plan, now)
 	if err != nil {
 		return PlanDecision{}, err
 	}
-	if err := inboxEventTx(tx, evPlanApproved, proj, 0, 0,
-		eventPayload{Plan: plan, Status: "active", Count: int64(len(queued))}, now); err != nil {
+	payload := d.payload(plan, "active")
+	payload.Count = int64(len(queued))
+	if err := inboxEventTx(tx, evPlanApproved, proj, 0, 0, payload, now); err != nil {
 		return PlanDecision{}, err
 	}
-	res := PlanDecision{PlanID: plan, State: "active", Tasks: queued, Held: reheld, Settings: changed}
+	res := PlanDecision{PlanID: plan, State: "active", Tasks: queued, Held: reheld, Settings: changed, Unchanged: unchanged}
 	closed, err := e.finishPlanIfClosedTx(tx, proj, plan, 0, 0, now)
 	if err != nil {
 		return PlanDecision{}, err
@@ -764,8 +934,10 @@ func awaitingPlanTx(tx *sql.Tx, project, plan, version int64) (int64, error) {
 	return proj, nil
 }
 
-// cancelPlanTx shares task/job cancellation and outcome accounting with rejection.
-func (e *Engine) cancelPlanTx(tx *sql.Tx, proj, plan int64, eventKind string, now time.Time) error {
+// cancelPlanTx shares task/job cancellation and outcome accounting with
+// rejection. payload is the closing event's, which it completes with the
+// plan and its cancelled state.
+func (e *Engine) cancelPlanTx(tx *sql.Tx, proj, plan int64, eventKind string, payload eventPayload, now time.Time) error {
 	// The plan's pending review job stops with the plan (§6.2).
 	if err := e.cancelPlanReviewTx(tx, plan, now); err != nil {
 		return err
@@ -794,11 +966,16 @@ func (e *Engine) cancelPlanTx(tx *sql.Tx, proj, plan int64, eventKind string, no
 		taskCancelled, fmtTime(now), fmtTime(now), plan, taskDone, taskCancelled, taskRetired); err != nil {
 		return fmt.Errorf("cancel the tasks of plan %d: %w", plan, err)
 	}
+	// A task of another plan parked with a link to one of these learns it
+	// ended (§6.1).
+	if err := e.waitOverTx(tx, 0, now); err != nil {
+		return err
+	}
 	if err := recordPlanOutcomeTx(tx, proj, false, now); err != nil {
 		return err
 	}
-	if err := inboxEventTx(tx, eventKind, proj, 0, 0,
-		eventPayload{Plan: plan, Status: planCancelled}, now); err != nil {
+	payload.Plan, payload.Status = plan, planCancelled
+	if err := inboxEventTx(tx, eventKind, proj, 0, 0, payload, now); err != nil {
 		return err
 	}
 	return nil

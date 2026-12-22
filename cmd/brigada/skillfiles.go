@@ -38,10 +38,6 @@ func textDigest(text string) string {
 // stripRoleHeader drops a role file's first-line header.
 func stripRoleHeader(text string) string { return engine.StripRoleHeader(text) }
 
-// splitSkillFile splits a SKILL.md into its frontmatter lines and the
-// text without the header after the closing delimiter.
-func splitSkillFile(text string) ([]string, string, error) { return engine.SplitSkillFile(text) }
-
 // resolveInRepo resolves rel under root through symlinks and requires the
 // result to stay inside the repository. Refusals start with label.
 func resolveInRepo(root, label, rel string) (realRoot, full string, err error) {

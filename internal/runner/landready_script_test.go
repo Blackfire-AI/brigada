@@ -106,7 +106,7 @@ func TestLandReadyScript(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(fakeGH), 0o755); err != nil {
+			if err := writeExecutable(filepath.Join(dir, "gh"), []byte(fakeGH)); err != nil {
 				t.Fatal(err)
 			}
 			argsFile := filepath.Join(dir, "args")

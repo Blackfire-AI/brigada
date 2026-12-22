@@ -42,7 +42,7 @@ case "$*" in
  *) exit 89 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "codex"), []byte(script), 0755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), "codex"), []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -70,7 +70,7 @@ case "$*" in
  *) exit 89 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "qwen"), []byte(script), 0755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), "qwen"), []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -164,7 +164,7 @@ case "$*" in
  *) exit 89 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "claude"), []byte(script), 0755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), "claude"), []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -578,7 +578,7 @@ func TestInitOpenCodeDiscoverySafety(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := fakeInitPATH(t, "opencode")
 			script := "#!/bin/sh\nprintf 'opencode %s\\n' \"$*\" >> \"$INIT_CALLS\"\ncase \"$*\" in\n --help) printf '%s\\n' '" + tc.help + "' ;;\n models) " + tc.models + " ;;\n 'auth list') " + tc.auth + " ;;\n *) exit 89 ;;\nesac\n"
-			if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script), 0755); err != nil {
+			if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script)); err != nil {
 				t.Fatal(err)
 			}
 			got := initOpenCodeModels(context.Background())
@@ -613,7 +613,7 @@ func TestInitOpenCodeDiscoveryTimeout(t *testing.T) {
 		t.Run(command, func(t *testing.T) {
 			fakeInitPATH(t, "opencode")
 			script := "#!/bin/sh\ncase \"$*\" in\n --help) printf '  opencode models [provider]\\n  opencode auth Manage credentials\\n' ;;\n '" + command + "') exec /bin/sleep 10 ;;\n models) printf 'fixture/gpt-5\\n' ;;\n 'auth list') printf '● never-print-me oauth\\n' ;;\n *) exit 89 ;;\nesac\n"
-			if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script), 0755); err != nil {
+			if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script)); err != nil {
 				t.Fatal(err)
 			}
 			start := time.Now()

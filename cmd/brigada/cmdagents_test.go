@@ -65,7 +65,7 @@ func fakeOpenCodeModels(t *testing.T, models ...string) {
 	t.Helper()
 	fakeInitPATH(t, "opencode")
 	script := "#!/bin/sh\nprintf 'opencode %s\\n' \"$*\" >> \"$INIT_CALLS\"\ncase \"$*\" in\n --help) printf '  opencode models [provider]\\n' ;;\n models) printf '%s\\n' '" + strings.Join(models, "' '") + "' ;;\n *) exit 89 ;;\nesac\n"
-	if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script), 0755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 }

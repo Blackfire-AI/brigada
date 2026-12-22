@@ -190,8 +190,10 @@ func TestPlanAcceptFromParked(t *testing.T) {
 	// A rule the plan trips holds it for the user's yes after the
 	// acceptance, and the foreman hears which.
 	e2 := newPlanReviewEnv(t)
-	held, _ := parkForChanges(t, e2, []PlanTask{{Spec: "deploy it", Class: "deploy"}})
-	dec2, err := e2.eng.AcceptPlan(e2.ctx, e2.project, held.PlanID, "the deploy class is expected here")
+	// An answer task trips the class hold.
+	e2.setSettings(`{"approval_classes": ["implement", "review"]}`)
+	held, _ := parkForChanges(t, e2, []PlanTask{{Spec: "deploy it", Class: "answer"}})
+	dec2, err := e2.eng.AcceptPlan(e2.ctx, e2.project, held.PlanID, "the answer class is expected here")
 	if err != nil {
 		t.Fatalf("accept the tripped plan: %v", err)
 	}
@@ -526,8 +528,8 @@ func TestAVerdictReadThroughAttachIsNotASwallow(t *testing.T) {
 	if !strings.Contains(att.Prompt, theFindings) {
 		t.Errorf("the opening prompt lacks the findings:\n%s", att.Prompt)
 	}
-	if ans, err := e.eng.ReleaseAttach(e.ctx, att.HoldID, "s-1"); err != nil || ans != AnsOK {
-		t.Fatalf("release the attach: %s, %v", ans, err)
+	if res, err := e.eng.ReleaseAttach(e.ctx, att.HoldID, "s-1", ChatEnd{}); err != nil || res.Answer != AnsOK {
+		t.Fatalf("release the attach: %s, %v", res.Answer, err)
 	}
 	if got := e.countEvents(evPlanVerdictUnanswered); got != 0 {
 		t.Errorf("plan_verdict_unanswered events = %d, want none", got)

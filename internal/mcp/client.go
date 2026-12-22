@@ -48,7 +48,7 @@ var ClientTools = []Tool{
 				},
 				"plan": map[string]any{
 					"type":        "integer",
-					"description": "show one plan only: its task counts by state, blockers, land head, spend and recent transitions, without the global sections",
+					"description": "show one plan only: its task counts by state, blockers, land head, spend, remaining shape and recent transitions, without the global sections",
 				},
 				"json": map[string]any{
 					"type":        "boolean",
@@ -134,9 +134,11 @@ func askOutcome(res engine.AskResult) string {
 		return fmt.Sprintf("queued for the foreman of project %d: today's wake budget is spent", p)
 	case engine.WakeLimited:
 		if res.LimitedUntil == "" {
-			return fmt.Sprintf("queued for the foreman of project %d: the foreman is limited, reset time unknown; wait, or switch it with `brigada project foreman`", p)
+			return fmt.Sprintf("queued for the foreman of project %d: the foreman is limited, reset time unknown; the waiting work does not resume by itself: switch the foreman with `brigada project foreman`", p)
 		}
 		return fmt.Sprintf("queued for the foreman of project %d: the foreman is limited until %s; wait, or switch it with `brigada project foreman`", p, res.LimitedUntil)
+	case engine.WakePromptTooBig:
+		return fmt.Sprintf("queued for the foreman of project %d: the foreman is held, and the message does not resume by itself: %s", p, res.Held)
 	default:
 		return fmt.Sprintf("queued for the foreman of project %d (%s)", p, res.Outcome)
 	}

@@ -1,0 +1,13 @@
+-- 0113_role_verify: a verify, the request that asks a role to check
+-- another's work (roles.md §10, §11 point 8). role_messages.kind admits
+-- 'verify' beside message, request and reply; a verify is a request in
+-- every other way, so the CHECKs that tie an ask, a deadline, a source
+-- and a request's states to kind 'request' tie them to both kinds. The
+-- engine refuses a verify between roles that share a session (the same
+-- role, or equal stored sessions.harness_session_id under role:<id>);
+-- a delivery request's verifier travels in its role_delivery_request
+-- event's payload, so no column is added. SQLite cannot change a CHECK
+-- in place; Go edits the table's stored definition in the migration's
+-- transaction (widenRoleMessageKinds), leaving every row, index and
+-- foreign key reference untouched. No store before this migration
+-- holds a verify, so no row changes.

@@ -131,6 +131,29 @@ func TestAgentTier(t *testing.T) {
 	}
 }
 
+func TestQuotaModelLine(t *testing.T) {
+	for _, tc := range []struct{ model, want string }{
+		{"fable", "fable"},
+		{"claude-fable-5-1", "fable"},
+		{"opus", "opus"},
+		{"claude-opus-5-5", "opus"},
+		{"anthropic/claude-opus-4", "opus"},
+		{"sonnet", "sonnet"},
+		{"claude-sonnet-4-20250514", "sonnet"},
+		{"haiku", "haiku"},
+		{"anthropic/claude-haiku-4-5", "haiku"},
+		{"gpt-5-pro", ""},
+		{"custom/unknown", ""},
+		{"pro", ""},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			if got := QuotaModelLine(tc.model); got != tc.want {
+				t.Errorf("QuotaModelLine(%q) = %q, want %q", tc.model, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestAgentTierUsesHarnessFamily(t *testing.T) {
 	// The k3 prefix identifies kimi-code/k3.1-pro as Moonshot's by name
 	// alone, on any harness, and Moonshot's pro is heavy.

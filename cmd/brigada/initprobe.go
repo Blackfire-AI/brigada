@@ -7,9 +7,11 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/Blackfire-AI/brigada/internal/adapter"
 )
 
-var initHarnesses = []string{"claude", "codex", "kimi", "opencode", "dsh", "qwen-code"}
+var initHarnesses = adapter.HarnessNames()
 
 // harnessBinary is the executable a harness runs as: the harness name for all
 // but qwen-code, whose CLI is qwen.

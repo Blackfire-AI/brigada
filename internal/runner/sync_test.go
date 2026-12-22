@@ -6,9 +6,22 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/engine"
 )
+
+// commitStagingLanding gives the clone's checked-out staging a landing of
+// its own, so the default branch's later commit is not a fast-forward
+// of it (a target the default branch does not hold merges, §7.1).
+func commitStagingLanding(t *testing.T, clone string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(clone, "landed.txt"), []byte("landed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, clone, "add", "-A")
+	git(t, clone, "-c", "user.name=s", "-c", "user.email=s@brigada.invalid", "commit", "-m", "landed work")
+}
 
 // TestRunnerSyncMergesDefaultIntoTarget: a land target the default branch
 // moved past — a hotfix pushed by hand — is brought current by the sync
@@ -23,6 +36,7 @@ func TestRunnerSyncMergesDefaultIntoTarget(t *testing.T) {
 	clone := t.TempDir()
 	git(t, clone, "clone", remote, ".")
 	git(t, clone, "checkout", "-b", "staging")
+	commitStagingLanding(t, clone)
 	git(t, clone, "push", "origin", "staging")
 	stagingBefore := remoteBranchCommit(t, remote, "staging")
 	// The default branch advances outside brigada: staging falls behind.
@@ -154,6 +168,7 @@ func TestRunnerSyncMergeRunsNoTaskGate(t *testing.T) {
 	clone := t.TempDir()
 	git(t, clone, "clone", remote, ".")
 	git(t, clone, "checkout", "-b", "staging")
+	commitStagingLanding(t, clone)
 	git(t, clone, "push", "origin", "staging")
 	stagingBefore := remoteBranchCommit(t, remote, "staging")
 	git(t, clone, "checkout", "main")
@@ -195,6 +210,7 @@ func behindTargetRemote(t *testing.T) (remote, clone, stagingBefore, mainHead st
 	clone = t.TempDir()
 	git(t, clone, "clone", remote, ".")
 	git(t, clone, "checkout", "-b", "staging")
+	commitStagingLanding(t, clone)
 	git(t, clone, "push", "origin", "staging")
 	stagingBefore = remoteBranchCommit(t, remote, "staging")
 	git(t, clone, "checkout", "main")
@@ -286,5 +302,193 @@ func TestRunnerSyncNeverRecordsHandPush(t *testing.T) {
 	cmd := e.strOf("SELECT push_cmd FROM land_syncs WHERE project_id = ?", e.project)
 	if want := "git fetch origin refs/brigada/land/staging && git push origin FETCH_HEAD:refs/heads/staging"; cmd != want {
 		t.Errorf("sync push_cmd = %q, want %q", cmd, want)
+	}
+}
+
+// releaseLikeRemote builds the state a release leaves (§7.1): staging has
+// one commit of its own, and main is a merge commit that has staging's
+// head as a parent. Staging is behind main and its head is in main.
+func releaseLikeRemote(t *testing.T) (remote, clone, stagingHead, mainHead string) {
+	t.Helper()
+	remote = newRemote(t)
+	clone = t.TempDir()
+	git(t, clone, "clone", remote, ".")
+	id := []string{"-c", "user.name=s", "-c", "user.email=s@brigada.invalid"}
+	git(t, clone, "checkout", "-b", "staging")
+	if err := os.WriteFile(filepath.Join(clone, "landed.txt"), []byte("landed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, clone, "add", "-A")
+	git(t, clone, append(id, "commit", "-m", "landed work")...)
+	git(t, clone, "push", "origin", "staging")
+	stagingHead = remoteBranchCommit(t, remote, "staging")
+	git(t, clone, "checkout", "main")
+	git(t, clone, append(id, "merge", "--no-ff", "-m", "release", "staging")...)
+	git(t, clone, "push", "origin", "main")
+	mainHead = remoteBranchCommit(t, remote, "main")
+	return remote, clone, stagingHead, mainHead
+}
+
+// waitSyncState polls the project's standing sync record for a state.
+func (e *testEnv) waitSyncState(t *testing.T, want string) {
+	t.Helper()
+	deadline := time.Now().Add(waitBudget)
+	for {
+		if got := e.strOf("SELECT state FROM land_syncs WHERE project_id = ?", e.project); got == want {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatalf("sync state = %q, never reached %q", got, want)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+// TestRunnerSyncFastForwardsAfterRelease: under auto a target whose head
+// the default branch holds is moved to the default head itself — no merge
+// commit, outcome fast_forwarded, behind 0, the gate open.
+func TestRunnerSyncFastForwardsAfterRelease(t *testing.T) {
+	t.Parallel()
+	markerDir(t)
+	remote, _, _, mainHead := releaseLikeRemote(t)
+	bare := strings.TrimPrefix(remote, "file://")
+	commitsBefore := strings.TrimSpace(git(t, "", "--git-dir", bare, "rev-list", "--all", "--count"))
+	e := newTestEnv(t, engine.Config{})
+	e.seedProject(remote)
+	e.setProjectSettings(`{"gate_push":"auto","land_target":"staging"}`)
+	e.submitSync(t)
+
+	if got := remoteBranchCommit(t, remote, "staging"); got != mainHead {
+		t.Errorf("staging = %s, want the default head %s", got, mainHead)
+	}
+	if got := strings.TrimSpace(git(t, "", "--git-dir", bare, "rev-list", "--all", "--count")); got != commitsBefore {
+		t.Errorf("commits in the remote = %s, want %s: a fast-forward makes none", got, commitsBefore)
+	}
+	if state := e.strOf("SELECT state FROM land_syncs WHERE project_id = ?", e.project); state != "current" {
+		t.Errorf("sync state = %q, want current", state)
+	}
+	if behind := e.int64Of("SELECT behind FROM land_syncs WHERE project_id = ?", e.project); behind != 0 {
+		t.Errorf("sync behind = %d, want 0", behind)
+	}
+	if out := e.strOf("SELECT json_extract(json_extract(result, '$.result'), '$.outcome') FROM jobs WHERE kind = 'sync' ORDER BY id LIMIT 1"); out != "fast_forwarded" {
+		t.Errorf("sync outcome = %q, want fast_forwarded", out)
+	}
+}
+
+// TestRunnerSyncFastForwardAskWaitsAndApproves: under ask the default head
+// waits on the waiting ref with the target unmoved, and push approve moves
+// the target to it.
+func TestRunnerSyncFastForwardAskWaitsAndApproves(t *testing.T) {
+	t.Parallel()
+	markerDir(t)
+	remote, _, stagingHead, mainHead := releaseLikeRemote(t)
+	e := newTestEnv(t, engine.Config{})
+	e.seedProject(remote)
+	e.setProjectSettings(`{"gate_push":"ask","land_target":"staging"}`)
+	e.submitSyncAndStop(t)
+
+	if got := remoteBranchCommit(t, remote, "staging"); got != stagingHead {
+		t.Errorf("staging moved under ask: %s, want %s", got, stagingHead)
+	}
+	if got := remoteRefCommit(t, remote, "refs/brigada/land/staging"); got != mainHead {
+		t.Errorf("waiting ref = %q, want the default head %s", got, mainHead)
+	}
+	e.waitSyncState(t, "waiting")
+	if _, err := e.eng.PushApprove(e.ctx, remote); err != nil {
+		t.Fatalf("push approve: %v", err)
+	}
+	e.startLandRunner(t, reviewScript(reviewApproveResult))
+	e.waitSyncState(t, "current")
+	if got := remoteBranchCommit(t, remote, "staging"); got != mainHead {
+		t.Errorf("staging after approve = %s, want %s", got, mainHead)
+	}
+}
+
+// TestRunnerSyncFastForwardNeverSettlesByHandPush: under never the default
+// head waits with the hand push recorded; it carries no Brigada-Sync
+// trailer, so the re-queued sync settles it once the user pushed.
+func TestRunnerSyncFastForwardNeverSettlesByHandPush(t *testing.T) {
+	t.Parallel()
+	markerDir(t)
+	remote, clone, stagingHead, mainHead := releaseLikeRemote(t)
+	e := newTestEnv(t, engine.Config{})
+	e.seedProject(remote)
+	e.setProjectSettings(`{"gate_push":"never","land_target":"staging"}`)
+	e.submitSyncAndStop(t)
+
+	if got := remoteBranchCommit(t, remote, "staging"); got != stagingHead {
+		t.Errorf("staging moved under never: %s, want %s", got, stagingHead)
+	}
+	if got := remoteRefCommit(t, remote, "refs/brigada/land/staging"); got != mainHead {
+		t.Errorf("waiting ref = %q, want the default head %s", got, mainHead)
+	}
+	if pushed := e.strOf("SELECT pushed FROM land_syncs WHERE project_id = ?", e.project); pushed != "local" {
+		t.Errorf("sync pushed = %q, want local", pushed)
+	}
+	git(t, clone, "fetch", "origin", "refs/brigada/land/staging")
+	git(t, clone, "push", "origin", "FETCH_HEAD:refs/heads/staging")
+	e.startLandRunner(t, reviewScript(reviewApproveResult))
+	e.waitSyncState(t, "current")
+	if got := e.int64Of("SELECT behind FROM land_syncs WHERE project_id = ?", e.project); got != 0 {
+		t.Errorf("sync behind = %d, want 0", got)
+	}
+}
+
+// TestRunnerSyncTargetWithLandingsStillMerges: a target whose head the
+// default branch does not hold merges as before: a true merge commit.
+func TestRunnerSyncTargetWithLandingsStillMerges(t *testing.T) {
+	t.Parallel()
+	markerDir(t)
+	remote, clone, _, mainHead := releaseLikeRemote(t)
+	git(t, clone, "checkout", "staging")
+	if err := os.WriteFile(filepath.Join(clone, "later.txt"), []byte("later\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, clone, "add", "-A")
+	git(t, clone, "-c", "user.name=s", "-c", "user.email=s@brigada.invalid", "commit", "-m", "later landing")
+	git(t, clone, "push", "origin", "staging")
+	laterHead := remoteBranchCommit(t, remote, "staging")
+	e := newTestEnv(t, engine.Config{})
+	e.seedProject(remote)
+	e.setProjectSettings(`{"gate_push":"auto","land_target":"staging"}`)
+	e.submitSync(t)
+
+	head := remoteBranchCommit(t, remote, "staging")
+	bare := strings.TrimPrefix(remote, "file://")
+	parents := strings.Fields(git(t, "", "--git-dir", bare, "log", "-1", "--format=%P", head))
+	if len(parents) != 2 || parents[0] != laterHead || parents[1] != mainHead {
+		t.Errorf("staging head parents = %v, want a merge of [%s %s]", parents, laterHead, mainHead)
+	}
+	if out := e.strOf("SELECT json_extract(json_extract(result, '$.result'), '$.outcome') FROM jobs WHERE kind = 'sync' ORDER BY id LIMIT 1"); out != "merged" {
+		t.Errorf("sync outcome = %q, want merged", out)
+	}
+}
+
+// TestRunnerSyncFastForwardBehindWaitingStack: a landing waiting at the
+// push gate still keeps the sync behind the stack, nothing moved.
+func TestRunnerSyncFastForwardBehindWaitingStack(t *testing.T) {
+	t.Parallel()
+	markerDir(t)
+	remote, clone, stagingHead, _ := releaseLikeRemote(t)
+	git(t, clone, "checkout", "staging")
+	if err := os.WriteFile(filepath.Join(clone, "waiting.txt"), []byte("w\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, clone, "add", "-A")
+	git(t, clone, "-c", "user.name=s", "-c", "user.email=s@brigada.invalid", "commit", "-m", "waiting landing")
+	git(t, clone, "push", "origin", "HEAD:refs/brigada/land/staging")
+	waiting := remoteRefCommit(t, remote, "refs/brigada/land/staging")
+	e := newTestEnv(t, engine.Config{})
+	e.seedProject(remote)
+	e.setProjectSettings(`{"gate_push":"ask","land_target":"staging"}`)
+	e.submitSyncAndStop(t)
+
+	if got := remoteBranchCommit(t, remote, "staging"); got != stagingHead {
+		t.Errorf("staging moved behind a waiting stack: %s", got)
+	}
+	if got := remoteRefCommit(t, remote, "refs/brigada/land/staging"); got != waiting {
+		t.Errorf("waiting ref = %q, want %s untouched", got, waiting)
+	}
+	if state := e.strOf("SELECT state FROM land_syncs WHERE project_id = ?", e.project); state != "behind_stack" {
+		t.Errorf("sync state = %q, want behind_stack", state)
 	}
 }

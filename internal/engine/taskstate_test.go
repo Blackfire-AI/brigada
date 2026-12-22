@@ -25,6 +25,20 @@ func (e *env) agented(name, family string, classes ...string) int64 {
 	return id
 }
 
+// claudeAgent is agented with the harness apart from the runner's name:
+// claude, the one harness a continuation resumes (§6.1).
+func (e *env) claudeAgent(runner, family string, classes ...string) int64 {
+	e.t.Helper()
+	id, err := e.eng.Register(e.ctx, runner, 0, []AgentAdvert{{
+		Adapter: "fake", Harness: "claude", Model: family + "-1",
+		Family: family, Account: family, Classes: classes,
+	}})
+	if err != nil {
+		e.t.Fatalf("register %s: %v", runner, err)
+	}
+	return id
+}
+
 // agentOf reads the runner's one agent id.
 func (e *env) agentOf(runner int64) int64 {
 	e.t.Helper()
@@ -63,7 +77,7 @@ var (
 // doneOn is the standard implement completion: done, a branch, a check.
 func doneOn(branch, check string) Completion {
 	return Completion{
-		Result:      `{"status":"done","summary":"added the thing","branch":"` + branch + `"}`,
+		Result:      `{"status":"done","summary":"added the thing","branch":"` + branch + `","commit_message":"feat: add the thing"}`,
 		CheckResult: check,
 	}
 }

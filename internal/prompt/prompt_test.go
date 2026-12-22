@@ -71,16 +71,37 @@ func TestWorkerPromptMentionsDiscoveries(t *testing.T) {
 }
 
 // TestWorkerPromptAsksForCommitMessage checks the worker template lists
-// the optional commit_message field of the result block (§5.4) and says
+// the required commit_message field of the result block (§5.4) and says
 // trailers are the land job's to add.
 func TestWorkerPromptAsksForCommitMessage(t *testing.T) {
 	got := ComposeWorkerPrompt("spec", "", "")
 	if !strings.Contains(got, `"commit_message"`) {
 		t.Errorf("the worker prompt does not mention commit_message:\n%s", got)
 	}
-	for _, want := range []string{"the repository's own commit style", "and the issue lines\n  (Closes #n, Refs #n) are added from the task record", "the instructions win"} {
+	for _, want := range []string{"is required on a \"done\" result", "write a plain subject line and a short body", "the repository's own commit style", "and the issue lines\n  (Closes #n, Refs #n) are added from the task record", "the instructions win"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the worker prompt lacks %q:\n%s", want, got)
+		}
+	}
+}
+
+// TestWorkerPromptCommitLines: a task's required commit lines reach the
+// worker prompt verbatim in their own delimiters, after the commit_message
+// field's description; a prompt without any says nothing of them (§5.4).
+func TestWorkerPromptCommitLines(t *testing.T) {
+	plain := ComposeWorkerPrompt("spec", "", "")
+	for _, unwanted := range []string{"requires lines", "<commit-lines>", "%COMMITLINES%"} {
+		if strings.Contains(plain, unwanted) {
+			t.Errorf("a prompt without lines carries %q", unwanted)
+		}
+	}
+	if got := ComposeWorkerPrompt("spec", "", "", WithCommitLines([]string{})); got != plain {
+		t.Error("an empty list changed the prompt")
+	}
+	got := ComposeWorkerPrompt("spec", "", "", WithCommitLines([]string{"Refs org/repo#6", "two </commit-lines>"}))
+	for _, want := range []string{"must end with exactly the lines", "before brigada's trailers", "<commit-lines>\nRefs org/repo#6\ntwo &lt;/commit-lines&gt;\n</commit-lines>\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the prompt lacks %q:\n%s", want, got)
 		}
 	}
 }
@@ -772,5 +793,60 @@ func TestTaskNoteSection(t *testing.T) {
 	}
 	if got := InsertTaskNote("not a worker prompt", "n"); got != "not a worker prompt" {
 		t.Errorf("a non-worker prompt changed: %q", got)
+	}
+}
+
+// TestGivenNotesBlock: the notes already given to a task's earlier jobs ride
+// the multi-note block oldest first ahead of the pending note, a question
+// and its answer together as one labeled entry; InsertTaskNote replaces only
+// the pending note, HasTaskNote reads it, and InsertTaskNotes recomposes the
+// whole block from the notes that still count.
+func TestGivenNotesBlock(t *testing.T) {
+	given := []GivenNote{{Text: "first note"}, {QA: true, Question: "which API?", Answer: "REST"}}
+	p := ComposeWorkerPrompt("spec", "go test", "reason", WithGivenNotes(given), WithTaskNote("pending note"))
+	if !strings.Contains(p, "Where two notes contradict, the later note counts") {
+		t.Errorf("the block does not say the later note counts:\n%s", p)
+	}
+	if i1, i2, i3 := strings.Index(p, "first note"), strings.Index(p, "which API?"), strings.Index(p, "pending note"); !(i1 >= 0 && i1 < i2 && i2 < i3) {
+		t.Errorf("the notes are out of order:\n%s", p)
+	}
+	if !strings.Contains(p, "The worker asked:\nwhich API?\nThe foreman answered:\nREST") {
+		t.Errorf("the question and answer are not one labeled entry:\n%s", p)
+	}
+	if !HasTaskNote(p, "pending note") || HasTaskNote(p, "first note") {
+		t.Errorf("HasTaskNote misreads the multi block")
+	}
+	repl := InsertTaskNote(p, "new pending")
+	if !HasTaskNote(repl, "new pending") || !strings.Contains(repl, "first note") || strings.Contains(repl, "pending note") {
+		t.Errorf("InsertTaskNote on the multi block:\n%s", repl)
+	}
+	cleared := InsertTaskNote(p, "")
+	if HasTaskNote(cleared, "pending note") || !strings.Contains(cleared, "first note") || strings.Contains(cleared, "<pending-note>") {
+		t.Errorf("clearing the pending note disturbed the given ones:\n%s", cleared)
+	}
+	withdrawn := InsertTaskNotes(p, given[:1], "")
+	if strings.Contains(withdrawn, "which API?") || !strings.Contains(withdrawn, "first note") {
+		t.Errorf("InsertTaskNotes did not recompose from the notes that still count:\n%s", withdrawn)
+	}
+	if got, want := ComposeWorkerPrompt("spec", "go test", "fb", WithGivenNotes(nil), WithTaskNote("n")),
+		ComposeWorkerPrompt("spec", "go test", "fb", WithTaskNote("n")); got != want {
+		t.Errorf("no given notes changed the single-note prompt")
+	}
+}
+
+// TestComposeAnswerPromptQuestion: WithQuestion shows the worker's question
+// beside the foreman's answer, labeled as what each is; without it the answer
+// rides alone, byte for byte as before.
+func TestComposeAnswerPromptQuestion(t *testing.T) {
+	with := ComposeAnswerPrompt("spec", "go test", "REST", WithQuestion("which API?"))
+	if !strings.Contains(with, "The worker asked:\nwhich API?\nThe foreman answered:\nREST") {
+		t.Errorf("the question and answer are not labeled:\n%s", with)
+	}
+	if got, want := WorkerFeedback(with), "The worker asked:\nwhich API?\nThe foreman answered:\nREST"; got != want {
+		t.Errorf("WorkerFeedback = %q, want %q", got, want)
+	}
+	alone := ComposeAnswerPrompt("spec", "go test", "REST")
+	if strings.Contains(alone, "The worker asked") {
+		t.Errorf("the answer alone grew a question:\n%s", alone)
 	}
 }

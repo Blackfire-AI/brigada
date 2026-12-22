@@ -60,7 +60,9 @@ func (e *Engine) SetProjectForeman(ctx context.Context, repoURL, harness, model 
 // SetProjectForemanEffort is SetProjectForeman with the foreman's
 // reasoning-effort level, validated against the harness's accepted set;
 // empty leaves the CLI's own default. An effort change on the same harness
-// keeps the session (only a harness change drops it).
+// keeps the session (only a harness change drops it). A change of harness
+// or model ends a limit, a prompt too big, a stall and an outage; a change
+// of effort ends none of them.
 func (e *Engine) SetProjectForemanEffort(ctx context.Context, repoURL, harness, model, effort string) (ForemanSetting, error) {
 	if repoURL == "" {
 		return ForemanSetting{}, fmt.Errorf("%w: repo URL is required (product §5 rule 4: repos are addressed by URL)", ErrInvalidForeman)
@@ -80,6 +82,10 @@ func (e *Engine) SetProjectForemanEffort(ctx context.Context, repoURL, harness, 
 		return ForemanSetting{}, fmt.Errorf("%w: %v", ErrInvalidForeman, err)
 	}
 
+	branch, err := createBranch(ctx, ErrInvalidForeman)
+	if err != nil {
+		return ForemanSetting{}, err
+	}
 	shown := RedactRepoURL(repoURL)
 	canon, err := Canonicalize(repoURL)
 	if err != nil {
@@ -94,13 +100,21 @@ func (e *Engine) SetProjectForemanEffort(ctx context.Context, repoURL, harness, 
 		var project int64
 		var oldHarness, oldModel string
 		var moves []foremanTurnMove
-		cleared := false
+		cleared, switched := false, false
 		err := lookupProjectTx(tx, repoURL, "id, foreman_harness, foreman_model", &project, &oldHarness, &oldModel)
 		switch {
 		case err == nil:
-			// An effort change alone is no switch: the session and any
-			// limit stay, and only the next turn runs at the new level.
+			// An effort change alone is no switch: the session and whatever
+			// holds or stopped the foreman stay, and only the next turn
+			// runs at the new level.
+			var stopped bool
 			if harness != oldHarness || model != oldModel {
+				// Read before the attempts are reset and before the event
+				// below cuts the outage streak.
+				stopped, err = foremanStoppedTx(tx, project)
+				if err != nil {
+					return err
+				}
 				moves, err = queuedForemanTurnMovesTx(tx, project)
 				if err != nil {
 					return err
@@ -118,7 +132,19 @@ func (e *Engine) SetProjectForemanEffort(ctx context.Context, repoURL, harness, 
 					return fmt.Errorf("clear the foreman limit of the project of %s: %w", shown, err)
 				}
 				n, _ := res.RowsAffected()
-				cleared = n > 0
+				// A prompt too big for the old pair may fit the new one:
+				// that hold ends with the event below.
+				held, err := foremanPromptHoldsTx(tx, project)
+				if err != nil {
+					return err
+				}
+				cleared, switched = n > 0 || len(held) > 0 || stopped, true
+				// The failures were the old foreman's: the new one has all
+				// its tries, at a running turn's events too.
+				if _, err := tx.Exec("UPDATE foreman_inbox SET attempts = 0 WHERE project_id = ? AND state IN (?, ?)",
+					project, inboxPending, inboxDelivered); err != nil {
+					return fmt.Errorf("reset the inbox attempts of the project of %s: %w", shown, err)
+				}
 			}
 			if harness != oldHarness {
 				// A session id belongs to one harness's CLI: the new
@@ -135,7 +161,7 @@ func (e *Engine) SetProjectForemanEffort(ctx context.Context, repoURL, harness, 
 				}
 			}
 		case errors.Is(err, sql.ErrNoRows):
-			project, err = createProjectTx(tx, repoURL, setupDefaultBranch, harness, model, now)
+			project, err = createProjectTx(tx, repoURL, branch, harness, model, now)
 			if err != nil {
 				return err
 			}
@@ -148,7 +174,7 @@ func (e *Engine) SetProjectForemanEffort(ctx context.Context, repoURL, harness, 
 			return fmt.Errorf("read the project of %s: %w", shown, err)
 		}
 		if _, err := appendEventTx(tx, evProjectForemanSet, project, 0, 0,
-			eventPayload{Harness: harness, Model: model, Effort: effort}, now); err != nil {
+			eventPayload{Harness: harness, Model: model, Effort: effort, PerformerChanged: switched}, now); err != nil {
 			return err
 		}
 		for _, move := range moves {
@@ -160,10 +186,20 @@ func (e *Engine) SetProjectForemanEffort(ctx context.Context, repoURL, harness, 
 				setting.MovedTurns = append(setting.MovedTurns, move.job.ID)
 			}
 		}
+		if harness != oldHarness && project != 0 {
+			// The queued turns now open a fresh session: their prompts,
+			// composed for the old one, take the digest (§4.2).
+			if err := e.refreshQueuedForemanTurnsTx(tx, project, now); err != nil {
+				return err
+			}
+		}
 		if len(setting.MovedTurns) > 0 {
 			// The sweep before the switch stamped the old pair. Reconcile the
 			// moved turns now so their holds name and follow the new one.
 			if err := e.holdNoPairTx(tx, now); err != nil {
+				return err
+			}
+			if err := e.holdBrokenTx(tx, now); err != nil {
 				return err
 			}
 		}
@@ -174,7 +210,7 @@ func (e *Engine) SetProjectForemanEffort(ctx context.Context, repoURL, harness, 
 		}
 		setting.Unserved = !offered
 		if cleared {
-			// The events the limit held back reach the new foreman now,
+			// The events a hold or a stop kept back reach the new foreman now,
 			// not at the next event.
 			return e.wakeForemanTx(tx, project, now)
 		}
@@ -187,19 +223,16 @@ func (e *Engine) SetProjectForemanEffort(ctx context.Context, repoURL, harness, 
 }
 
 // ProjectForeman reads the foreman's harness and model back (§4.1); nil
-// when the repo has no project. Like every engine call it sweeps first,
-// so the answer is the rules' current word, not a row as it happens to
-// sit.
+// when the repo has no project. It sweeps first when a sweep is due
+// (sweptView), so the answer is the rules' current word, not a row as it
+// happens to sit, and reads a read-only snapshot.
 func (e *Engine) ProjectForeman(ctx context.Context, repoURL string) (*ForemanSetting, error) {
 	if repoURL == "" {
 		return nil, fmt.Errorf("repo URL is required (product §5 rule 4: repos are addressed by URL)")
 	}
 	shown := RedactRepoURL(repoURL)
 	var setting *ForemanSetting
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
-		if _, err := e.sweepTx(tx, e.cfg.Now()); err != nil {
-			return err
-		}
+	err := e.sweptView(ctx, func(tx *sql.Tx) error {
 		var f ForemanSetting
 		var project int64
 		var canon string
@@ -232,12 +265,14 @@ func (e *Engine) ProjectForeman(ctx context.Context, repoURL string) (*ForemanSe
 // foreman, how many plans are active in it and how many items wait on
 // the user (§10).
 type ProjectInfo struct {
-	ProjectID   int64  `json:"project_id"`
-	RepoURL     string `json:"repo_url"`
-	Harness     string `json:"harness"`
-	Model       string `json:"model"`
-	ActivePlans int    `json:"active_plans"`
-	NeedsYou    int    `json:"needs_you"`
+	ProjectID int64  `json:"project_id"`
+	RepoURL   string `json:"repo_url"`
+	Harness   string `json:"harness"`
+	Model     string `json:"model"`
+	// DefaultBranch is the branch the project has recorded.
+	DefaultBranch string `json:"default_branch"`
+	ActivePlans   int    `json:"active_plans"`
+	NeedsYou      int    `json:"needs_you"`
 }
 
 // Projects lists active projects, oldest first, each with
@@ -245,12 +280,9 @@ type ProjectInfo struct {
 // status shows for that project alone.
 func (e *Engine) Projects(ctx context.Context) ([]ProjectInfo, error) {
 	out := []ProjectInfo{}
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
+	err := e.sweptView(ctx, func(tx *sql.Tx) error {
 		now := e.cfg.Now()
-		if _, err := e.sweepTx(tx, now); err != nil {
-			return err
-		}
-		rows, err := tx.Query(`SELECT pr.id, pr.repo_url, pr.foreman_harness, pr.foreman_model,
+		rows, err := tx.Query(`SELECT pr.id, pr.repo_url, pr.foreman_harness, pr.foreman_model, pr.default_branch,
 				(SELECT COUNT(*) FROM plans p WHERE p.project_id = pr.id AND p.state = 'active')
 			FROM projects pr WHERE pr.archived_at IS NULL ORDER BY pr.id`)
 		if err != nil {
@@ -258,7 +290,7 @@ func (e *Engine) Projects(ctx context.Context) ([]ProjectInfo, error) {
 		}
 		for rows.Next() {
 			var p ProjectInfo
-			if err := rows.Scan(&p.ProjectID, &p.RepoURL, &p.Harness, &p.Model, &p.ActivePlans); err != nil {
+			if err := rows.Scan(&p.ProjectID, &p.RepoURL, &p.Harness, &p.Model, &p.DefaultBranch, &p.ActivePlans); err != nil {
 				rows.Close()
 				return fmt.Errorf("list the projects: %w", err)
 			}

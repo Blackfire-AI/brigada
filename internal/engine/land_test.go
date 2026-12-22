@@ -2,6 +2,7 @@ package engine
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -242,6 +243,107 @@ func TestLandGrantCarriesTheWorkersCommitMessage(t *testing.T) {
 	}
 }
 
+// TestLandParksWithNoCommitMessage: a task no run of which returned a
+// commit_message does not land (§7.1): it parks at needs_foreman, the
+// foreman woken and no land job queued; a restart whose run returns one
+// lands as usual.
+func TestLandParksWithNoCommitMessage(t *testing.T) {
+	e := newEnv(t)
+	author := e.agented("author", "anthropic", "implement")
+	reviewer := e.agented("reviewer", "google", "implement", "review")
+	run := func(result string) {
+		t.Helper()
+		g := e.leaseAny(author)
+		if g == nil {
+			t.Fatal("the work job was not leased")
+		}
+		if ans := e.complete(g, Completion{Result: result, CheckResult: passCheck}); ans != AnsOK {
+			t.Fatalf("complete the work: %s", ans)
+		}
+		e.runReview(reviewer, `{"verdict":"approve","findings":"`+substantiveFindings+`"}`)
+	}
+	e.submit(e.work())
+	turns := e.foremanJobs()
+	run(`{"status":"done","summary":"s","branch":"task/1-1"}`)
+
+	if n := e.landJobs(); n != 0 {
+		t.Errorf("land jobs = %d, want none", n)
+	}
+	if state := e.str("SELECT state FROM tasks WHERE id = ?", e.task); state != taskNeedsForeman {
+		t.Errorf("task state = %q, want needs_foreman", state)
+	}
+	if p, ok := e.eventPayloadOf(evTaskNoCommitMessage); !ok || !strings.Contains(p.Reason, "commit message is missing") {
+		t.Errorf("task_no_commit_message = %+v (%t), want the missing-message reason", p, ok)
+	}
+	if it, ok := e.needsYouTask(e.task); !ok || it.State != taskNeedsForeman {
+		t.Errorf("needs-you entry = %+v (%t), want the parked task", it, ok)
+	}
+	if got := e.foremanJobs(); got <= turns {
+		t.Errorf("foreman turns = %d, want a wake beyond the %d before", got, turns)
+	}
+	if res, err := e.eng.RetryLanding(e.ctx, e.project, e.task); err != nil || res.Outcome != LandRetryRefused ||
+		!strings.Contains(res.Reason, evTaskNoCommitMessage) {
+		t.Errorf("land retry = %+v, %v, want refused for the missing message", res, err)
+	}
+
+	if _, err := e.eng.RestartTask(e.ctx, e.project, e.task, "try again"); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	run(`{"status":"done","summary":"s","branch":"task/1-1","commit_message":"feat(x): do it"}`)
+	if n := e.landJobs(); n != 1 {
+		t.Errorf("land jobs after the restart = %d, want 1; events %v", n, e.eventKinds())
+	}
+}
+
+// TestSetCommitMessage: the foreman's message is accepted only on the
+// missing-message park (§7.1); it queues the landing and wins over a
+// run's.
+func TestSetCommitMessage(t *testing.T) {
+	e := newEnv(t)
+	author := e.agented("author", "anthropic", "implement")
+	reviewer := e.agented("reviewer", "google", "implement", "review")
+	refused := func(project int64, message, want string) {
+		t.Helper()
+		_, err := e.eng.SetCommitMessage(e.ctx, project, e.task, message)
+		var r CommitMessageRefusal
+		if !errors.As(err, &r) || !strings.Contains(r.Reason, want) {
+			t.Errorf("SetCommitMessage = %v, want a refusal naming %q", err, want)
+		}
+	}
+	e.submit(e.work())
+	g := e.leaseAny(author)
+	if g == nil {
+		t.Fatal("the work job was not leased")
+	}
+	refused(e.project, "feat: x", "is running")
+	e.complete(g, Completion{Result: `{"status":"done","summary":"s","branch":"task/1-1"}`, CheckResult: passCheck})
+	e.runReview(reviewer, `{"verdict":"approve","findings":"`+substantiveFindings+`"}`)
+
+	refused(e.project+1, "feat: x", "belongs to project")
+	refused(e.project, "\n\nbody", "no subject")
+	refused(e.project, "feat: "+strings.Repeat("x", 5000), "bytes")
+	res, err := e.eng.SetCommitMessage(e.ctx, e.project, e.task, "feat: by hand\n\nBody.")
+	if err != nil || res.Outcome != LandRetryQueued || res.JobID == 0 {
+		t.Fatalf("SetCommitMessage = %+v, %v, want queued", res, err)
+	}
+	if n := e.landJobs(); n != 1 {
+		t.Errorf("land jobs = %d, want 1", n)
+	}
+	if p, ok := e.eventPayloadOf(evTaskCommitMessageSet); !ok || p.Reason != "" {
+		t.Errorf("task_commit_message_set = %+v (%t)", p, ok)
+	}
+	refused(e.project, "feat: again", "is done")
+	e.exec(`UPDATE jobs SET result = ? WHERE task_id = ? AND kind = 'work'`,
+		`{"result":"{\"status\":\"done\",\"commit_message\":\"feat: by a run\"}"}`, e.task)
+	if got, err := e.eng.TaskLand(e.ctx, e.task); err != nil || got.CommitMessage != "feat: by hand\n\nBody." {
+		t.Errorf("TaskLand = %+v, %v, want the recorded message", got, err)
+	}
+	lg := e.leaseGit(author)
+	if lg == nil || lg.LandMessage == nil || lg.LandMessage.CommitMessage != "feat: by hand\n\nBody." {
+		t.Errorf("land grant = %+v, want the recorded message", lg)
+	}
+}
+
 // TestLandRuleIsIdempotent: re-running the rule — what a dependency
 // landing or a hold release does — does not queue a second land job.
 func TestLandRuleIsIdempotent(t *testing.T) {
@@ -298,7 +400,7 @@ func TestLandGateProtectedPathHolds(t *testing.T) {
 	if state := e.str("SELECT state FROM tasks WHERE id = ?", e.task); state != taskDone {
 		t.Errorf("task state = %q, want done while held", state)
 	}
-	if reason := e.str("SELECT reason FROM land_holds WHERE task_id = ?", e.task); !strings.Contains(reason, "touches infra/**") {
+	if reason := e.str("SELECT reason FROM land_holds WHERE task_id = ?", e.task); !strings.Contains(reason, "protected paths: infra/**") {
 		t.Errorf("land hold reason = %q, want the protected path", reason)
 	}
 }
@@ -773,7 +875,7 @@ func TestLandGrantCarriesTheApprovedHead(t *testing.T) {
 		t.Fatal("no work job to lease")
 	}
 	if ans := e.complete(g, Completion{
-		Result:      `{"status":"done","summary":"added the thing","branch":"task/1-1","head":"head-approved"}`,
+		Result:      `{"status":"done","summary":"added the thing","branch":"task/1-1","head":"head-approved","commit_message":"feat: add the thing"}`,
 		CheckResult: passCheck,
 	}); ans != AnsOK {
 		t.Fatalf("complete the work: %s", ans)

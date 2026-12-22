@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/engine"
 )
@@ -163,7 +164,7 @@ func ciCheckDrift(steps []ciStep, check string) error {
 	var want []string
 	for _, step := range steps {
 		if step.name == "test" {
-			if step.run != "go test ./..." {
+			if step.run != "go test -timeout 20m ./..." {
 				return fmt.Errorf("CI test step changed: %q", step.run)
 			}
 			want = append(want, step.run)
@@ -180,8 +181,8 @@ func ciCheckDrift(steps []ciStep, check string) error {
 }
 
 func TestCICheckDrift(t *testing.T) {
-	base := []ciStep{{"gofmt", `test -z "$(gofmt -l .)"`}, {"shellcheck", "shellcheck install.sh"}, {"guard", "go run ./internal/tools/guard"}, {"vet", "go vet ./..."}, {"test", "go test ./..."}}
-	check := `test -z "$(gofmt -l .)" && go run ./internal/tools/guard && go vet ./... && go test ./...`
+	base := []ciStep{{"gofmt", `test -z "$(gofmt -l .)"`}, {"shellcheck", "shellcheck install.sh"}, {"guard", "go run ./internal/tools/guard"}, {"vet", "go vet ./..."}, {"test", "go test -timeout 20m ./..."}}
+	check := `test -z "$(gofmt -l .)" && go run ./internal/tools/guard && go vet ./... && go test -timeout 20m ./...`
 	modified := func(f func([]ciStep) []ciStep) []ciStep { return f(append([]ciStep(nil), base...)) }
 	cases := []struct {
 		name  string
@@ -198,7 +199,9 @@ func TestCICheckDrift(t *testing.T) {
 		{"trailing ampersand", base, check + " &", false},
 		{"trailing newline", base, check + "\n", false},
 		{"extra command", base, check + " && true", false},
-		{"test not last", base, strings.Replace(check, "go vet ./... && go test ./...", "go test ./... && go vet ./...", 1), false},
+		{"test not last", base, strings.Replace(check, "go vet ./... && go test -timeout 20m ./...", "go test -timeout 20m ./... && go vet ./...", 1), false},
+		{"CI timeout not in check", base, strings.Replace(check, " -timeout 20m", "", 1), false},
+		{"check timeout not in CI", modified(func(s []ciStep) []ciStep { s[4].run = "go test ./..."; return s }), check, false},
 		{"new CI step", modified(func(s []ciStep) []ciStep {
 			return append(append(s[:4:4], ciStep{"staticcheck", "staticcheck ./..."}), s[4:]...)
 		}), check, false},
@@ -226,13 +229,13 @@ func TestCICheckDrift(t *testing.T) {
 
 func TestBuildStepsErrors(t *testing.T) {
 	const prefix = "jobs:\n  build:\n    steps:\n"
-	const testStep = "      - name: test\n        run: go test ./...\n"
+	const testStep = "      - name: test\n        run: go test -timeout 20m ./...\n"
 	cases := []struct{ name, workflow, want string }{
 		{"no build", "jobs:\n", "missing build job"},
 		{"renamed build", "jobs:\n  compile:\n    steps:\n", "missing build job"},
-		{"renamed test", prefix + "      - name: check\n        run: go test ./...\n", "missing test step"},
-		{"duplicate test", prefix + "      - name: test\n        run: go test ./...\n      - name: test\n        run: go test ./...\n", "duplicate test step"},
-		{"no pre-test", prefix + "      - name: test\n        run: go test ./...\n", "empty pre-test"},
+		{"renamed test", prefix + "      - name: check\n        run: go test -timeout 20m ./...\n", "missing test step"},
+		{"duplicate test", prefix + "      - name: test\n        run: go test -timeout 20m ./...\n      - name: test\n        run: go test -timeout 20m ./...\n", "duplicate test step"},
+		{"no pre-test", prefix + "      - name: test\n        run: go test -timeout 20m ./...\n", "empty pre-test"},
 		{"duplicate build", prefix + "  build:\n    steps:\n", "duplicate build job"},
 		{"multiline run", prefix + "      - name: format\n        run: |\n          gofmt .\n", "update the test"},
 		{"pre-test env key", prefix + "      - name: format\n        env:\n          X: \"1\"\n        run: gofmt .\n" + testStep, `unsupported pre-test step "format" in build job: key "env"`},
@@ -276,4 +279,86 @@ func TestCICheckMatchesProject(t *testing.T) {
 	if err := ciCheckDrift(steps, check); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// ciTimeoutRE finds go test's -timeout flag in a check command.
+var ciTimeoutRE = regexp.MustCompile(`(?:^|\s)-timeout(?:=|\s+)(\S+)`)
+
+// ciTimeoutMargin is how much longer the runner's own check limit must be
+// than go test's: go test has to trip first, so it logs the tests still
+// running, before the runner kills the whole check.
+const ciTimeoutMargin = 5 * time.Minute
+
+// ciCheckTimeoutMargin reports why content cannot keep go test's limit
+// safely under the runner's: check_timeout_minutes must be set and at
+// least ciTimeoutMargin above the -timeout in default_check.
+func ciCheckTimeoutMargin(content []byte) error {
+	cfg, err := engine.ParseProjectConfig(content)
+	if err != nil {
+		return err
+	}
+	var check string
+	if err := json.Unmarshal(cfg.Values[engine.SettingDefaultCheck], &check); err != nil {
+		return fmt.Errorf("default_check: %w", err)
+	}
+	m := ciTimeoutRE.FindStringSubmatch(check)
+	if m == nil {
+		return fmt.Errorf("default_check has no -timeout: %q", check)
+	}
+	goLimit, err := time.ParseDuration(m[1])
+	if err != nil {
+		return fmt.Errorf("default_check -timeout %q: %w", m[1], err)
+	}
+	raw, ok := cfg.Values[engine.SettingCheckTimeout]
+	if !ok {
+		return fmt.Errorf("check_timeout_minutes is not set")
+	}
+	var minutes int
+	if err := json.Unmarshal(raw, &minutes); err != nil {
+		return fmt.Errorf("check_timeout_minutes: %w", err)
+	}
+	if have, want := time.Duration(minutes)*time.Minute, goLimit+ciTimeoutMargin; have < want {
+		return fmt.Errorf("check_timeout_minutes %d must be at least %s, five minutes above default_check's -timeout %s", minutes, want, goLimit)
+	}
+	return nil
+}
+
+func TestCICheckTimeoutMargin(t *testing.T) {
+	const head = "schema: 1\nrepo: example.invalid/brigada\n"
+	const check = `default_check: 'test -z "$(gofmt -l .)" && go test -timeout 20m ./...'`
+	cases := []struct {
+		name    string
+		body    string
+		ok      bool
+		wantErr string
+	}{
+		{"margin", head + check + "\ncheck_timeout_minutes: 30\n", true, ""},
+		{"exact margin", head + check + "\ncheck_timeout_minutes: 25\n", true, ""},
+		{"one under", head + check + "\ncheck_timeout_minutes: 24\n", false, "at least"},
+		{"equal", head + check + "\ncheck_timeout_minutes: 20\n", false, "at least"},
+		{"lower", head + check + "\ncheck_timeout_minutes: 10\n", false, "at least"},
+		{"key missing", head + check + "\n", false, "not set"},
+		{"no timeout", head + "default_check: go test ./...\ncheck_timeout_minutes: 30\n", false, "no -timeout"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ciCheckTimeoutMargin([]byte(tc.body))
+			if (err == nil) != tc.ok {
+				t.Fatalf("ciCheckTimeoutMargin = %v, want ok %v", err, tc.ok)
+			}
+			if err != nil && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not contain %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("project file", func(t *testing.T) {
+		project, err := os.ReadFile(docPath(engine.ProjectConfigPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ciCheckTimeoutMargin(project); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

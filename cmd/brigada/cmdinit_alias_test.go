@@ -282,7 +282,7 @@ func TestInitRegistrationTransportStored(t *testing.T) {
 				t.Fatalf("bare repo: %v: %s", err, out)
 			}
 			script := filepath.Join(t.TempDir(), "ssh")
-			if err := os.WriteFile(script, []byte(fmt.Sprintf("#!/bin/sh\nexec git upload-pack %q\n", bare)), 0755); err != nil {
+			if err := testsupport.WriteExecutable(script, []byte(fmt.Sprintf("#!/bin/sh\nexec git upload-pack %q\n", bare))); err != nil {
 				t.Fatal(err)
 			}
 			cmd := exec.Command("git", "ls-remote", transport)

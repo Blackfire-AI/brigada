@@ -96,6 +96,9 @@ func printPlanDecision(ctx context.Context, client planDecider, verb string, id 
 		for _, s := range res.Settings {
 			fmt.Fprintf(stdout, "rule changed: %s\n", s)
 		}
+		for _, u := range res.Unchanged {
+			fmt.Fprintln(stdout, u)
+		}
 		return 0
 	}
 	fmt.Fprintf(stdout, "plan #%d rejected: its tasks are cancelled\n", res.PlanID)

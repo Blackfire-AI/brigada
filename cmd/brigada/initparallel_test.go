@@ -180,7 +180,7 @@ func TestInitTasksAtOnceApply(t *testing.T) {
 	wrapper := filepath.Join(t.TempDir(), "brigada")
 	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$INIT_RUNNER_ARGS\"\nexec '" +
 		strings.ReplaceAll(binary, "'", "'\\''") + "' \"$@\"\n"
-	if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
+	if err := testsupport.WriteExecutable(wrapper, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	initBinary = wrapper

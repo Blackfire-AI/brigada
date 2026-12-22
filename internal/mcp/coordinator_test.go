@@ -33,13 +33,15 @@ func startCoordinator(t *testing.T, e *env) *session {
 const coordRepo = "https://example.invalid/x.git"
 
 // waitingPlan creates a plan in the seeded project that the approval
-// limit holds (a class outside the allowed set) and returns its id.
+// limit holds (a class outside the allowed set: approval_classes is
+// narrowed to implement, so an answer task trips it) and returns its id.
 func waitingPlan(t *testing.T, e *env, key string) int64 {
 	t.Helper()
+	setProjectDefault(t, e, `{"approval_classes": ["implement"]}`)
 	res, err := e.client.CreatePlan(t.Context(), api.PlanCreate{
 		RepoURL: coordRepo,
 		Title:   "ship it " + key,
-		Tasks:   []api.PlanTask{{Title: "deploy", Spec: "deploy it", Class: "deploy"}},
+		Tasks:   []api.PlanTask{{Title: "deploy", Spec: "deploy it", Class: "answer"}},
 	}, "create-"+key)
 	if err != nil {
 		t.Fatalf("create the plan: %v", err)
@@ -53,7 +55,7 @@ func waitingPlan(t *testing.T, e *env, key string) int64 {
 func amendWaiting(t *testing.T, e *env, plan int64, key string) {
 	t.Helper()
 	_, err := e.client.AmendPlan(t.Context(), plan, api.PlanAmend{
-		Add: []api.PlanTask{{Title: "extra", Spec: "one more", Class: "deploy"}},
+		Add: []api.PlanTask{{Title: "extra", Spec: "one more", Class: "answer"}},
 	}, "amend-"+key)
 	if err != nil {
 		t.Fatalf("amend plan %d: %v", plan, err)
@@ -95,7 +97,7 @@ func TestCoordinatorBridgeOffer(t *testing.T) {
 	if got := strings.Join(CoordinatorToolNames(), ","); got != strings.Join(names, ",") {
 		t.Errorf("CoordinatorToolNames() = %s, want the offer %s", got, strings.Join(names, ","))
 	}
-	for i, name := range []string{"plan_create", "plan_amend", "task_restart", "task_cancel", "land_retry", "answer", "decision_note", "hold_acquire", "hold_yield", "events", "capacity", "ask_user"} {
+	for i, name := range []string{"plan_create", "plan_amend", "task_restart", "task_cancel", "land_retry", "task_commit_message", "task_wait", "answer", "decision_note", "hold_acquire", "hold_yield", "events", "capacity", "ask_user"} {
 		a = s.call(10+i, "tools/call", map[string]any{"name": name, "arguments": map[string]any{}})
 		if a.Error == nil || a.Error.Code != codeInvalidParams || !strings.Contains(a.Error.Message, "unknown tool") {
 			t.Errorf("%s on the coordinator bridge = %+v, want an unknown tool", name, a.Error)
@@ -145,6 +147,39 @@ func TestCoordinatorReadsAndAsks(t *testing.T) {
 	}
 	if text, isErr := call(8, "ask_foreman", map[string]any{"repo_url": coordRepo, "text": "plan the deploy"}); isErr || !strings.Contains(text, "waking up") {
 		t.Errorf("ask_foreman = %q (error %v)", text, isErr)
+	}
+}
+
+func TestCoordinatorStatusBoundsVeryLongReportPreview(t *testing.T) {
+	e := newEnv(t)
+	_, preview := seedLongReport(t, e, 42)
+	s := startCoordinator(t, e)
+	assertStatusReportPreview(t, s, 20, map[string]any{}, preview)
+	assertStatusReportPreview(t, s, 30, map[string]any{"repo_url": coordRepo}, preview)
+}
+
+// TestCoordinatorStatusShowsARefusedSettingWhole: the status tool gives a
+// broken agent's long reason uncut, in text and as JSON.
+func TestCoordinatorStatusShowsARefusedSettingWhole(t *testing.T) {
+	e := newEnv(t)
+	reason := "unusable setting OPENCODE_CONFIG_CONTENT: not valid JSON: " + strings.Repeat("a long explanation ", 30) +
+		"; fix it, then `brigada agents reset opencode/opencode-go/glm-5.3`"
+	if err := e.st.Update(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO runners (id, name, created_at, last_seen_at) VALUES (77, 'runner-77', ?, ?)`, seedTS, seedTS); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO agents (runner_id, adapter, harness, model, family, account, classes, health, health_reason, created_at, updated_at)
+			VALUES (77, 'opencode', 'opencode', 'opencode-go/glm-5.3', 'glm', 'go', '[]', 'broken', ?, ?, ?)`, reason, seedTS, seedTS)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := startCoordinator(t, e)
+	for i, want := range []string{"agent opencode/opencode-go/glm-5.3 broken: " + reason, `"reason": "` + reason + `"`} {
+		text, isErr := toolText(t, s.call(i+1, "tools/call", map[string]any{"name": "status", "arguments": map[string]any{"json": i == 1}}))
+		if isErr || !strings.Contains(text, want) {
+			t.Errorf("status = %q (error %v)\nwant %q in it", text, isErr, want)
+		}
 	}
 }
 
@@ -336,5 +371,68 @@ func TestCoordinatorAskForemanAnswersAndRestarts(t *testing.T) {
 		if !strings.Contains(history, text) {
 			t.Errorf("the foreman's history lacks the user's message %q:\n%s", text, history)
 		}
+	}
+}
+
+// TestCoordinatorApproveSaysWhatStayedUnchanged: plan_approve with
+// and_stop_asking on a plan held for a stored class outside the class
+// table answers the line saying why approval_classes was left alone.
+func TestCoordinatorApproveSaysWhatStayedUnchanged(t *testing.T) {
+	e := newEnv(t)
+	s := startCoordinator(t, e)
+	plan := waitingPlan(t, e, "u")
+	if err := e.st.Update(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.Exec("UPDATE tasks SET class = 'spike' WHERE plan_id = ?", plan)
+		return err
+	}); err != nil {
+		t.Fatalf("store the class: %v", err)
+	}
+	got, isErr := toolText(t, s.call(1, "tools/call", map[string]any{"name": "plan_approve", "arguments": map[string]any{
+		"repo_url": coordRepo, "plan": plan, "version": 1, "and_stop_asking": true}}))
+	want := "\n  class spike is not a task class: the hold is released, approval_classes is unchanged"
+	if isErr || !strings.Contains(got, "approved") || !strings.Contains(got, want) {
+		t.Errorf("plan_approve = %q (error %v), want the approval with %q", got, isErr, want)
+	}
+}
+
+// TestCoordinatorApproveAnswersUnchangedGrowth: plan_approve with
+// and_stop_asking on an active plan whose amendment a growth hold holds
+// releases the held task and returns the engine's unchanged line for
+// amendment_growth_max_pct — the line the CLI prints — with no rule
+// changed, for a growth hold's answer is no setting (§6.3).
+func TestCoordinatorApproveAnswersUnchangedGrowth(t *testing.T) {
+	e := newEnv(t)
+	s := startCoordinator(t, e)
+	setProjectDefault(t, e, `{"amendment_growth_max_pct": 50}`)
+	res, err := e.client.CreatePlan(t.Context(), api.PlanCreate{
+		RepoURL: coordRepo,
+		Title:   "grow the plan",
+		Tasks:   []api.PlanTask{{Title: "a", Spec: "do a", Class: "implement"}},
+	}, "create-growth")
+	if err != nil {
+		t.Fatalf("create the plan: %v", err)
+	}
+	if res.State != "active" {
+		t.Fatalf("plan %d = %s, want active with its baseline", res.PlanID, res.State)
+	}
+	// The baseline of one task allows one more half: a second task is
+	// over it, and the amendment holds the added task alone.
+	am, err := e.client.AmendPlan(t.Context(), res.PlanID, api.PlanAmend{
+		Add: []api.PlanTask{{Title: "b", Spec: "do b", Class: "implement"}},
+	}, "amend-growth")
+	if err != nil {
+		t.Fatalf("amend plan %d: %v", res.PlanID, err)
+	}
+	if am.State != "active" || len(am.Held) != 1 {
+		t.Fatalf("amendment = %+v, want the plan active with the added task held", am)
+	}
+	got, isErr := toolText(t, s.call(1, "tools/call", map[string]any{"name": "plan_approve", "arguments": map[string]any{
+		"repo_url": coordRepo, "plan": res.PlanID, "version": 2, "and_stop_asking": true}}))
+	want := "\n  amendment_growth_max_pct is unchanged: one amendment's growth never becomes every plan's allowance"
+	if isErr || !strings.Contains(got, "approved") || !strings.HasSuffix(got, want) {
+		t.Errorf("plan_approve = %q (error %v), want the approval ending with the growth line", got, isErr)
+	}
+	if strings.Contains(got, "rule changed:") {
+		t.Errorf("plan_approve = %q, want no rule changed for a growth hold", got)
 	}
 }

@@ -18,7 +18,7 @@ func usage(in, cached int64) *adapter.Usage {
 // fixture project, returning the prompt it ran with.
 func (e *env) foremanTurnDone(sessionID string, u *adapter.Usage) string {
 	e.t.Helper()
-	r, err := e.eng.SubmitForemanTurn(e.ctx, e.project, nil)
+	r, err := e.submitForemanTurn(e.project, nil)
 	if err != nil || r.Answer != AnsCreated {
 		e.t.Fatalf("submit foreman turn = %+v, %v; want created", r, err)
 	}
@@ -47,15 +47,16 @@ func (e *env) foremanSession() string {
 // TestForemanRotationCrossesOnce covers §4.2's rotation: a turn that read
 // more than foreman_rotate_tokens (input plus cached) makes the next turn
 // start a fresh session, once — the generation moves, the session id
-// clears, the event says why — and that first turn alone carries the
-// digest.
+// clears, the event says why — and that first turn carries the digest
+// with the rotation line. The project's very first turn opens a session
+// too: it carries the digest without the line.
 func TestForemanRotationCrossesOnce(t *testing.T) {
 	e := newEnv(t)
 	e.offerForeman(e.runner1)
 
 	first := e.foremanTurnDone("s1", usage(450000, 300000))
-	if strings.Contains(first, "<digest>") {
-		t.Error("the project's first turn carries a digest; only a rotated session's does")
+	if !strings.Contains(first, "<digest>") || strings.Contains(first, "The previous session was rotated") {
+		t.Error("the project's first turn: want the digest of a fresh session, without the rotation line")
 	}
 	if got := e.foremanSession(); got != "s1" {
 		t.Fatalf("session = %q, want s1", got)
@@ -147,13 +148,13 @@ func TestForemanRotationBlocked(t *testing.T) {
 	first := e.int("SELECT MAX(id) FROM jobs WHERE kind = ?", KindForeman)
 
 	// A live turn: a wake behind it coalesces and rotates nothing.
-	r, err := e.eng.SubmitForemanTurn(e.ctx, e.project, nil)
+	r, err := e.submitForemanTurn(e.project, nil)
 	if err != nil || r.Answer != AnsCreated {
 		t.Fatalf("submit = %+v, %v", r, err)
 	}
 	g := e.leaseClaude(e.runner1)
 	e.exec("UPDATE jobs SET input_tokens = 900000 WHERE id = ?", first)
-	if _, err := e.eng.SubmitForemanTurn(e.ctx, e.project, nil); err != nil {
+	if _, err := e.submitForemanTurn(e.project, nil); err != nil {
 		t.Fatal(err)
 	}
 	if res := e.attach(false); res.Answer != AnsBusy {

@@ -34,11 +34,11 @@ func (e *env) attachHeartbeat(holdID int64) (Answer, time.Time) {
 // releaseAttach ends one hold, failing the test on the engine's error.
 func (e *env) releaseAttach(holdID int64, sessionID string) Answer {
 	e.t.Helper()
-	ans, err := e.eng.ReleaseAttach(e.ctx, holdID, sessionID)
+	res, err := e.eng.ReleaseAttach(e.ctx, holdID, sessionID, ChatEnd{})
 	if err != nil {
 		e.t.Fatalf("release attach hold %d: %v", holdID, err)
 	}
-	return ans
+	return res.Answer
 }
 
 // holdOf reads one attach hold's state and expiry.
@@ -283,6 +283,72 @@ func TestParkWhileAttachedWaitsForTheSession(t *testing.T) {
 	if got := e.foremanJobs(); got != 0 {
 		t.Errorf("foreman turns after the release = %d, want 0: nothing pending, nothing woken", got)
 	}
+}
+
+// TestReleaseUnstartedAttachReturnsTheRowsAndWakes: an attach rejected
+// before its CLI ever ran releases through ReleaseUnstartedAttach: the
+// rows its opening prompt took go back to pending with no attempt
+// counted, the hold and its token are gone at once, the session's row
+// stays as it was, and the wake is evaluated again.
+func TestReleaseUnstartedAttachReturnsTheRowsAndWakes(t *testing.T) {
+	t.Run("returns the rows and keeps the session", func(t *testing.T) {
+		e := newEnv(t)
+		e.parkPending("which file?")
+		key := fmt.Sprintf("foreman:%d", e.project)
+		e.exec("INSERT INTO sessions (key, harness_session_id, state, created_at) VALUES (?, 'before-chat', 'active', ?)", key, seedTS)
+		res := e.attach(false)
+		// No harness: the wake's re-evaluation starts nothing, so the
+		// returned row is observable sitting pending.
+		e.exec("UPDATE projects SET foreman_harness = '' WHERE id = ?", e.project)
+		ans, err := e.eng.ReleaseUnstartedAttach(e.ctx, res.HoldID)
+		if err != nil || ans != AnsOK {
+			t.Fatalf("unstarted release = %v, %v; want ok", ans, err)
+		}
+		if state, _ := e.holdOf(res.HoldID); state != "released" {
+			t.Errorf("the hold = %s, want released at once", state)
+		}
+		if n, err := e.eng.LiveAttaches(e.ctx); err != nil || n != 0 {
+			t.Errorf("live attaches after the unstarted release = %d (%v), want 0", n, err)
+		}
+		if h := e.holdTokenHash(res.HoldID); h != "" {
+			t.Errorf("the hold's token survived: %s", h)
+		}
+		if want := []string{"pending:" + fmt.Sprint(res.HoldID)}; !equalStrings(e.inboxHolds(), want) {
+			t.Errorf("the inbox after the unstarted release = %v, want the row pending again", e.inboxHolds())
+		}
+		if got := e.int("SELECT attempts FROM foreman_inbox"); got != 0 {
+			t.Errorf("attempts after the unstarted release = %d, want 0", got)
+		}
+		if got := e.str("SELECT harness_session_id FROM sessions WHERE key = ?", key); got != "before-chat" {
+			t.Errorf("the key's session id = %q, want before-chat unchanged", got)
+		}
+		if got := e.foremanJobs(); got != 1 {
+			t.Errorf("foreman turns = %d, want 1: the cancelled one alone, no wake past no harness", got)
+		}
+	})
+
+	t.Run("re-evaluates the wake", func(t *testing.T) {
+		e := newEnv(t)
+		e.parkPending("which file?")
+		res := e.attach(false)
+		ans, err := e.eng.ReleaseUnstartedAttach(e.ctx, res.HoldID)
+		if err != nil || ans != AnsOK {
+			t.Fatalf("unstarted release = %v, %v; want ok", ans, err)
+		}
+		if got := e.foremanJobs(); got != 2 {
+			t.Fatalf("foreman turns after the unstarted release = %d, want 2: the wake the hold deferred", got)
+		}
+		job := e.int("SELECT id FROM jobs WHERE kind = 'foreman' AND status = 'queued'")
+		if want := []string{"delivered:0"}; !equalStrings(e.inboxHolds(), want) {
+			t.Errorf("the inbox after the wake = %v, want the row moved off the hold", e.inboxHolds())
+		}
+		if got := e.int("SELECT job_id FROM foreman_inbox"); got != job {
+			t.Errorf("the inbox row's job = %d, want the new turn %d", got, job)
+		}
+		if got := e.int("SELECT attempts FROM foreman_inbox"); got != 0 {
+			t.Errorf("attempts after the wake = %d, want 0", got)
+		}
+	})
 }
 
 // TestAttachExpiryReturnsTheRowsAndWakes is the sweep's hold round
@@ -536,5 +602,44 @@ func TestLiveAttachesCountsLiveHolds(t *testing.T) {
 	e.clock.Advance(2 * attachHoldTTL)
 	if n, err := e.eng.LiveAttaches(e.ctx); err != nil || n != 0 {
 		t.Fatalf("live attaches past the expiry = %d (%v), want 0", n, err)
+	}
+}
+
+// TestForemanEventsAgainSweepsOnlyForPending covers the events long
+// poll's retry (§4.2, §12.3): an empty inbox is answered read-only, with
+// no sweep, and a pending one is read and consumed as ForemanEvents
+// reads it.
+func TestForemanEventsAgainSweepsOnlyForPending(t *testing.T) {
+	e := newEnv(t)
+	e.attach(false)
+	if inbox, err := e.eng.ForemanEvents(e.ctx, e.project); err != nil || !inbox.Empty() {
+		t.Fatalf("first ask = %+v (%v), want an empty inbox", inbox, err)
+	}
+	lastSweep := func() time.Time {
+		e.eng.sweepMu.Lock()
+		defer e.eng.sweepMu.Unlock()
+		return e.eng.lastSweep
+	}
+	swept := lastSweep()
+
+	e.clock.Advance(time.Second)
+	if inbox, err := e.eng.ForemanEventsAgain(e.ctx, e.project); err != nil || !inbox.Empty() {
+		t.Fatalf("idle retry = %+v (%v), want an empty inbox", inbox, err)
+	}
+	if got := lastSweep(); !got.Equal(swept) {
+		t.Errorf("the idle retry swept (last sweep %s, want %s)", got, swept)
+	}
+
+	e.park("which file?")
+	e.clock.Advance(time.Second)
+	inbox, err := e.eng.ForemanEventsAgain(e.ctx, e.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{e.wakeLine(evTaskNeedsHelp, "which file?")}; !equalStrings(inbox.Events, want) {
+		t.Fatalf("retry with a pending event = %+v, want %v", inbox, want)
+	}
+	if want := []string{"consumed:0"}; !equalStrings(e.inboxHolds(), want) {
+		t.Errorf("the inbox after the retry = %v, want the row consumed", e.inboxHolds())
 	}
 }

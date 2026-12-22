@@ -4,8 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Blackfire-AI/brigada/internal/lifecycle"
+	"github.com/Blackfire-AI/brigada/internal/runner"
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
 type stubReset struct {
@@ -75,5 +85,48 @@ func TestAgentsResetUsageAndSpelling(t *testing.T) {
 		if args[0] == "agent" && !strings.Contains(got, "Old spelling of brigada agents reset") {
 			t.Errorf("%v: help lacks old-spelling note: %q", args, got)
 		}
+	}
+}
+
+// TestAgentsResetTakesAModelWithSlashes: the command a broken agent's
+// reason prints names the pair the engine is asked to reset, the harness
+// before the first slash and the rest as the model. The engine is a
+// listener in this process; no brigada engine starts.
+func TestAgentsResetTakesAModelWithSlashes(t *testing.T) {
+	dir := testsupport.ShortStateDir(t)
+	paths := lifecycle.PathsOf(dir)
+	if err := lifecycle.EnsureTokenFile(paths.Tokens); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", paths.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := make(chan string, 1)
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			body, _ := io.ReadAll(r.Body)
+			asked <- string(body)
+			io.WriteString(w, `{"reset":1}`)
+			return
+		}
+		io.WriteString(w, "{}")
+	})}}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	config := filepath.Join(dir, "config")
+	if err := os.WriteFile(config, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(runner.JobStateDirVar, "")
+	var out, errb bytes.Buffer
+	if code := run(context.Background(), []string{"agents", "reset", "--no-start", "--state-dir", dir, "--config", config, "opencode/opencode-go/glm-5.3"}, &out, &errb); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	if got, want := <-asked, `{"harness":"opencode","model":"opencode-go/glm-5.3"}`; strings.TrimSpace(got) != want {
+		t.Errorf("the engine was asked %s, want %s", got, want)
+	}
+	if got, want := out.String(), "agent opencode/opencode-go/glm-5.3: reset (1 matched)\n"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
 	}
 }

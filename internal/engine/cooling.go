@@ -2,7 +2,6 @@ package engine
 
 import (
 	"database/sql"
-	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -20,6 +19,7 @@ const layerCooling = "cooling"
 // agents to reset before the sweep parks it (§8.1): a quota reset a
 // job waits on is usually a window of a few hours, and a wait past this
 // bound is a limit the user should see, never a silent multi-day hold.
+// A task job whose reset already lies beyond the bound is parked at once.
 const defaultCoolingWait = 6 * time.Hour
 
 // The cooling rule of the queue TTL (§8.1). A queued job whose every
@@ -31,7 +31,8 @@ const defaultCoolingWait = 6 * time.Hour
 // eligible, so the lease never reaches the cap gate); the sweep does,
 // with layer "cooling", and renews it on every sweep while the cooling
 // lasts. When the cooling ends the hold lifts and the TTL clock
-// restarts at that moment, like the runner layer's.
+// restarts at that moment, like the runner layer's. The hold is bounded
+// by CoolingWait for the sweep's park (parkCoolingBoundTx).
 //
 // Tier fallback is resolved before this hold: an agent that is cooling is
 // unavailable whatever the distance to its reset, so the served tier is the
@@ -58,13 +59,17 @@ const defaultCoolingWait = 6 * time.Hour
 // this engine: coolAccountTx cools the account for the configured
 // default (LimitCooling), so it has a deadline and falls on the
 // "cooling until" side. A broken agent is the other side: it has no end
-// in sight, is not held, and the TTL parks the job with a reason that
-// names the pin and its state (see the queue TTL sweep).
+// in sight, and this rule does not hold for it. A foreman's turn or a
+// legacy queued role row has a hold of its own (holdBrokenTx); the TTL
+// parks any other job with a reason that names the pin and its state (see
+// the queue TTL sweep).
 
 // holdCoolingTx stamps the cooling hold on every queued job whose
-// qualifying agents are all cooling, renews it while they stay so, and
-// lifts it — restarting the TTL clock — when one is available again or
-// no agent qualifies at all.
+// qualifying agents on present runners are all cooling, renews it while
+// they stay so, and lifts it — restarting the TTL clock — when one is
+// available again or no agent qualifies at all. A foreman's turn or a
+// legacy queued role row with no present candidate keeps the broken
+// hold's away line instead.
 func (e *Engine) holdCoolingTx(tx *sql.Tx, now time.Time) error {
 	jobRows, err := tx.Query(`SELECT ` + jobColumns + ` FROM jobs WHERE status = 'queued' ORDER BY id`)
 	if err != nil {
@@ -96,14 +101,14 @@ func (e *Engine) holdCoolingTx(tx *sql.Tx, now time.Time) error {
 		// The lookup leaves out an agent capped at exactly 0 for the
 		// job's kind (zeroCapLayer, issue #195): it never frees up, so a
 		// job whose only agent is one is not held but parked by the TTL.
-		agents, _, err := qualifyingAgentsTx(tx, &e.cfg, nil, 0, j, kindClass(j.Kind), nowStr, true)
+		av, err := e.agentAvailabilityTx(tx, j, 0, now, true)
 		if err != nil {
 			return err
 		}
 		var soonest *agentCand
 		free := false
-		for i := range agents {
-			a := &agents[i]
+		for i := range av.available {
+			a := &av.available[i]
 			switch {
 			case a.health != "ready":
 				// broken: no end in sight, neither free nor cooling
@@ -114,8 +119,13 @@ func (e *Engine) holdCoolingTx(tx *sql.Tx, now time.Time) error {
 			}
 		}
 		if free || soonest == nil {
+			// A stamp left under another hold must not start a later
+			// cooling hold's bound early.
+			if _, err := tx.Exec("UPDATE jobs SET cooling_since = NULL WHERE id = ? AND cooling_since IS NOT NULL", j.ID); err != nil {
+				return fmt.Errorf("clear the cooling hold's start on job %d: %w", j.ID, err)
+			}
 			if j.CapHeldLayer == layerCooling {
-				if _, err := tx.Exec(`UPDATE jobs SET cap_held_at = ?, cap_held_layer = NULL, cap_held_key = NULL, slot_hold = 0, cooling_since = NULL, updated_at = ?
+				if _, err := tx.Exec(`UPDATE jobs SET cap_held_at = ?, cap_held_layer = NULL, cap_held_key = NULL, slot_hold = 0, updated_at = ?
 					WHERE id = ?`, nowStr, nowStr, j.ID); err != nil {
 					return fmt.Errorf("lift the cooling hold of job %d: %w", j.ID, err)
 				}
@@ -150,35 +160,57 @@ func holdCoolingJobTx(tx *sql.Tx, j *jobRow, agent int64, now time.Time) error {
 	return nil
 }
 
-// parkCoolingBoundTx fails a queued job that has waited on its cooling
-// agents past CoolingWait (§8.1). The bound makes a quota reset days
-// away a visible park — the reason names the soonest-cooling agent, its
-// reset and the bound — instead of a silent multi-day hold. The sweep
-// runs it after holdCoolingTx, so only a job still cooling-held (its
+// parkCoolingBoundTx fails a queued cooling-held job the bound of
+// CoolingWait rules out (§8.1), so a quota reset days away is a visible
+// park instead of a silent multi-day hold. A job with a task is parked
+// at once when the reset of the agent its hold names lies beyond the
+// bound from now. Any job is parked once it has waited past the bound:
+// the backstop for an agent that resets and cools again before the job
+// leases, and the only park of a task-less turn, which would otherwise
+// be rewoken and parked again until its wake stalled. The sweep runs
+// this after holdCoolingTx, so only a job still cooling-held (its
 // cooling_since stamp is live) is read. A job of a paused scope is
 // never read (§8.3); the lift that frees it shifts the clock.
 func (e *Engine) parkCoolingBoundTx(tx *sql.Tx, now time.Time) error {
 	if e.cfg.CoolingWait <= 0 {
 		return nil
 	}
-	rows, err := tx.Query(`SELECT id, project_id, COALESCE(task_id, 0), COALESCE(cap_held_key, '')
-		FROM jobs
-		WHERE status = 'queued' AND cap_held_layer = '`+layerCooling+`' AND cooling_since IS NOT NULL AND cooling_since <= ?
-		AND `+notPausedSQL("jobs"), fmtTime(now.Add(-e.cfg.CoolingWait)))
+	rows, err := tx.Query(`SELECT jobs.id, COALESCE(jobs.project_id, 0), COALESCE(jobs.task_id, 0), jobs.cooling_since,
+		COALESCE(a.harness, ''), COALESCE(a.model, ''), COALESCE(a.cooling_until, '')
+		FROM jobs LEFT JOIN agents a ON CAST(a.id AS TEXT) = jobs.cap_held_key
+		WHERE jobs.status = 'queued' AND jobs.cap_held_layer = '` + layerCooling + `' AND jobs.cooling_since IS NOT NULL
+		AND ` + notPausedSQL("jobs") + ` ORDER BY jobs.id`)
 	if err != nil {
 		return fmt.Errorf("sweep cooling wait: %w", err)
 	}
 	type coolingTimedOut struct {
 		id            int64
 		project, task int64
-		agent         string
+		reason        string
 	}
+	waitedSince := fmtTime(now.Add(-e.cfg.CoolingWait))
+	furthest := fmtTime(now.Add(e.cfg.CoolingWait))
 	var timedOut []coolingTimedOut
 	for rows.Next() {
 		var x coolingTimedOut
-		if err := rows.Scan(&x.id, &x.project, &x.task, &x.agent); err != nil {
+		var since, harness, model, until string
+		if err := rows.Scan(&x.id, &x.project, &x.task, &since, &harness, &model, &until); err != nil {
 			rows.Close()
 			return fmt.Errorf("sweep cooling wait: %w", err)
+		}
+		// An agent whose row is gone reads as empty: the waited-time
+		// bound alone parks its job.
+		switch {
+		case x.task != 0 && until > furthest:
+			x.reason = fmt.Sprintf("cooling wait exceeded: %s/%s is cooling until %s, beyond the cooling-wait bound of %s",
+				harness, model, until, capText(e.cfg.CoolingWait))
+		case since > waitedSince:
+			continue
+		case harness == "":
+			x.reason = fmt.Sprintf("cooling wait exceeded: no runner leased the job within %s", capText(e.cfg.CoolingWait))
+		default:
+			x.reason = fmt.Sprintf("cooling wait exceeded: %s/%s is cooling until %s; no runner leased the job within %s",
+				harness, model, until, capText(e.cfg.CoolingWait))
 		}
 		timedOut = append(timedOut, x)
 	}
@@ -189,22 +221,11 @@ func (e *Engine) parkCoolingBoundTx(tx *sql.Tx, now time.Time) error {
 	rows.Close()
 
 	for _, x := range timedOut {
-		reason := fmt.Sprintf("cooling wait exceeded: no runner leased the job within %s", capText(e.cfg.CoolingWait))
-		var harness, model, until string
-		err := tx.QueryRow("SELECT harness, model, COALESCE(cooling_until, '') FROM agents WHERE id = ?", x.agent).
-			Scan(&harness, &model, &until)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("read the cooling agent %s of job %d: %w", x.agent, x.id, err)
-		}
-		if err == nil {
-			reason = fmt.Sprintf("cooling wait exceeded: %s/%s is cooling until %s; no runner leased the job within %s",
-				harness, model, until, capText(e.cfg.CoolingWait))
-		}
-		if err := failJobTx(tx, x.id, reason, 0, now); err != nil {
+		if err := failJobTx(tx, x.id, x.reason, 0, now, now); err != nil {
 			return err
 		}
 		if _, err := appendEventTx(tx, evJobQueueTimedOut, x.project, x.task, x.id,
-			eventPayload{Status: statusFailed, Reason: reason}, now); err != nil {
+			eventPayload{Status: statusFailed, Reason: x.reason}, now); err != nil {
 			return err
 		}
 		if err := e.sweptForemanFinishedTx(tx, x.id, x.project, now); err != nil {
@@ -212,7 +233,7 @@ func (e *Engine) parkCoolingBoundTx(tx *sql.Tx, now time.Time) error {
 		}
 		if x.task != 0 {
 			if err := e.needsForemanTx(tx, &jobRow{ID: x.id, ProjectID: x.project, TaskID: x.task},
-				evTaskFailed, eventPayload{Reason: boundNote(reason)}, now); err != nil {
+				evTaskFailed, eventPayload{Reason: boundNote(x.reason)}, now); err != nil {
 				return err
 			}
 		}

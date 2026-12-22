@@ -12,7 +12,8 @@ A task in needs_foreman waits for you alone; nothing retries it on its own.
 A needs_help naming a missing cited section is blocking: fix the base or the spec, or
 ask the user, before the task continues; never answer "continue without it".
 `answer` resumes the worker's session with your answer verbatim.
-`task_restart` starts a fresh attempt on a new branch from the task's base,
+`task_restart` starts a fresh attempt on a new branch, by default from the task's
+base (`stop_running` and `continue_stopped` start it from pushed work),
 spends one of the task's restarts, and resets the attempt's rounds.
 
 Gates are released by the user alone. You have no tool to pass one or to land

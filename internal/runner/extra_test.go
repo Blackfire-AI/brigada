@@ -17,8 +17,9 @@ import (
 
 // baseNoteRE matches the note the runner appends to a task job's prompt
 // (issue #129): the base ref and the commit the worktree was built on,
-// and the wait_landed verification task's head-naming ask (§6.1).
-var baseNoteRE = regexp.MustCompile(`^\n+Base note: your worktree was built on "[^"]+" at commit [0-9a-f]{40}\. If your task is a wait_landed verification task, name in your result summary the head commit you verified\.$`)
+// the wait_landed verification task's head-naming ask (§6.1), and the
+// job's absolute directory.
+var baseNoteRE = regexp.MustCompile(`^\n+Base note: your worktree was built on "[^"]+" at commit [0-9a-f]{40}\. If your task is a wait_landed verification task, name in your result summary the head commit you verified\. This job's directory is "/[^"]+"\. Do the work there: changes to the project's files in any other directory are not published, also if this session worked in another directory before\.$`)
 
 // setTaskExtra records extra repositories on the task, as the engine does at
 // the task's creation (§5.8).
@@ -194,21 +195,10 @@ func TestRunnerExtraRepoThatCannotBeFetchedIsAnInfrastructureFailure(t *testing.
 		t.Error("the worker started without its extra repository")
 	}
 	// Handled like a failed setup (§5.7): retried, then parked for the
-	// foreman, with no agent charged. The retries wait a growing
-	// engine-clock delay (§3, issue #46): step the clock forward so the
-	// two retries become leasable without sleeping the test for the real
-	// 5s + 15s.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if e.strOf("SELECT state FROM tasks WHERE id = ?", task) == "needs_foreman" {
-			break
-		}
-		clk.Advance(5 * time.Second)
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for the task to park after its retries")
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	// foreman, with no agent charged. waitParked steps the engine
+	// clock over the retries' delays, so the test does not sleep for the
+	// real 5s + 15s.
+	e.waitParked(clk, task)
 	if n := e.int64Of("SELECT COUNT(*) FROM agents WHERE health != 'ready'"); n != 0 {
 		t.Errorf("%d agents were marked unhealthy", n)
 	}
@@ -240,6 +230,7 @@ func TestRunnerWithoutExtrasKeepsThePromptPlain(t *testing.T) {
 	plainWorker := `
 cat > "$BRIGADA_TEST_MARKERS/worker-prompt"
 printf '%s\n' "$BRIGADA_FAKE_READ_DIRS" > "$BRIGADA_TEST_MARKERS/worker-readdirs"
+echo hello > work.txt
 ` + fakeResultScript(`{"status":"done","summary":"nothing to read beyond the worktree"}`)
 	p := e.startRunner(writeWorkerScript(t, plainWorker), 100*time.Millisecond)
 	defer p.stop(t)

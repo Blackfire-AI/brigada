@@ -16,10 +16,12 @@ var wakeEvents = []string{
 	"task 9 stalled twice; its session is gone",
 }
 
-func TestSubmitForemanTurn(t *testing.T) {
+func TestSubmitForemanTurnTx(t *testing.T) {
 	e := newEnv(t)
+	// A session to resume: a fresh one's prompt carries the digest too.
+	e.setForemanSession("s0")
 
-	r, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents)
+	r, err := e.submitForemanTurn(e.project, wakeEvents)
 	if err != nil {
 		t.Fatalf("submit foreman turn: %v", err)
 	}
@@ -58,7 +60,7 @@ func TestSubmitForemanTurn(t *testing.T) {
 	}
 }
 
-func TestSubmitForemanTurnNeedsHarness(t *testing.T) {
+func TestSubmitForemanTurnTxNeedsHarness(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		harness string
@@ -73,7 +75,7 @@ func TestSubmitForemanTurnNeedsHarness(t *testing.T) {
 			e.exec("UPDATE projects SET foreman_harness = ?, foreman_model = ? WHERE id = ?",
 				tc.harness, tc.model, e.project)
 
-			_, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents)
+			_, err := e.submitForemanTurn(e.project, wakeEvents)
 			if err == nil {
 				t.Fatal("a turn for a project with no foreman succeeded; want refusal")
 			}
@@ -93,19 +95,19 @@ func TestSubmitForemanTurnNeedsHarness(t *testing.T) {
 
 	// A project that does not exist is its own error, not the harness's.
 	e := newEnv(t)
-	if _, err := e.eng.SubmitForemanTurn(e.ctx, e.project+1, wakeEvents); err == nil || !strings.Contains(err.Error(), "no such project") {
+	if _, err := e.submitForemanTurn(e.project+1, wakeEvents); err == nil || !strings.Contains(err.Error(), "no such project") {
 		t.Errorf("turn for a missing project = %v, want no such project", err)
 	}
 }
 
-// TestSubmitForemanTurnCoalesces covers §4.2 item 2's coalescing: while
+// TestSubmitForemanTurnTxCoalesces covers §4.2 item 2's coalescing: while
 // a turn holds the key, a second wake creates nothing — the live turn's
 // follow-up flag is set, and both wakes wait on the one job.
-func TestSubmitForemanTurnCoalesces(t *testing.T) {
+func TestSubmitForemanTurnTxCoalesces(t *testing.T) {
 	e := newEnv(t)
 	e.offerForeman(e.runner1)
 
-	first, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents[:1])
+	first, err := e.submitForemanTurn(e.project, wakeEvents[:1])
 	if err != nil {
 		t.Fatalf("first wake: %v", err)
 	}
@@ -117,7 +119,7 @@ func TestSubmitForemanTurnCoalesces(t *testing.T) {
 		t.Fatal("the lease did not take the turn")
 	}
 
-	second, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents[1:])
+	second, err := e.submitForemanTurn(e.project, wakeEvents[1:])
 	if err != nil {
 		t.Fatalf("second wake: %v", err)
 	}
@@ -136,7 +138,7 @@ func TestSubmitForemanTurnCoalesces(t *testing.T) {
 	if ans := e.complete(g, done()); ans != AnsOK {
 		t.Fatalf("complete the turn: %s", ans)
 	}
-	third, err := e.eng.SubmitForemanTurn(e.ctx, e.project, nil)
+	third, err := e.submitForemanTurn(e.project, nil)
 	if err != nil {
 		t.Fatalf("wake after the key freed: %v", err)
 	}
@@ -230,7 +232,7 @@ func TestForemanTurnResolvesRoleTextPerTurn(t *testing.T) {
 
 	turn := func() string {
 		t.Helper()
-		r, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents)
+		r, err := e.submitForemanTurn(e.project, wakeEvents)
 		if err != nil {
 			t.Fatalf("submit foreman turn: %v", err)
 		}

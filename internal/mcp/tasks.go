@@ -138,11 +138,12 @@ func callTaskRetire(ctx context.Context, c *api.Client, args json.RawMessage) (s
 func callAskUser(ctx context.Context, c *api.Client, args json.RawMessage) (string, error) {
 	var a struct {
 		Text string `json:"text"`
+		Plan int64  `json:"plan,omitempty"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
 	}
-	id, err := c.AskUser(ctx, a.Text, idemKey("ask_user", a))
+	id, err := c.AskUser(ctx, a.Text, a.Plan, idemKey("ask_user", a))
 	if err != nil {
 		return "", err
 	}
@@ -206,6 +207,64 @@ func callTaskRestart(ctx context.Context, c *api.Client, args json.RawMessage) (
 		return fmt.Sprintf("task %d stop requested: job %d stops and pushes its branch; the fresh attempt queues, seeded from it, once it completes", a.Task, res.JobID), nil
 	}
 	return fmt.Sprintf("task %d restarted: work job %d %s", a.Task, res.JobID, res.Answer), nil
+}
+
+// taskCommitMessageArgs is the task_commit_message tool's arguments.
+type taskCommitMessageArgs struct {
+	Task    int64  `json:"task"`
+	Message string `json:"message"`
+}
+
+// callTaskCommitMessage runs the task_commit_message tool (§7.1) through
+// /v1/tasks/<id>/commit-message.
+func callTaskCommitMessage(ctx context.Context, c *api.Client, args json.RawMessage) (string, error) {
+	var a taskCommitMessageArgs
+	if len(args) > 0 {
+		if err := json.Unmarshal(args, &a); err != nil {
+			return "", fmt.Errorf("arguments: %w", err)
+		}
+	}
+	res, err := c.SetCommitMessage(ctx, a.Task, a.Message, idemKey("task_commit_message", a))
+	if err != nil {
+		return "", err
+	}
+	words := fmt.Sprintf("task %d commit message recorded: ", a.Task)
+	switch res.Outcome {
+	case engine.LandRetryQueued:
+		if res.JobID == 0 {
+			return words + res.Reason, nil
+		}
+		return words + fmt.Sprintf("land job %d queued", res.JobID), nil
+	case engine.LandRetryHeld:
+		return words + "held at the land gate (" + res.Reason + "); the user's `brigada land approve` releases it", nil
+	case engine.LandRetryStaleBase:
+		return words + "the landing is refused: " + res.Reason + " (task_restart)", nil
+	}
+	return words + "the landing waits on the land rule", nil
+}
+
+// taskWaitArgs is the task_wait tool's arguments.
+type taskWaitArgs struct {
+	Task    int64 `json:"task"`
+	WaitsOn int64 `json:"waits_on"`
+}
+
+// callTaskWait runs the task_wait tool (§6.1, §12.2) through
+// /v1/tasks/<id>/wait.
+func callTaskWait(ctx context.Context, c *api.Client, args json.RawMessage) (string, error) {
+	var a taskWaitArgs
+	if len(args) > 0 {
+		if err := json.Unmarshal(args, &a); err != nil {
+			return "", fmt.Errorf("arguments: %w", err)
+		}
+	}
+	if err := c.SetTaskWait(ctx, a.Task, a.WaitsOn, idemKey("task_wait", a)); err != nil {
+		return "", err
+	}
+	if a.WaitsOn == 0 {
+		return fmt.Sprintf("task %d waits for no task", a.Task), nil
+	}
+	return fmt.Sprintf("task %d is %s", a.Task, engine.WaitingText(a.WaitsOn)), nil
 }
 
 // landRetryArgs is the land_retry tool's arguments (#133): the parked

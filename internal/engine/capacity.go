@@ -67,6 +67,7 @@ type CapacityPin struct {
 	HeldLayer    string `json:"held_layer,omitempty"`
 	HeldKey      string `json:"held_key,omitempty"`
 	State        string `json:"state"`
+	CoolingModel string `json:"cooling_model,omitempty"`
 	CoolingUntil string `json:"cooling_until,omitempty"`
 }
 
@@ -110,6 +111,7 @@ type CapacityAgent struct {
 	// CoolingUntil, the store's UTC text — or broken. Broken wins over
 	// cooling: a broken agent takes nothing whatever its cooling says.
 	Quota        string `json:"quota"`
+	CoolingModel string `json:"cooling_model,omitempty"`
 	CoolingUntil string `json:"cooling_until,omitempty"`
 	// Cost is the agent's cost weight (§8.1): the configured weight of
 	// its (harness, model) pair, else the tier's default weight (light 1,
@@ -180,6 +182,7 @@ type capacityAgent struct {
 	harness, model  string
 	account, health string
 	quotaScope      string
+	coolingModel    string
 	coolingUntil    string
 	tools           string
 	permission      string
@@ -219,14 +222,14 @@ func capacityTx(tx *sql.Tx, cfg Config, projectID int64, now time.Time) (Capacit
 	rows.Close()
 
 	agents := []capacityAgent{}
-	rows, err = tx.Query(`SELECT id, runner_id, harness, model, account, quota_scope, health, COALESCE(cooling_until, ''), tools, permission, effort
+	rows, err = tx.Query(`SELECT id, runner_id, harness, model, account, quota_scope, health, cooling_model, COALESCE(cooling_until, ''), tools, permission, effort
 		FROM agents ORDER BY id`)
 	if err != nil {
 		return CapacitySnapshot{}, fmt.Errorf("list agents: %w", err)
 	}
 	for rows.Next() {
 		var a capacityAgent
-		if err := rows.Scan(&a.id, &a.runner, &a.harness, &a.model, &a.account, &a.quotaScope, &a.health, &a.coolingUntil, &a.tools, &a.permission, &a.effort); err != nil {
+		if err := rows.Scan(&a.id, &a.runner, &a.harness, &a.model, &a.account, &a.quotaScope, &a.health, &a.coolingModel, &a.coolingUntil, &a.tools, &a.permission, &a.effort); err != nil {
 			rows.Close()
 			return CapacitySnapshot{}, fmt.Errorf("list agents: %w", err)
 		}
@@ -333,6 +336,10 @@ func capacityTx(tx *sql.Tx, cfg Config, projectID int64, now time.Time) (Capacit
 	for _, a := range agents {
 		cap, layer := effectiveCap(cfg.Caps, runnerCaps[a.runner], a.account, a.model)
 		quota, coolingUntil := quotaState(a.health, a.coolingUntil, nowStr)
+		coolingModel := a.coolingModel
+		if quota != quotaCooling {
+			coolingModel = ""
+		}
 		effort := a.effort
 		if effort == "" {
 			effort = "default"
@@ -350,6 +357,7 @@ func capacityTx(tx *sql.Tx, cfg Config, projectID int64, now time.Time) (Capacit
 			CapLayer:     layer,
 			Running:      running[a.id],
 			Quota:        quota,
+			CoolingModel: coolingModel,
 			CoolingUntil: coolingUntil,
 			Cost:         cfg.Caps.CostOf(a.harness, a.model),
 			Tools:        a.tools,
@@ -497,7 +505,7 @@ func capacityTx(tx *sql.Tx, cfg Config, projectID int64, now time.Time) (Capacit
 	// pin whose agent row cannot be found is skipped: the foreign key
 	// nulls a deleted agent's pins, so this is only a defensive guard.
 	pinQuery := `SELECT j.id, j.kind, COALESCE(j.task_id, 0), j.require_agent,
-			COALESCE(j.cap_held_layer, ''), COALESCE(j.cap_held_key, ''), j.project_id
+			COALESCE(j.cap_held_layer, ''), COALESCE(j.cap_held_key, ''), COALESCE(j.project_id, 0)
 		FROM jobs j WHERE j.status = 'queued' AND j.require_agent IS NOT NULL`
 	var pargs []any
 	if projectID != 0 {
@@ -556,7 +564,7 @@ func capacityTx(tx *sql.Tx, cfg Config, projectID int64, now time.Time) (Capacit
 		case quota == quotaBroken:
 			p.State = PinBroken
 		case quota == quotaCooling:
-			p.State, p.CoolingUntil = PinCooling, until
+			p.State, p.CoolingModel, p.CoolingUntil = PinCooling, a.coolingModel, until
 		default:
 			p.State = PinReady
 		}

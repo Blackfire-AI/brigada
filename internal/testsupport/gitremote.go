@@ -2,6 +2,7 @@ package testsupport
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -17,19 +18,31 @@ import (
 // checked against the same 100-byte bound as ShortSocketPath.
 func ShortStateDir(t testing.TB) string {
 	t.Helper()
+	dir, err := shortTempDir("brigada.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+// shortTempDir makes a fresh, short directory in which the socket at
+// the relative path rel stays under 100 bytes: under os.TempDir() when
+// that leaves room, under /tmp otherwise. The caller removes it.
+func shortTempDir(rel string) (string, error) {
 	base := os.TempDir()
-	if len(filepath.Join(base, "bs0000000000", "brigada.sock")) >= 100 {
+	if len(filepath.Join(base, "bs0000000000", rel)) >= 100 {
 		base = "/tmp"
 	}
 	dir, err := os.MkdirTemp(base, "bs")
 	if err != nil {
-		t.Fatalf("make a short temp dir under %s: %v", base, err)
+		return "", fmt.Errorf("make a short temp dir under %s: %w", base, err)
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	if got := len(filepath.Join(dir, "brigada.sock")); got >= 100 {
-		t.Fatalf("socket path in %s would be %d bytes, want under 100", dir, got)
+	if got := len(filepath.Join(dir, rel)); got >= 100 {
+		os.RemoveAll(dir)
+		return "", fmt.Errorf("socket path %s in %s would be %d bytes, want under 100", rel, dir, got)
 	}
-	return dir
+	return dir, nil
 }
 
 // The template remote: its files by path and its directories by path,

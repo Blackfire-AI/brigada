@@ -3,14 +3,17 @@ package qwencode
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
 // No test here runs qwen: Command is only built and inspected, and the
@@ -19,7 +22,7 @@ import (
 func stubCLI(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "qwen"), []byte("#!/bin/sh\nexit 111\n"), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(dir, "qwen"), []byte("#!/bin/sh\nexit 111\n")); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
@@ -50,31 +53,42 @@ func TestProbeCommand(t *testing.T) {
 
 func TestCommand(t *testing.T) {
 	stubCLI(t)
+	isolateQwenHome(t)
 	const prompt = "the task spec\nverbatim"
 	dir := t.TempDir()
-	base := []string{"-p", prompt, "-o", "stream-json"}
-	// The flags every run carries, as `qwen --help` (1.0.0-preview.1) names
-	// them: auto-approve, and the repository's own settings skipped.
-	tail := []string{"--dangerously-skip-permissions", "--setting-sources", "user"}
+	base := []string{"-p", "-o", "stream-json"}
+	// The flags every run carries, as `qwen --help` (1.0.0-preview.2) names
+	// them: the approval flag, then --setting-sources with the empty list,
+	// so no settings file loads. The home holds no user's settings file
+	// here, so no --settings follows (TestHeadlessCommandSettingsByJob);
+	// the model a job names rides --settings beside its -m.
+	skip := []string{"--dangerously-skip-permissions", "--setting-sources", ""}
+	mode := func(name string) []string { return []string{"--permission-mode", name, "--setting-sources", ""} }
+	const model = "qwen-subscription/qwen3.8-flash"
+	modelArgs := []string{"-m", model}
+	modelSettings := []string{"--settings", `{"model":{"name":"qwen-subscription/qwen3.8-flash"}}`}
 	cases := []struct {
 		name   string
 		job    adapter.Job
 		resume string
 		want   []string
 	}{
-		{"fresh", adapter.Job{Prompt: prompt}, "", append(slicesClone(base), tail...)},
-		{"default model omits -m", adapter.Job{Prompt: prompt, Model: DefaultModel}, "", append(slicesClone(base), tail...)},
-		{"model", adapter.Job{Prompt: prompt, Model: "qwen-subscription/qwen3.8-flash"}, "", append(append(slicesClone(base), "-m", "qwen-subscription/qwen3.8-flash"), tail...)},
-		{"resume", adapter.Job{Prompt: prompt}, "sess-1", append(append(slicesClone(base), tail...), "--resume", "sess-1")},
-		{"read dirs ignored, no permission keeps the default flag", adapter.Job{Prompt: prompt, ReadDirs: []string{"/x"}}, "", append(slicesClone(base), tail...)},
-		{"a named mode reaches --approval-mode", adapter.Job{Prompt: prompt, Permission: "plan"}, "", append(slicesClone(base), "--approval-mode", "plan", "--setting-sources", "user")},
-		{"auto-edit replaces the skip flag", adapter.Job{Prompt: prompt, Permission: "auto-edit"}, "sess-1", append(slicesClone(base), "--approval-mode", "auto-edit", "--setting-sources", "user", "--resume", "sess-1")},
-		{"a review runs on the same path", adapter.Job{Prompt: prompt, Review: true, Permission: "plan"}, "", append(slicesClone(base), "--approval-mode", "plan", "--setting-sources", "user")},
-		{"a review with no permission keeps the default flag", adapter.Job{Prompt: prompt, Review: true}, "", append(slicesClone(base), tail...)},
+		{"fresh", adapter.Job{Prompt: prompt}, "", append(slicesClone(base), skip...)},
+		{"default model omits -m", adapter.Job{Prompt: prompt, Model: DefaultModel}, "", append(slicesClone(base), skip...)},
+		{"model", adapter.Job{Prompt: prompt, Model: model}, "", append(append(append(slicesClone(base), modelArgs...), skip...), modelSettings...)},
+		{"resume", adapter.Job{Prompt: prompt}, "sess-1", append(append(slicesClone(base), skip...), "--resume", "sess-1")},
+		{"read dirs ignored, no permission keeps the default flag", adapter.Job{Prompt: prompt, ReadDirs: []string{"/x"}}, "", append(slicesClone(base), skip...)},
+		{"default reaches --permission-mode", adapter.Job{Prompt: prompt, Permission: "default"}, "", append(slicesClone(base), mode("default")...)},
+		{"accept_edits replaces the skip flag", adapter.Job{Prompt: prompt, Permission: "accept_edits"}, "sess-1", append(append(slicesClone(base), mode("accept_edits")...), "--resume", "sess-1")},
+		{"bypass_permissions", adapter.Job{Prompt: prompt, Permission: "bypass_permissions"}, "", append(slicesClone(base), mode("bypass_permissions")...)},
+		{"dont_ask", adapter.Job{Prompt: prompt, Permission: "dont_ask"}, "", append(slicesClone(base), mode("dont_ask")...)},
+		{"auto", adapter.Job{Prompt: prompt, Permission: "auto"}, "", append(slicesClone(base), mode("auto")...)},
+		{"a review runs on the same path", adapter.Job{Prompt: prompt, Review: true, Permission: "accept_edits"}, "", append(slicesClone(base), mode("accept_edits")...)},
+		{"a review with no permission keeps the default flag", adapter.Job{Prompt: prompt, Review: true}, "", append(slicesClone(base), skip...)},
 		// A foreman turn never reads permission=.
-		{"mcp ignores permission", adapter.Job{Prompt: prompt, MCPConfig: "/tmp/mcp.json", Permission: "plan"}, "", append(slicesClone(base), "--dangerously-skip-permissions", "--setting-sources", "user", "--mcp-config", "/tmp/mcp.json", "--strict-mcp-config")},
+		{"mcp ignores permission", adapter.Job{Prompt: prompt, MCPConfig: "/tmp/mcp.json", Permission: "plan"}, "", append(append(slicesClone(base), skip...), "--mcp-config", "/tmp/mcp.json", "--strict-mcp-config")},
 		// A foreman turn: the bridge, strict, then the resume.
-		{"mcp", adapter.Job{Prompt: prompt, MCPConfig: "/tmp/mcp.json"}, "sess-1", append(append(slicesClone(base), tail...), "--mcp-config", "/tmp/mcp.json", "--strict-mcp-config", "--resume", "sess-1")},
+		{"mcp", adapter.Job{Prompt: prompt, MCPConfig: "/tmp/mcp.json"}, "sess-1", append(append(slicesClone(base), skip...), "--mcp-config", "/tmp/mcp.json", "--strict-mcp-config", "--resume", "sess-1")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -90,6 +104,13 @@ func TestCommand(t *testing.T) {
 			}
 			if cmd.Dir != dir {
 				t.Errorf("Dir = %q", cmd.Dir)
+			}
+			if cmd.Stdin == nil {
+				t.Fatal("the headless prompt is not on stdin")
+			}
+			got, err := io.ReadAll(cmd.Stdin)
+			if err != nil || string(got) != prompt {
+				t.Errorf("stdin = %q, %v; want the prompt verbatim", got, err)
 			}
 		})
 	}
@@ -124,9 +145,12 @@ func TestCommandRefusals(t *testing.T) {
 		job  adapter.Job
 		want string
 	}{
-		{"a mode qwen has none for", adapter.Job{Prompt: "p", Permission: "bypassPermissions"}, `permission "bypassPermissions" is not one of qwen's approval modes`},
-		{"the deprecated tools= alias", adapter.Job{Prompt: "p", Review: true, Permission: adapter.ToolsAliasPermission([]string{"Read", "Grep"})}, `permission "Read+Grep" is not one of qwen's approval modes`},
-		{"the empty tools= alias", adapter.Job{Prompt: "p", Permission: adapter.ToolsAliasPermission(nil)}, `permission "none" is not one of qwen's approval modes`},
+		{"plan is preview.1's name", adapter.Job{Prompt: "p", Permission: "plan"}, `permission "plan" is not one of qwen's permission modes (default, accept_edits, bypass_permissions, dont_ask, auto)`},
+		{"auto-edit is preview.1's name", adapter.Job{Prompt: "p", Permission: "auto-edit"}, `permission "auto-edit" is not one of qwen's permission modes`},
+		{"yolo is preview.1's name", adapter.Job{Prompt: "p", Permission: "yolo"}, `permission "yolo" is not one of qwen's permission modes`},
+		{"a camelCase mode qwen has none for", adapter.Job{Prompt: "p", Permission: "bypassPermissions"}, `permission "bypassPermissions" is not one of qwen's permission modes`},
+		{"the deprecated tools= alias", adapter.Job{Prompt: "p", Review: true, Permission: adapter.ToolsAliasPermission([]string{"Read", "Grep"})}, `permission "Read+Grep" is not one of qwen's permission modes`},
+		{"the empty tools= alias", adapter.Job{Prompt: "p", Permission: adapter.ToolsAliasPermission(nil)}, `permission "none" is not one of qwen's permission modes`},
 		{"effort", adapter.Job{Prompt: "p", Effort: "high"}, "effort"},
 	}
 	for _, tc := range cases {
@@ -147,11 +171,12 @@ func TestCommandRefusals(t *testing.T) {
 // turn is strict.
 func TestCommandMCPConfig(t *testing.T) {
 	stubCLI(t)
+	isolateQwenHome(t)
 	cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p", MCPConfig: "/tmp/mcp.json"}, t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"-p", "p", "-o", "stream-json", "--dangerously-skip-permissions", "--setting-sources", "user", "--mcp-config", "/tmp/mcp.json", "--strict-mcp-config"}
+	want := []string{"-p", "-o", "stream-json", "--dangerously-skip-permissions", "--setting-sources", "", "--mcp-config", "/tmp/mcp.json", "--strict-mcp-config"}
 	if !reflect.DeepEqual(cmd.Args[1:], want) {
 		t.Errorf("args = %q, want %q", cmd.Args[1:], want)
 	}
@@ -166,6 +191,9 @@ func TestAttachCommand(t *testing.T) {
 		status = `brigada status --line --state-dir "/x y"`
 	)
 	statusJSON := `{"statusLine":{"type":"command","command":"brigada status --line --state-dir \"/x y\""}}`
+	// The attach is the user's own session: its source filter is user, the
+	// value a headless job no longer passes
+	// (TestAttachCommandIsTheUsersOwnSession).
 	tail := []string{"--setting-sources", "user", "--mcp-config", config}
 	cases := []struct {
 		name   string
@@ -204,6 +232,53 @@ func TestAttachCommand(t *testing.T) {
 				t.Error("the attach wired a stream; they are the caller's")
 			}
 		})
+	}
+}
+
+// TestAttachCommandIsTheUsersOwnSession pins what a headless job's isolation
+// must leave alone: the attach is the user's own session. Under a home
+// holding the user's whole config directory it reads the user's settings
+// (--setting-sources user), carries no settings object of brigada's beyond
+// the status line, and runs on the ambient environment minus brigada's
+// variables plus the harness's configured ones: the adapter sets no
+// variable that would move or filter what the CLI loads.
+func TestAttachCommandIsTheUsersOwnSession(t *testing.T) {
+	stubCLI(t)
+	configDir := isolateQwenHome(t)
+	plantPersonalConfig(t, configDir)
+	t.Setenv("BRIGADA_TOKEN", "secret")
+	t.Setenv("QWEN_AMBIENT", "kept")
+	const newID = "11111111-2222-4333-8444-555555555555"
+	job := adapter.Job{Prompt: "p", Model: "qwen3.8-max", MCPConfig: "/state/mcp/turn-1/config.json", Env: []string{"QWEN_CONFIGURED=1"}}
+	cmd, err := (&Adapter{}).AttachCommand(job, filepath.Dir(configDir), "old-1", newID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"-i", "p", "--resume", "old-1", "--fork-session", "--session-id", newID, "-m", "qwen3.8-max", "--setting-sources", "user", "--mcp-config", "/state/mcp/turn-1/config.json"}
+	if !reflect.DeepEqual(cmd.Args[1:], want) {
+		t.Errorf("args = %q, want %q", cmd.Args[1:], want)
+	}
+	if cmd.Dir != filepath.Dir(configDir) {
+		t.Errorf("Dir = %q", cmd.Dir)
+	}
+	if !reflect.DeepEqual(cmd.Env, append(workerEnv(os.Environ()), job.Env...)) {
+		t.Error("env is not the ambient set minus BRIGADA_* plus the harness's configured variables")
+	}
+	assertEnv(t, cmd.Env, "HOME", filepath.Dir(configDir))
+	assertEnv(t, cmd.Env, "QWEN_AMBIENT", "kept")
+	assertEnv(t, cmd.Env, "QWEN_CONFIGURED", "1")
+	if _, ok := envEntry(cmd.Env, "BRIGADA_TOKEN"); ok {
+		t.Error("the attach's environment leaks a BRIGADA_ variable")
+	}
+	for _, name := range qwenDirVars {
+		if _, ok := envEntry(cmd.Env, name); ok {
+			t.Errorf("the attach's environment sets %s: it is the user's own session", name)
+		}
+	}
+	for _, flag := range []string{"--settings", "--strict-mcp-config", "-p"} {
+		if slices.Contains(cmd.Args, flag) {
+			t.Errorf("the attach carries %s", flag)
+		}
 	}
 }
 

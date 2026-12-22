@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Blackfire-AI/brigada/internal/lifecycle"
 	"github.com/Blackfire-AI/brigada/internal/mcp"
 	"github.com/Blackfire-AI/brigada/internal/version"
 )
@@ -241,5 +243,97 @@ func TestEngineRefusesAStateDirItCannotEnter(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "state directory") {
 		t.Errorf("stderr = %q, want the state directory mentioned", stderr.String())
+	}
+}
+
+// TestRunnerCreatesItsMissingStateDir covers the runner's move into a
+// state directory that does not exist yet: it is created 0700 and the
+// working directory is it; the missing agent file still refuses after
+// the move.
+func TestRunnerCreatesItsMissingStateDir(t *testing.T) {
+	t.Chdir(t.TempDir())
+	// A short path: the socket under the state directory keeps its cap.
+	parent, err := os.MkdirTemp("", "bs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(parent) })
+	st := filepath.Join(parent, "state")
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"runner", "--state-dir", st, "--agent", "harness=kimi,agent-file=/no/such/file"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("runner with a missing agent file: exit code = %d, want 1; stderr = %q", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "move to the state directory") {
+		t.Fatalf("the move failed: %q", stderr.String())
+	}
+	fi, err := os.Stat(st)
+	if err != nil {
+		t.Fatalf("the state directory was not created: %v", err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		t.Errorf("the state directory's mode = %v, want 0700", fi.Mode().Perm())
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.Stat(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(got, fi) {
+		t.Errorf("working directory = %q, want the state directory %q", cwd, st)
+	}
+}
+
+// TestEngineCreatesItsMissingStateDir covers the engine's move into a
+// state directory that does not exist yet: it is created 0700, the
+// engine answers on the socket inside it and stops cleanly on cancel.
+func TestEngineCreatesItsMissingStateDir(t *testing.T) {
+	keepWorkingDir(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	parent, err := os.MkdirTemp("", "bs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(parent) })
+	st := filepath.Join(parent, "state")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stdout, stderr syncBuffer
+	done := make(chan int, 1)
+	go func() { done <- run(ctx, []string{"engine", "--state-dir", st}, &stdout, &stderr) }()
+	socket := lifecycle.PathsOf(st).Socket
+	deadline := time.Now().Add(30 * time.Second)
+	for !lifecycle.EngineRunning(context.Background(), socket) {
+		select {
+		case code := <-done:
+			t.Fatalf("the engine exited before answering: code %d, stderr %q", code, stderr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the engine did not answer on %s in time; stderr %q", socket, stderr.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	fi, err := os.Stat(st)
+	if err != nil {
+		t.Fatalf("the state directory was not created: %v", err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		t.Errorf("the state directory's mode = %v, want 0700", fi.Mode().Perm())
+	}
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("engine exit = %d, want 0; stderr %q", code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "move to the state directory") {
+			t.Errorf("the move failed: %q", stderr.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the engine did not stop")
 	}
 }

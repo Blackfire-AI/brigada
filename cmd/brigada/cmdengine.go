@@ -42,13 +42,26 @@ func runEngine(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	case rt.file.IdleMinutes > 0:
 		idle = time.Duration(rt.file.IdleMinutes * float64(time.Minute))
 	}
-	err := lifecycle.Run(ctx, lifecycle.Config{
+	err := lifecycle.Run(ctx, engineConfig(rt, idle))
+	if err != nil {
+		return fail(stderr, err)
+	}
+	fmt.Fprintln(stdout, "engine stopped")
+	return 0
+}
+
+// engineConfig is the lifecycle.Config `brigada engine` runs with: the
+// state directory, the idle time and every setting and reference of the
+// machine config the engine reads.
+func engineConfig(rt *runtime, idle time.Duration) lifecycle.Config {
+	return lifecycle.Config{
 		StateDir: rt.stateDir,
 		Idle:     idle,
 		Caps:     rt.file.Caps,
 		Notify:   rt.file.Notify,
 
 		NotifyWebhook: rt.file.NotifyWebhook,
+		Warnings:      rt.file.Warnings,
 		SnapshotDir:   rt.file.SnapshotDir,
 		Retention:     time.Duration(rt.file.RetentionDays) * 24 * time.Hour,
 		TaskAutoRetry: rt.file.TaskAutoRetry,
@@ -59,10 +72,8 @@ func runEngine(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		ForemanWakeBudget: rt.file.ForemanWakesPerDay,
 		DefaultReviewer:   rt.file.DefaultReviewer,
 		TrackerTokens:     rt.file.TrackerTokens,
-	})
-	if err != nil {
-		return fail(stderr, err)
+
+		TrackerWriteTokens:     rt.file.TrackerWriteTokens,
+		TrackerRoleWriteTokens: rt.file.TrackerRoleWriteTokens,
 	}
-	fmt.Fprintln(stdout, "engine stopped")
-	return 0
 }

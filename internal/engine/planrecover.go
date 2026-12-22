@@ -68,13 +68,47 @@ func (e *Engine) RecoverPlans(ctx context.Context, extraRepos []string) (results
 	if _, rerr := e.CanonicalizeProjects(ctx); rerr != nil {
 		return nil, nil, fmt.Errorf("recover plans: %w", rerr)
 	}
+	// A repo with no project has no command that could ask its remote
+	// for the default branch, so the engine asks, before the transaction:
+	// a remote is never asked inside a store write.
+	var unknown []string
+	if len(extraRepos) > 0 {
+		_ = e.store.Store.View(ctx, func(tx *sql.Tx) error {
+			for _, repo := range extraRepos {
+				if _, err := LookupProjectTx(tx, repo); errors.Is(err, sql.ErrNoRows) {
+					unknown = append(unknown, repo)
+				}
+			}
+			return nil
+		})
+	}
+	asked := map[string]string{}
+	for _, repo := range unknown {
+		if _, ok := asked[repo]; ok {
+			continue
+		}
+		if _, perr := parseRepo(repo); perr != nil {
+			continue
+		}
+		answer := LookupRemoteBranch(ctx, "", repo)
+		if answer.Branch != "" && validBranchName(answer.Branch) {
+			asked[repo] = answer.Branch
+			continue
+		}
+		asked[repo] = setupDefaultBranch
+		warnings = append(warnings, GuessedBranchWords(repo, answer))
+	}
 	err = e.store.Store.Update(ctx, func(tx *sql.Tx) error {
 		now := e.cfg.Now()
 		for _, repo := range extraRepos {
 			project, err := LookupProjectTx(tx, repo)
 			switch {
 			case errors.Is(err, sql.ErrNoRows):
-				if _, err := createProjectTx(tx, repo, setupDefaultBranch, "", "", now); err != nil {
+				branch := asked[repo]
+				if branch == "" {
+					branch = setupDefaultBranch
+				}
+				if _, err := createProjectTx(tx, repo, branch, "", "", now); err != nil {
 					if errors.Is(err, ErrInvalidRepoURL) {
 						warnings = append(warnings, err.Error())
 						continue
@@ -212,6 +246,9 @@ func (e *Engine) applyPlanFileTx(tx *sql.Tx, project int64, repo, defaultBranch 
 		if err := validateIssueLines(t.Closes, t.Refs); err != nil {
 			return skip("task %d: %v", t.ID, err)
 		}
+		if err := validateCommitLines(t.CommitLines); err != nil {
+			return skip("task %d: %v", t.ID, err)
+		}
 		for _, d := range t.Deps {
 			if id, ok := ids[d]; !ok || id == t.ID {
 				return skip("task %d depends on %q, which is no other task of the plan", t.ID, d)
@@ -258,12 +295,12 @@ func (e *Engine) applyPlanFileTx(tx *sql.Tx, project int64, repo, defaultBranch 
 		if known {
 			// The store's retro mark stands: a file never unmarks a
 			// retro the snapshot holds (§14.1).
-			_, err = tx.Exec("UPDATE tasks SET name = ?, title = ?, class = ?, state = ?, branch = NULLIF(?, ''), tier = ?, effective_tier = ?, effort = ?, effective_effort = ?, review_tier = ?, review_effort = ?, caps = ?, wait_landed = ?, tool_grants = ?, closes = ?, refs = ?, retro = MAX(retro, ?), updated_at = ? WHERE id = ?",
-				t.Name, t.Title, t.Class, state, t.Branch, taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, taskCapsJSON(t.Caps), t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), issueLinesJSON(t.Closes), issueLinesJSON(t.Refs), t.Retro, fmtTime(p.Updated), t.ID)
+			_, err = tx.Exec("UPDATE tasks SET name = ?, title = ?, class = ?, state = ?, branch = NULLIF(?, ''), tier = ?, effective_tier = ?, effort = ?, effective_effort = ?, review_tier = ?, review_effort = ?, caps = ?, wait_landed = ?, tool_grants = ?, closes = ?, refs = ?, commit_lines = ?, retro = MAX(retro, ?), updated_at = ? WHERE id = ?",
+				t.Name, t.Title, t.Class, state, t.Branch, taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, taskCapsJSON(t.Caps), t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), issueLinesJSON(t.Closes), issueLinesJSON(t.Refs), commitLinesJSON(t.CommitLines), t.Retro, fmtTime(p.Updated), t.ID)
 		} else {
-			_, err = tx.Exec(`INSERT INTO tasks (id, plan_id, name, title, spec, check_cmd, class, state, base_ref, branch, caps, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, closes, refs, retro, created_at, updated_at)
-				VALUES (?, ?, ?, ?, '', NULL, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				t.ID, p.ID, t.Name, t.Title, t.Class, state, defaultBranch, t.Branch, taskCapsJSON(t.Caps), taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), issueLinesJSON(t.Closes), issueLinesJSON(t.Refs), t.Retro, fmtTime(p.Created), fmtTime(p.Updated))
+			_, err = tx.Exec(`INSERT INTO tasks (id, plan_id, name, title, spec, check_cmd, class, state, base_ref, branch, caps, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, closes, refs, commit_lines, retro, created_at, updated_at)
+				VALUES (?, ?, ?, ?, '', NULL, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				t.ID, p.ID, t.Name, t.Title, t.Class, state, defaultBranch, t.Branch, taskCapsJSON(t.Caps), taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), issueLinesJSON(t.Closes), issueLinesJSON(t.Refs), commitLinesJSON(t.CommitLines), t.Retro, fmtTime(p.Created), fmtTime(p.Updated))
 			// A retro restored from its file alone lost its evidence
 			// (§14.1): without an approving review — any state short of
 			// done that has not settled — no fix round could be written
@@ -321,6 +358,27 @@ func (e *Engine) applyPlanFileTx(tx *sql.Tx, project int64, repo, defaultBranch 
 	// reviewer can run it (§6.2).
 	if p.State == planReviewing {
 		if err := e.planReviewRecoveredTx(tx, project, p.ID, now); err != nil {
+			return "", "", err
+		}
+	}
+
+	// A class outside the class table is restored verbatim and runs as
+	// answer (§6.3 "Stored classes"): nothing is refused, and each such
+	// task gets one warning event naming it and its class.
+	for _, t := range p.Tasks {
+		if ValidateClass(t.Class) == nil {
+			continue
+		}
+		if _, err := appendEventTx(tx, evTaskClassUnknown, project, t.ID, 0, eventPayload{Plan: p.ID, Class: t.Class}, now); err != nil {
+			return "", "", err
+		}
+	}
+
+	// A plan restored active with no approved-shape baseline gets it from
+	// its restored tasks (§6.3); a stored one stays verbatim, and a plan in
+	// any other state waits for the approval or verdict that activates it.
+	if p.State == "active" {
+		if err := e.initApprovedShapeTx(tx, p.ID); err != nil {
 			return "", "", err
 		}
 	}

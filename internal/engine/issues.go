@@ -73,10 +73,7 @@ func (e *Engine) ReadIssue(ctx context.Context, projectID int64, number int, com
 	var repoURL string
 	var tracker trackerSetting
 	var missing bool
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
-		if _, err := e.sweepTx(tx, e.cfg.Now()); err != nil {
-			return err
-		}
+	err := e.sweptView(ctx, func(tx *sql.Tx) error {
 		err := tx.QueryRow("SELECT repo_url FROM projects WHERE id = ?", projectID).Scan(&repoURL)
 		if errors.Is(err, sql.ErrNoRows) {
 			missing = true

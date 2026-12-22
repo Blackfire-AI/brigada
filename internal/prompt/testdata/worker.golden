@@ -28,7 +28,7 @@ End your final message with exactly one JSON result block, fenced as a
 ```json code block, and nothing after it:
 
 {"status": "done" | "needs_help" | "failed", "summary": "...",
- "question": "...", "branch": "...", "discoveries": "...",
+ "question": "...", "waits_on": 0, "branch": "...", "discoveries": "...",
  "commit_message": "..."}
 
 - "done": the work is finished and left in the worktree. "summary"
@@ -36,19 +36,24 @@ End your final message with exactly one JSON result block, fenced as a
   you are on.
 - "needs_help": you cannot proceed without a human or the foreman.
   "question" holds the one question that unblocks you.
+- "waits_on" is optional and read only with "needs_help": the id of
+  the one task of this project, not landed or otherwise ended, that
+  your work waits for. The foreman reads it with your question. Leave
+  it out, or 0, when you wait for no task.
 - "failed": you could not do the task. "summary" says what stopped you.
 - "discoveries" is optional: facts you learned that matter beyond this
   task (an API quirk, a flaky test, a wrong assumption in the plan,
   something a later task will trip over). Leave it out when there are
   none.
-- "commit_message" is optional: the commit message the land job commits
-  your work with — one subject line, a blank line, then the body, in
-  the repository's own commit style, which its instructions and its git
-  log show. The trailers (Brigada-Task and its kin) and the issue lines
+- "commit_message" is required on a "done" result: the commit message
+  the land job commits your work with — one subject line, a blank line,
+  then the body, in the repository's own commit style, which its
+  instructions and its git log show. The trailers
+  (Brigada-Task and its kin) and the issue lines
   (Closes #n, Refs #n) are added from the task record and are not yours
   to write; give none. Where the project's instructions and the log
-  differ on commit style, the instructions win. Leave the field
-  out when the repo has no style to follow.
+  differ on commit style, the instructions win. When the repo has no
+  style to follow, write a plain subject line and a short body.
 
 Never loosen, skip or delete a test or check to make a review pass. If
 a fix genuinely requires changing one, say so in the result's summary.

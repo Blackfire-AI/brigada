@@ -37,7 +37,7 @@ func TestForemanTurnPicksTheChosenModel(t *testing.T) {
 	e.seedAgent(e.runner1, "claude", "claude", "opus", "work")
 	e.setForeman("claude", "opus")
 
-	res, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents)
+	res, err := e.submitForemanTurn(e.project, wakeEvents)
 	if err != nil {
 		t.Fatalf("submit the turn: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestForemanTurnSkipsAnIneligibleRegistration(t *testing.T) {
 func TestForemanTurnWaitsForAnAgentOfItsPair(t *testing.T) {
 	e := newEnv(t)
 	e.setForeman("claude", "opus")
-	res, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents)
+	res, err := e.submitForemanTurn(e.project, wakeEvents)
 	if err != nil {
 		t.Fatalf("submit the turn: %v", err)
 	}
@@ -211,7 +211,7 @@ func TestForemanChoiceWarnsOnlyWhenNoAgentIsRegistered(t *testing.T) {
 
 	// The cooling agent holds its turn as cooling, not as a missing pair.
 	e.exec("UPDATE agents SET health = 'ready' WHERE id = ?", opus)
-	res, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents)
+	res, err := e.submitForemanTurn(e.project, wakeEvents)
 	if err != nil {
 		t.Fatalf("submit the turn: %v", err)
 	}
@@ -293,8 +293,8 @@ func TestForemanTurnBusyRunnerCount(t *testing.T) {
 				t.Fatalf("nothing to lease: %+v", g)
 			}
 			turn := e.submit(e.foremanTurn())
-			for i := 0; i < 2; i++ {
-				e.elapse(9 * time.Minute)
+			for i := 0; i < 5; i++ {
+				e.elapse(4 * time.Minute)
 				if ans := e.heartbeat(g); ans != AnsOK {
 					t.Fatalf("heartbeat = %s; want ok", ans)
 				}
@@ -302,10 +302,8 @@ func TestForemanTurnBusyRunnerCount(t *testing.T) {
 			if got := e.str("SELECT status FROM jobs WHERE id = ?", turn.JobID); got != tc.wantStatus {
 				t.Errorf("the turn's status = %q, want %q", got, tc.wantStatus)
 			}
-			if tc.wantLayer != "" {
-				if layer := e.heldLayer(turn.JobID); layer != tc.wantLayer {
-					t.Errorf("the turn's hold = %q, want %q", layer, tc.wantLayer)
-				}
+			if layer := e.heldLayer(turn.JobID); layer != tc.wantLayer {
+				t.Errorf("the turn's hold = %q, want %q", layer, tc.wantLayer)
 			}
 		})
 	}

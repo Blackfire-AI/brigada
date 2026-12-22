@@ -302,6 +302,21 @@ func TestServeToolsList(t *testing.T) {
 		if !ok || schema["type"] != "object" {
 			t.Errorf("tool %s inputSchema = %v, want a JSON schema of type object", tool.Name, tool.InputSchema)
 		}
+		props, _ := schema["properties"].(map[string]any)
+		switch tool.Name {
+		case "plan_create":
+			if _, ok := props["delivery_request"]; ok {
+				t.Error("plan_create schema still offers delivery_request")
+			}
+		case "history":
+			if _, ok := props["delivery_conversation"]; ok {
+				t.Error("history schema still offers delivery_conversation")
+			}
+		}
+	}
+	wantNames := "plan_create,plan_amend,plan_accept,answer,task_restart,task_cancel,task_retire,land_retry,task_commit_message,task_wait,check_log,result_read,ask_user,retro_mark,retro_decline,status,history,issue_read,events,capacity,stats"
+	if got := strings.Join(names, ","); got != wantNames {
+		t.Errorf("tools/list = %s, want %s", got, wantNames)
 	}
 	if want := ToolNames(); strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Errorf("tools/list = %v, want the table's %v", names, want)
@@ -391,6 +406,86 @@ func TestServeCallStatusPlansAndNeedsYou(t *testing.T) {
 			t.Errorf("status text = %q, want it to contain %q", text, want)
 		}
 	}
+}
+
+// seedLongReport seeds a 200-line foreman report on a done foreman job
+// for the status tools to preview.
+func seedLongReport(t *testing.T, e *env, job int64) (whole, preview string) {
+	t.Helper()
+	lines := make([]string, 200)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("line %d", i+1)
+	}
+	whole = strings.Join(lines, "\n")
+	payload, _ := json.Marshal(map[string]string{"report": whole})
+	if err := e.st.Update(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO jobs (id, project_id, kind, key, mode, prompt, status, created_at, updated_at)
+			VALUES (?, 1, 'foreman', ?, 'fresh', '', 'done', ?, ?)`,
+			job, fmt.Sprintf("report:%d", job), seedTS, seedTS); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO events (kind, project_id, job_id, payload, created_at)
+			VALUES ('foreman_report', 1, ?, ?, ?)`, job, string(payload), seedTS)
+		return err
+	}); err != nil {
+		t.Fatalf("seed the long report: %v", err)
+	}
+	return whole, strings.Join(lines[:5], "\n") + fmt.Sprintf("… (full: brigada history --job %d)", job)
+}
+
+// assertStatusReportPreview checks the status tool's text and JSON forms
+// of a report block: the block ends with the exact pointer once, drops
+// the sixth line, and report.text carries the same five-line preview.
+func assertStatusReportPreview(t *testing.T, s *session, id int, args map[string]any, wantPreview string) {
+	t.Helper()
+	call := func(callID int, arguments map[string]any) string {
+		t.Helper()
+		text, isErr := toolText(t, s.call(callID, "tools/call", map[string]any{"name": "status", "arguments": arguments}))
+		if isErr {
+			t.Fatalf("status errored: %s", text)
+		}
+		return text
+	}
+	text := call(id, args)
+	start := strings.Index(text, "foreman report:\n")
+	if start < 0 {
+		t.Fatalf("status text has no report block:\n%s", text)
+	}
+	block := text[start:]
+	if end := strings.Index(block, "\nneeds you:"); end >= 0 {
+		block = block[:end+1]
+	}
+	previewLines := strings.Split(wantPreview, "\n")
+	wantBlock := "foreman report:\n" + seedTS + " project #1: " + previewLines[0] +
+		"\n  " + strings.Join(previewLines[1:], "\n  ") + "\n"
+	if block != wantBlock || strings.Count(block, "(full: brigada history") != 1 {
+		t.Errorf("report block = %q, want %q with one pointer", block, wantBlock)
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(block, "\n"), "\n")[1:] {
+		if strings.HasPrefix(strings.TrimSpace(line), "line 6") {
+			t.Errorf("report block shows a line past the preview: %q", line)
+		}
+	}
+
+	jsonArgs := map[string]any{"json": true}
+	for k, v := range args {
+		jsonArgs[k] = v
+	}
+	raw := call(id+1, jsonArgs)
+	var st engine.StatusInfo
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		t.Fatalf("status json: %v", err)
+	}
+	if st.Report == nil || st.Report.Text != wantPreview {
+		t.Errorf("status json report = %+v, want the five-line preview with the pointer", st.Report)
+	}
+}
+
+func TestServeCallStatusBoundsVeryLongReportPreview(t *testing.T) {
+	e := newEnv(t)
+	_, preview := seedLongReport(t, e, 42)
+	s := start(t, e)
+	assertStatusReportPreview(t, s, 10, map[string]any{}, preview)
 }
 
 // TestServeCallStatusAll covers the status tool's all parameter (§10):
@@ -501,9 +596,11 @@ func TestServeUnknownMethodAndTool(t *testing.T) {
 	if a.Error == nil || a.Error.Code != codeMethodNotFound {
 		t.Errorf("unknown method = %+v, want method not found", a.Error)
 	}
-	a = s.call(2, "tools/call", map[string]any{"name": "hold_acquire", "arguments": map[string]any{}})
-	if a.Error == nil || a.Error.Code != codeInvalidParams || !strings.Contains(a.Error.Message, "hold_acquire") {
-		t.Errorf("unknown tool = %+v, want invalid params naming it", a.Error)
+	for _, name := range []string{"hold_acquire", "delivery_reply", "message_send", "reply"} {
+		a = s.call(2, "tools/call", map[string]any{"name": name, "arguments": map[string]any{}})
+		if a.Error == nil || a.Error.Code != codeInvalidParams || !strings.Contains(a.Error.Message, name) {
+			t.Errorf("unknown tool %s = %+v, want invalid params naming it", name, a.Error)
+		}
 	}
 }
 
@@ -630,4 +727,30 @@ func TestPlanCreateSchemaHasRetro(t *testing.T) {
 		return
 	}
 	t.Error("plan_create is not listed")
+}
+
+// TestNoToolSetsSchedules: a role's schedules are the user's setting: no
+// MCP tool takes a schedules argument, and none adds, sets or imports a
+// role.
+func TestNoToolSetsSchedules(t *testing.T) {
+	s := start(t, newEnv(t))
+	a := s.call(2, "tools/list", nil)
+	if a.Error != nil {
+		t.Fatalf("tools/list: %d %s", a.Error.Code, a.Error.Message)
+	}
+	var res struct {
+		Tools []toolInfo `json:"tools"`
+	}
+	if err := json.Unmarshal(a.Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range res.Tools {
+		schema, _ := json.Marshal(tool.InputSchema)
+		if strings.Contains(string(schema), "schedule") {
+			t.Errorf("tool %s offers a schedule argument: %s", tool.Name, schema)
+		}
+		if strings.HasPrefix(tool.Name, "role_add") || strings.HasPrefix(tool.Name, "role_set") || strings.Contains(tool.Name, "roles_import") {
+			t.Errorf("tool %s sets a role", tool.Name)
+		}
+	}
 }

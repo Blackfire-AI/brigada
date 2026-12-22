@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -209,6 +211,81 @@ func TestAUserMessageStillBypassesTheSpentBudget(t *testing.T) {
 	if it := e.budgetEntry(); it != nil {
 		t.Errorf("the budget_spent entry = %+v, want it gone: the wake took the events", it)
 	}
+}
+
+// TestUserMessageWakesAreNotCountedAgainstTheBudget is §4.3: a turn
+// woken with a user message leaves the day's budget to the event wakes,
+// and every report of the day's use leaves it out. A turn woken by events
+// alone and one submitted by hand count.
+func TestUserMessageWakesAreNotCountedAgainstTheBudget(t *testing.T) {
+	e := newEnvCfg(t, func(c *Config) { c.ForemanWakeBudget = 2 })
+	used := func(want int, wakeable bool) {
+		t.Helper()
+		info, err := e.eng.WakeBudget(e.ctx, envRepo)
+		if err != nil {
+			t.Fatalf("read the wake budget: %v", err)
+		}
+		if info.Wakes != want {
+			t.Errorf("wakes = %d, want %d", info.Wakes, want)
+		}
+		var got bool
+		if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+			var err error
+			got, err = e.eng.foremanWakeableTx(tx, e.project, e.clock.Now())
+			return err
+		}); err != nil {
+			t.Fatalf("ask whether the foreman is wakeable: %v", err)
+		}
+		if got != wakeable {
+			t.Errorf("wakeable = %t, want %t", got, wakeable)
+		}
+	}
+	asked := 0
+	ask := func() {
+		t.Helper()
+		asked++
+		res, err := e.eng.AskForeman(e.ctx, envRepo, fmt.Sprintf("question %d?", asked), "test")
+		if err != nil {
+			t.Fatalf("ask the foreman: %v", err)
+		}
+		if res.Outcome != WakeWoken {
+			t.Fatalf("ask outcome = %s, want woken", res.Outcome)
+		}
+		e.complete(e.leaseForeman(), Completion{Result: "answered"})
+	}
+
+	for range 3 {
+		ask()
+	}
+	used(0, true)
+
+	// Both event wakes of the budget are still there.
+	e.park("which file?")
+	e.complete(e.leaseForeman(), Completion{Result: "judged"})
+	used(1, true)
+	e.park("which branch?")
+	e.complete(e.leaseForeman(), Completion{Result: "judged"})
+	used(2, false)
+
+	// A message goes past the spent budget and adds nothing to the use.
+	ask()
+	used(2, false)
+
+	e.park("again?")
+	if got := e.foremanJobs(); got != 6 {
+		t.Errorf("foreman turns = %d, want 6: the spent budget holds the event wake", got)
+	}
+	it := e.budgetEntry()
+	if it == nil {
+		t.Fatal("the needs-you queue holds no budget_spent entry while an event waits")
+	}
+	if want := "wake budget spent (2/2 today"; !strings.Contains(it.Reason, want) {
+		t.Errorf("entry reason = %q, want it to carry %q", it.Reason, want)
+	}
+
+	// A hand-submitted turn is no wake: it counts.
+	e.submit(e.foremanTurn())
+	used(3, false)
 }
 
 // TestSetWakeBudgetRefusals bounds the set (§4.3): zero, a negative and

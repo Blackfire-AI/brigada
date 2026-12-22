@@ -70,7 +70,8 @@ type SubmitParams struct {
 	// Retry marks the job as an engine retry that spends no budget (the
 	// jobs.retry flag). With Restart it is a fresh attempt the restart
 	// cap neither gates nor counts: the setup retry (§5.7), whose
-	// environment failed before any work was judged.
+	// environment failed before any work was judged, or the one extra
+	// heavy attempt at the escalation ladder's end (§8).
 	Retry bool
 	// Branch is the branch a standalone review (no task) reads: the one
 	// job whose branch the submit names, since no task row holds it. The
@@ -85,15 +86,22 @@ type SubmitParams struct {
 	// land_ready gate's hold (issue #87): the runner runs no command and
 	// lands. False on every other job.
 	SkipLandReady bool
-	// SeedBranch is the branch a restart's work job starts its worktree
-	// from instead of the task's base (§5.6): the stopped run's pushed
-	// branch a stop-running restart carries on. '' for every other job.
+	// SeedBranch is the branch a restart's work job or an answer's fix job
+	// starts its worktree from instead of the task's base (§5.6, §5.4): the
+	// stopped run's pushed branch or the asking run's salvage. '' otherwise.
 	SeedBranch string
 	// ConflictRef is, for a conflict round's fix job (§7.1), the published
 	// ref the landing's squash conflicted on: the job's grant names it, and
 	// the runner merges its head before the worker starts. '' for every
 	// other job.
 	ConflictRef string
+	// IsAnswer marks the fix job that carries the foreman's answer (§3):
+	// its worker runs even when a conflict merge is clean, so the answer
+	// reaches it. False on every other job.
+	IsAnswer bool
+	// AnswerMergeAborted says the asking run's salvage aborted an
+	// unfinished merge; the answer's prompt names the lost resolutions.
+	AnswerMergeAborted bool
 	// PromptMeta is what the job records beside its composed prompt
 	// (§5.9 'Versioning'): the template's version and the digests of
 	// the instruction and skill texts the prompt carried, so a
@@ -152,9 +160,9 @@ func (e *Engine) submitTx(tx *sql.Tx, p SubmitParams, now time.Time) (SubmitResu
 	switch {
 	case p.Key == "":
 		return SubmitResult{}, fmt.Errorf("key is required")
-	case (p.Kind == KindForeman || p.Kind == KindSweep || p.Kind == KindSync) && p.TaskID != 0:
+	case (p.Kind == KindForeman || p.Kind == KindSweep || p.Kind == KindSync || p.Kind == KindRelease) && p.TaskID != 0:
 		return SubmitResult{}, fmt.Errorf("kind %s belongs to no task", p.Kind)
-	case p.Kind != KindForeman && p.Kind != KindReview && p.Kind != KindPlanReview && p.Kind != KindSweep && p.Kind != KindSync && p.TaskID == 0:
+	case p.Kind != KindForeman && p.Kind != KindReview && p.Kind != KindPlanReview && p.Kind != KindSweep && p.Kind != KindSync && p.Kind != KindRelease && p.TaskID == 0:
 		return SubmitResult{}, fmt.Errorf("kind %s needs a task", p.Kind)
 	case p.Kind == KindReview && p.TaskID == 0 && p.Branch == "":
 		return SubmitResult{}, fmt.Errorf("a review without a task needs a branch")
@@ -164,7 +172,7 @@ func (e *Engine) submitTx(tx *sql.Tx, p SubmitParams, now time.Time) (SubmitResu
 		// starts only from a free slot, whoever asks — the wake, a manual
 		// submit or the admin path — so never beside an attached chat.
 		var held int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM attach_holds WHERE project_id = ? AND state = 'live' AND expires_at > ?`,
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM attach_holds WHERE project_id = ? AND role_id IS NULL AND state = 'live' AND expires_at > ?`,
 			p.ProjectID, fmtTime(now)).Scan(&held); err != nil {
 			return SubmitResult{}, fmt.Errorf("read the attach holds of project %d: %w", p.ProjectID, err)
 		}
@@ -227,11 +235,11 @@ func (e *Engine) submitTx(tx *sql.Tx, p SubmitParams, now time.Time) (SubmitResu
 		notBefore = fmtTime(p.NotBefore)
 	}
 	res, err := tx.Exec(`INSERT INTO jobs (project_id, task_id, kind, key, mode, prompt, prompt_meta, status,
-		harness, model, labels, restart, retry, round, exclude_family, exclude_agents, require_agent, branch, queued_at, not_before, skip_land_ready, seed_branch, conflict_ref, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.ProjectID, nullIfZero(p.TaskID), string(p.Kind), p.Key, string(p.Mode), p.Prompt, p.PromptMeta,
+		harness, model, labels, restart, retry, round, exclude_family, exclude_agents, require_agent, branch, queued_at, not_before, skip_land_ready, seed_branch, conflict_ref, is_answer, answer_merge_aborted, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		nullIfZero(p.ProjectID), nullIfZero(p.TaskID), string(p.Kind), p.Key, string(p.Mode), p.Prompt, p.PromptMeta,
 		p.Harness, p.Model, string(labelsJSON), boolInt(p.Restart), boolInt(p.Retry), round, p.ExcludeFamily, string(excludeJSON),
-		nullIfZero(p.RequireAgent), branch, nowStr, notBefore, boolInt(p.SkipLandReady), nullIfEmpty(p.SeedBranch), nullIfEmpty(p.ConflictRef), nowStr, nowStr)
+		nullIfZero(p.RequireAgent), branch, nowStr, notBefore, boolInt(p.SkipLandReady), nullIfEmpty(p.SeedBranch), nullIfEmpty(p.ConflictRef), boolInt(p.IsAnswer), boolInt(p.AnswerMergeAborted), nowStr, nowStr)
 	if err != nil {
 		if !isUniqueViolation(err) {
 			return SubmitResult{}, fmt.Errorf("create job: %w", err)

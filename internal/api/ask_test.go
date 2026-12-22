@@ -68,3 +68,36 @@ func TestReviewRoute(t *testing.T) {
 		t.Errorf("unknown repo = %d %s, want 404", code, data)
 	}
 }
+
+// TestAskUserPlanRoute: the ask-user route takes the caller's plan, and
+// refuses another project's, recording nothing.
+func TestAskUserPlanRoute(t *testing.T) {
+	e := newEnv(t)
+	code, _, data := e.do(http.MethodPost, "/v1/plans", "foreman1", "k-plan",
+		[]byte(`{"title":"export","tasks":[{"title":"a","spec":"the spec","check":"the check","class":"implement","name":"a"}]}`))
+	if code != http.StatusOK {
+		t.Fatalf("plan = %d %s", code, data)
+	}
+	other := decode[planCreateBody](t, data).PlanID
+	e.exec("UPDATE plans SET project_id = ? WHERE id = ?", e.project2, other)
+	ask := func(key string, plan int64) (int, []byte) {
+		t.Helper()
+		code, _, data := e.do(http.MethodPost, "/v1/foreman/ask-user", "foreman1", key,
+			attachBody(map[string]any{"text": "which format?", "plan": plan}))
+		return code, data
+	}
+	const records = "SELECT (SELECT COUNT(*) FROM questions) + (SELECT COUNT(*) FROM events WHERE kind = 'foreman_question' OR payload LIKE '%asked_user%')"
+	if code, data := ask("k-other", other); code != http.StatusNotFound {
+		t.Errorf("another project's plan = %d %s, want 404", code, data)
+	}
+	if n := e.count(t, records); n != 0 {
+		t.Errorf("records after the refusal = %d, want 0", n)
+	}
+	e.exec("UPDATE plans SET project_id = ? WHERE id = ?", e.project1, other)
+	if code, data := ask("k-own", other); code != http.StatusOK {
+		t.Fatalf("the caller's plan = %d %s, want 200", code, data)
+	}
+	if n := e.count(t, "SELECT COUNT(*) FROM events WHERE kind = 'role_delivery_update'"); n != 0 {
+		t.Errorf("role_delivery_update events of a plain plan = %d, want 0", n)
+	}
+}

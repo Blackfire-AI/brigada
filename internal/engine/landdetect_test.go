@@ -27,7 +27,7 @@ func (e *env) trailerOK(task int64) {
 	branch := e.str("SELECT branch FROM tasks WHERE id = ?", task)
 	res, err := json.Marshal(struct {
 		Result string `json:"result"`
-	}{`{"status":"done","summary":"s","branch":"` + branch + `","head":"` + trailerHead + `"}`})
+	}{`{"status":"done","summary":"s","branch":"` + branch + `","head":"` + trailerHead + `","commit_message":"feat: add the thing"}`})
 	if err != nil {
 		e.t.Fatal(err)
 	}

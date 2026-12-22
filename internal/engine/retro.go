@@ -84,6 +84,8 @@ func settledAfterCursorTx(tx *sql.Tx, project int64) ([]settledTask, error) {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("read the retro cursor of project %d: %w", project, err)
 	}
+	// The class compare below is kept on purpose: the class table
+	// (class.go) has no retro column; only implement tasks are flagged.
 	rows, err := tx.Query(`SELECT id, title, skills, s FROM (
 			SELECT t.id, t.title, t.skills, `+settledMomentSQL+` AS s
 			FROM tasks t
@@ -221,9 +223,9 @@ func lapseRetroOfferTx(tx *sql.Tx, project, plan int64, now time.Time) error {
 
 // retroOfferTx is the offer a closing plan makes (§14.1). An open offer
 // lapses first. With retro_min_tasks at 0 nothing is counted. With a
-// retro task open, or a foreman that cannot be woken — limited (§4.4) or
-// with the day's wake budget spent (§4.3) — no offer is made and the
-// cursor stays, so the next close counts again. Otherwise, when the
+// retro task open, or a foreman that cannot be woken — limited or held by
+// a prompt too big (§4.4), or with the day's wake budget spent (§4.3) —
+// no offer is made and the cursor stays, so the next close counts again. Otherwise, when the
 // flagged tasks after the cursor reach retro_min_tasks, the newest of
 // them, at most retroOfferMax, become the offer, in the order they
 // settled, and retro_offered lands in the inbox, counting them all; the
@@ -359,18 +361,20 @@ func settledMomentTx(tx *sql.Tx, task int64) (sql.NullString, error) {
 }
 
 // foremanWakeableTx reports whether a judgment event would reach the
-// foreman (§4.3, §4.4): it is not limited and the day's wake budget has
-// room.
+// foreman (§4.3, §4.4): it is not limited, no prompt too big holds it and
+// the day's wake budget has room.
 func (e *Engine) foremanWakeableTx(tx *sql.Tx, project int64, now time.Time) (bool, error) {
 	limited, _, err := foremanLimitedTx(tx, project, now)
 	if err != nil || limited {
 		return false, err
 	}
+	if held, err := foremanPromptHoldsTx(tx, project); err != nil || len(held) > 0 {
+		return false, err
+	}
 	dayStart, _ := wakeDayBounds(now)
-	var wakes int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs WHERE project_id = ? AND kind = ? AND created_at >= ?`,
-		project, KindForeman, fmtTime(dayStart)).Scan(&wakes); err != nil {
-		return false, fmt.Errorf("count the day's foreman turns of project %d: %w", project, err)
+	wakes, err := countedForemanTurnsTx(tx, project, dayStart)
+	if err != nil {
+		return false, err
 	}
 	budget, _, err := e.foremanWakeBudgetTx(tx, project)
 	if err != nil {
@@ -547,7 +551,9 @@ func refuseRetroMarkTx(tx *sql.Tx, project, task int64) error {
 	if retro {
 		return fmt.Errorf("task %d is a retro: a retro task is never flagged, so it takes no mark (§14.1)", task)
 	}
-	if class != "implement" {
+	// A string compare kept on purpose: the class table (class.go) has
+	// no retro column, and only an implement task is flagged.
+	if class != classImplement {
 		return fmt.Errorf("task %d is a %s task: only an implement task is flagged for a retro (§14.1)", task, class)
 	}
 	var marks int
@@ -576,10 +582,18 @@ func refuseRetroMarkTx(tx *sql.Tx, project, task int64) error {
 	return nil
 }
 
+// retroNamesError is the retro refusal (§14.1, §14.3): the retro task
+// names fields it takes none of. A respec giving a pending retro closes
+// is refused with it too.
+func retroNamesError(named []string) error {
+	return fmt.Errorf("the retro task names %s: a retro takes none of them — its check is the project's default_check, and the engine lists the files it may change; its issues go in refs or commit_lines, never closes (§14.1, §14.3)", strings.Join(named, ", "))
+}
+
 // refuseRetroPlanTx checks a plan that holds a retro task (§14.1): the
 // task is the plan's only one, an implement task naming no check, deps,
-// skills, extra repositories or tool grants, and the project has an open
-// offer for it to bind. A plan with no retro task passes.
+// skills, extra repositories, tool grants or closes (refs and
+// commit_lines are allowed), and the project has an open offer for it
+// to bind. A plan with no retro task passes.
 func refuseRetroPlanTx(tx *sql.Tx, project int64, tasks []PlanTask) error {
 	retro := -1
 	for i, t := range tasks {
@@ -595,7 +609,9 @@ func refuseRetroPlanTx(tx *sql.Tx, project int64, tasks []PlanTask) error {
 		return fmt.Errorf("task %d is a retro, which shares its plan with no other task: a retro plan holds the retro alone (§14.1)", retro+1)
 	}
 	t := tasks[0]
-	if t.Class != "" && t.Class != "implement" {
+	// A string compare kept on purpose: the class table (class.go) has
+	// no retro column; a retro is an implement task.
+	if classOrDefault(t.Class) != classImplement {
 		return fmt.Errorf("the retro task has class %q: a retro is an implement task (§14)", t.Class)
 	}
 	var named []string
@@ -617,11 +633,8 @@ func refuseRetroPlanTx(tx *sql.Tx, project int64, tasks []PlanTask) error {
 	if len(t.Closes) > 0 {
 		named = append(named, "closes")
 	}
-	if len(t.Refs) > 0 {
-		named = append(named, "refs")
-	}
 	if len(named) > 0 {
-		return fmt.Errorf("the retro task names %s: a retro takes none — its check is the project's default_check, and the engine lists the files it may change (§14.1, §14.3)", strings.Join(named, ", "))
+		return retroNamesError(named)
 	}
 	var open int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM retro_offers

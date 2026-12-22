@@ -48,7 +48,7 @@ type JobInfo struct {
 // happens to sit — but the word changes only when a time-based rule
 // could have bitten since the last write, so the read first asks
 // sweepDue whether one could have (a lease past its expiry, a live job
-// past its kind's hard cap, a queued job past the queue TTL) and only
+// past its hard cap, a queued job past the queue TTL) and only
 // then sweeps, in a write transaction, before reading again. A row
 // none of them can touch — a job still inside its lease, or already
 // terminal — needs no sweep at all, so the read stays on the deferred
@@ -129,8 +129,8 @@ func (e *Engine) Job(ctx context.Context, id int64) (*JobInfo, error) {
 
 // sweepDue reports whether the sweep's time rules could have changed
 // this job's row since the last write, so a read of it must sweep
-// first. The rules that touch a job are its lease's expiry, its kind's
-// hard cap measured from the lease it runs on, and the queue TTL of a
+// first. The rules that touch a job are its lease's expiry, its own
+// hard cap (jobHardCap) measured from the lease it runs on, and the queue TTL of a
 // queued job; a terminal or cancelled job is beyond all three, and a
 // live one inside its deadlines has nothing to sweep. The test reads
 // the very columns the sweep acts on and compares them as the sweep
@@ -150,9 +150,8 @@ func (e *Engine) sweepDue(j *jobRow, now time.Time) bool {
 		return true // the lease's expiry passed: the requeue round
 	}
 	if j.LastLeased != "" {
-		if limit, ok := e.cfg.HardCaps[j.Kind]; ok && limit > 0 &&
-			j.LastLeased <= fmtTime(now.Add(-limit)) {
-			return true // past its kind's hard cap from the current lease
+		if c, ok := e.jobHardCap(j.Kind, j.HardCapParts); ok && pastHardCap(j.LastLeased, c.limit, now) {
+			return true // past its hard cap from the current lease
 		}
 	}
 	if e.cfg.QueueTTL > 0 && j.Status == statusQueued && j.QueuedAt != "" {

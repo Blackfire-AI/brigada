@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,6 +67,10 @@ type PlanTask struct {
 	// 10 in the two together; nil or empty = none.
 	Closes []int64
 	Refs   []int64
+	// CommitLines are the whole lines the task's landed commit message
+	// must carry (§6.1): at most 5, each one non-empty line of at most
+	// 200 bytes; nil or empty = none.
+	CommitLines []string
 	// Retro marks the task a retro (§14.1): CreatePlan takes it only as
 	// the one task of a plan answering the project's open retro offer,
 	// binds it to that offer and moves the retro cursor; AmendPlan never
@@ -85,10 +90,11 @@ type CreatedTask struct {
 	run    int
 }
 
-// CreatePlanResult is what CreatePlan did: the plan, its tasks, and the
+// CreatePlanResult is what CreatePlan did: the plan, its tasks, the
 // first ready task's work job's own submit answer — created or, should
-// a live job already hold the key, pending. TaskID, JobID and Run are
-// that first ready task's: for the one-task plan, the task.
+// a live job already hold the key, pending — and the plan's kept shape.
+// TaskID, JobID and Run are that first ready task's: for the one-task
+// plan, the task.
 type CreatePlanResult struct {
 	Answer Answer
 	PlanID int64
@@ -102,6 +108,12 @@ type CreatePlanResult struct {
 	// zero.
 	State   string
 	Reasons []string
+	// Shape is the plan's kept shape (§6.2 "Plan shape"), the twelve
+	// fields as its tasks and edges stand once the creation has
+	// written them: the whole proposed plan, whatever state it takes.
+	// The summary the plan_create result carries (§6.3 "Summaries and
+	// invariants"); no gate or hold reads it.
+	Shape PlanShape `json:"shape"`
 }
 
 // CreatePlan is the foreman's plan_create (§6.2, §12.2): one plan
@@ -117,20 +129,42 @@ type CreatePlanResult struct {
 // plan_created event, each task's task_spec_recorded event and the
 // task_spec messages land in one transaction, so a caller never sees a plan half made.
 func (e *Engine) CreatePlan(ctx context.Context, project int64, title string, tasks []PlanTask) (CreatePlanResult, error) {
+	return e.CreatePlanWith(ctx, project, title, tasks, CreatePlanOptions{})
+}
+
+// CreatePlanOptions are plan_create's optional settings.
+type CreatePlanOptions struct{}
+
+// CreatePlanWith is CreatePlan with its options.
+//
+// With the project's require_issue on (§6.1), the creation runs twice:
+// once rolled back, which makes every check above and collects each
+// implement task's issue numbers, then, after the tracker confirms each
+// number is an open issue, for real (issueCheckedUpdate).
+func (e *Engine) CreatePlanWith(ctx context.Context, project int64, title string, tasks []PlanTask, opts CreatePlanOptions) (CreatePlanResult, error) {
 	var res CreatePlanResult
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
-		now := e.cfg.Now()
-		if _, err := e.sweepTx(tx, now); err != nil {
-			return err
-		}
-		r, err := e.createPlanTx(tx, project, title, tasks, now)
-		if err != nil {
-			return fmt.Errorf("create plan %q: %w", title, err)
-		}
-		res = r
-		return nil
-	})
-	return res, err
+	err := e.issueCheckedUpdate(ctx, issueCall{project: project, caller: issueCallerPlanCreate,
+		write: func(tx *sql.Tx, collect bool) ([]issueCheckTask, error) {
+			now := e.cfg.Now()
+			if _, err := e.sweepTx(tx, now); err != nil {
+				return nil, err
+			}
+			// Each pass writes from the caller's tasks as given:
+			// createPlanTx narrows a task's grants in place.
+			r, err := e.createPlanTx(tx, project, title, slices.Clone(tasks), opts, now)
+			if err != nil {
+				return nil, fmt.Errorf("create plan %q: %w", title, err)
+			}
+			res = r
+			if !collect {
+				return nil, nil
+			}
+			return issueTasksTx(tx, project, r.Tasks)
+		}})
+	if err != nil {
+		return CreatePlanResult{}, err
+	}
+	return res, nil
 }
 
 // validatePlanGraph checks a plan's names and dependencies (§6.1) and
@@ -274,7 +308,7 @@ func findCycle(deps [][]int) []int {
 	return nil
 }
 
-func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []PlanTask, now time.Time) (CreatePlanResult, error) {
+func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []PlanTask, _ CreatePlanOptions, now time.Time) (CreatePlanResult, error) {
 	if err := activeProjectTx(tx, project); err != nil {
 		return CreatePlanResult{}, err
 	}
@@ -299,8 +333,14 @@ func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []P
 		if err := validateIssueLines(t.Closes, t.Refs); err != nil {
 			return CreatePlanResult{}, fmt.Errorf("task %d %q: %w", i+1, t.Name, err)
 		}
+		if err := validateCommitLines(t.CommitLines); err != nil {
+			return CreatePlanResult{}, fmt.Errorf("task %d %q: %w", i+1, t.Name, err)
+		}
 		if t.Spec == "" {
 			return CreatePlanResult{}, fmt.Errorf("task %d: spec is required: the worker's task, verbatim (§1.4)", i+1)
+		}
+		if err := ValidateClass(t.Class); err != nil {
+			return CreatePlanResult{}, fmt.Errorf("task %d %q: %w", i+1, t.Name, err)
 		}
 	}
 	// A retro task (§14.1) is checked before anything else resolves:
@@ -433,18 +473,15 @@ func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []P
 		return CreatePlanResult{}, err
 	}
 	for i, t := range tasks {
-		class := t.Class
-		if class == "" {
-			class = "implement"
-		}
+		class := classOrDefault(t.Class)
 		taskTitle := t.Title
 		if taskTitle == "" {
 			taskTitle = taskTitleOf(t.Spec)
 		}
 		state := taskPending
-		r, err := tx.Exec(`INSERT INTO tasks (plan_id, name, title, spec, check_cmd, class, state, base_ref, caps, setup, extra_repos, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, closes, refs, retro, created_at, updated_at)
-			VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			planID, t.Name, taskTitle, t.Spec, t.Check, class, state, baseRef, taskCapsJSON(t.Caps), setupRec, extraRecs[i], taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), issueLinesJSON(t.Closes), issueLinesJSON(t.Refs), t.Retro, nowStr, nowStr)
+		r, err := tx.Exec(`INSERT INTO tasks (plan_id, name, title, spec, check_cmd, class, state, base_ref, caps, setup, extra_repos, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, closes, refs, commit_lines, retro, created_at, updated_at)
+			VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			planID, t.Name, taskTitle, t.Spec, t.Check, class, state, baseRef, taskCapsJSON(t.Caps), setupRec, extraRecs[i], taskTier(t.Tier), taskTier(t.Tier), t.Effort, t.Effort, t.ReviewTier, t.ReviewEffort, t.WaitLanded, taskToolGrantsJSON(t.ToolGrants), issueLinesJSON(t.Closes), issueLinesJSON(t.Refs), commitLinesJSON(t.CommitLines), t.Retro, nowStr, nowStr)
 		if err != nil {
 			return CreatePlanResult{}, fmt.Errorf("create the task: %w", err)
 		}
@@ -474,6 +511,13 @@ func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []P
 				return CreatePlanResult{}, fmt.Errorf("record the dependencies: %w", err)
 			}
 		}
+	}
+	// The result carries the plan's kept shape as its rows now stand (§6.2
+	// "Plan shape"), for every state the plan takes below: the summary the
+	// plan_create result answers with, read by the one computation and
+	// read by nothing else.
+	if res.Shape, err = e.planShapeTx(tx, planID, planShapeKept); err != nil {
+		return CreatePlanResult{}, err
 	}
 
 	if reviewWanted {
@@ -507,6 +551,11 @@ func (e *Engine) createPlanTx(tx *sql.Tx, project int64, title string, tasks []P
 	}
 	if len(first) > 0 {
 		res.Answer, res.TaskID, res.JobID, res.Run = first[0].answer, first[0].TaskID, first[0].JobID, first[0].run
+	}
+	// The plan is active from its creation: what it was created with is
+	// its approved shape (§6.3).
+	if err := e.initApprovedShapeTx(tx, planID); err != nil {
+		return CreatePlanResult{}, err
 	}
 	return res, nil
 }
@@ -548,8 +597,8 @@ func reviewedCreationTx(tx *sql.Tx, res CreatePlanResult, reasons []string) (Cre
 // versioned template plus the spec verbatim. submitTx appends the
 // job_created event and the task_spec message, as it does for the debug
 // submit. A task that continues one of its deps (§6.1) gets session mode
-// on the dep's author instead, resuming its session
-// (continuePlacementTx).
+// on the dep's author instead, resuming its session, where that author
+// can be resumed from the new task's directory (continuePlacementTx).
 func (e *Engine) queueTaskWorkTx(tx *sql.Tx, project, taskID int64, spec string, now time.Time) (SubmitResult, error) {
 	if err := resolveBaseTx(tx, taskID, now); err != nil {
 		return SubmitResult{}, err
@@ -638,7 +687,7 @@ func depLandedBarrierTx(tx *sql.Tx, dep int64) (bool, error) {
 	if err := tx.QueryRow("SELECT class FROM tasks WHERE id = ?", dep).Scan(&class); err != nil {
 		return false, fmt.Errorf("read the class of dependency %d: %w", dep, err)
 	}
-	if class != classImplement {
+	if !classOf(class).Lands {
 		return true, nil // never lands, so nothing waits on it
 	}
 	var pushed string
@@ -660,7 +709,7 @@ func depLandedBarrierTx(tx *sql.Tx, dep int64) (bool, error) {
 // pending.
 func waitLandedSatisfiedTx(tx *sql.Tx, taskID int64) (bool, error) {
 	rows, err := tx.Query(`SELECT d.depends_on_task_id FROM task_deps d JOIN tasks x ON x.id = d.depends_on_task_id
-		WHERE d.task_id = ? AND x.class = ?`, taskID, classImplement)
+		WHERE d.task_id = ? AND x.class IN (`+landingClassesSQL()+`)`, taskID)
 	if err != nil {
 		return false, fmt.Errorf("read the implement dependencies of task %d: %w", taskID, err)
 	}
@@ -738,7 +787,7 @@ func (e *Engine) releaseDependentsTx(tx *sql.Tx, project, done int64, now time.T
 		if err != nil {
 			return err
 		}
-		if held, err := gate.parkTx(tx, project, f.id, now); err != nil {
+		if held, err := gate.parkTx(e, tx, project, f.id, now); err != nil {
 			return err
 		} else if held {
 			continue

@@ -17,18 +17,19 @@ import (
 )
 
 // TestRunnerAdvertisesRetro: the runner registers with the retro
-// capability (§14.3), and the engine records it on the runner's row.
+// capability (§14.3) and the release capability (§7.1), and the engine
+// records both, and no other, on the runner's row.
 func TestRunnerAdvertisesRetro(t *testing.T) {
 	t.Parallel()
 	e := newTestEnv(t, engine.Config{})
 	p := e.startRunner(writeWorkerScript(t, slowWorker), time.Second)
 	defer p.stop(t)
-	e.waitUntil("the runner to register with retro", func() bool {
+	e.waitUntil("the runner to register with release and retro", func() bool {
 		var raw string
 		err := e.st.View(e.ctx, func(tx *sql.Tx) error {
 			return tx.QueryRow("SELECT capabilities FROM runners WHERE name = 'r1'").Scan(&raw)
 		})
-		return err == nil && raw == `["retro"]`
+		return err == nil && raw == `["release","retro"]`
 	})
 }
 
@@ -87,7 +88,7 @@ func retroWorker(files ...string) string {
 	b.WriteString(`git add -A
 git commit -qm 'retro: change the texts'
 br=$(git rev-parse --abbrev-ref HEAD)
-printf '{"type":"result","text":"changed: {\\"status\\":\\"done\\",\\"summary\\":\\"changed the texts\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
+printf '{"type":"result","text":"changed: {\\"status\\":\\"done\\",\\"summary\\":\\"changed the texts\\",\\"commit_message\\":\\"feat: work\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
 `)
 	return b.String()
 }

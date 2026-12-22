@@ -35,6 +35,9 @@ type relay struct {
 	// delay holds each handler before answering, to play a relay that
 	// never answers in time.
 	delay time.Duration
+	// hold, when set, keeps every handler from answering until it is
+	// closed: a relay hung for exactly as long as the test says.
+	hold chan struct{}
 }
 
 func newRelay(t *testing.T) *relay {
@@ -57,6 +60,9 @@ func newRelay(t *testing.T) *relay {
 		// undo it.
 		if r.delay > 0 {
 			time.Sleep(r.delay)
+		}
+		if r.hold != nil {
+			<-r.hold
 		}
 		if fail > 0 {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -127,7 +133,19 @@ func TestWebhookPayloadForEachKind(t *testing.T) {
 		{KindForemanWakeBudgetSpent, 0, 0, `{"count":20,"until":"2026-10-22T00:00:00Z"}`,
 			"the foreman's wake budget is spent (20/20 today, resets 2026-10-22T00:00:00Z); raise it with `brigada budget --wakes N` or send `brigada ask`"},
 		{KindAgentBroken, 0, 0, `{"harness":"claude","model":"sonnet","reason":"login expired"}`,
-			"agent broken, claude/sonnet: login expired: fix it, then `brigada agent reset <harness>/<model>`"},
+			"agent broken, claude/sonnet: login expired: fix it, then `brigada agent reset claude/sonnet`"},
+		{KindDrainAbandoned, 0, 0, "{\"since\":\"2026-11-09T10:00:00.000000000Z\",\"count\":2,\"reason\":\"a drain paused the engine at 2026-11-09T10:00:00.000000000Z and never stopped it; 2 queued jobs held: `brigada start` or `brigada resume`\"}",
+			"a drain paused the engine at 2026-11-09T10:00:00.000000000Z and never stopped it; 2 queued jobs held: `brigada start` or `brigada resume`"},
+		{KindReleaseHeld, 0, 0, `{"release":5,"sha":"0123456789abcdef0123456789abcdef01234567","commit":"fedcba9876543210fedcba9876543210fedcba98","land_target":"staging","default_branch":"main","ci_url":"https://ci.example.invalid/1","reason":"gate_release is ask"}`,
+			"release 5 needs your approval: staging@0123456789ab -> main: `brigada release approve 5` or `brigada release reject 5`"},
+		{KindReleaseHeld, 0, 0, `{"release":5,"sha":"0123456789abcdef0123456789abcdef01234567","commit":"fedcba9876543210fedcba9876543210fedcba98","land_target":"staging","default_branch":"main","reason":"gate_release is now never","push_unclear":true}`,
+			"release 5 needs your approval: staging@0123456789ab -> main: `brigada release approve 5` or `brigada release reject 5`; gate_release is now never; an earlier push may have gone through"},
+		{KindReleaseHeld, 0, 0, fmt.Sprintf(`{"release":5,"sha":"0123456789abcdef0123456789abcdef01234567","land_target":%q,"default_branch":%q,"reason":"gate_release is now never","push_unclear":true}`, strings.Repeat("a", 60), strings.Repeat("b", 60)),
+			"release 5 needs your approval: " + strings.Repeat("a", 13) + "@0123456789ab -> " + strings.Repeat("b", 14) + ": `brigada release approve 5` or `brigada release reject 5`; gate_release is now never; an earlier push may have gone through"},
+		{KindPlanAwaitingApproval, 0, 1, fmt.Sprintf(`{"plan":1,"reason":%q}`, strings.Repeat("x", 300)),
+			"plan #1 needs your approval: " + strings.Repeat("x", 118) + ": `brigada plan approve 1` or `brigada plan reject 1`"},
+		{KindAgentBroken, 0, 0, fmt.Sprintf(`{"harness":"claude","model":"sonnet","reason":%q}`, strings.Repeat("y", 300)),
+			"agent broken, claude/sonnet: " + strings.Repeat("y", 121) + ": fix it, then `brigada agent reset claude/sonnet`"},
 	}
 	for _, k := range kinds {
 		appendEvent(t, ctx, st, k.kind, 1, k.task, k.body)
@@ -272,9 +290,10 @@ func TestWebhookTimeoutDoesNotBlock(t *testing.T) {
 
 // TestWebhookHungRelayDoesNotDelayTheTick: the posts leave the engine's
 // tick, so a relay that hangs on every request slows only its own
-// worker. A flush over a batch of events returns in milliseconds, the
-// cursor lands at the log's end without waiting for one answer, and the
-// posts trickle in as the worker's timeouts let them go.
+// worker. A flush over a batch of events returns and the cursor lands
+// at the log's end while the relay has answered nothing, and the posts
+// trickle in once it lets them go. The flush is not timed: its cursor
+// writes are commits, as slow as the host's disk.
 func TestWebhookHungRelayDoesNotDelayTheTick(t *testing.T) {
 	ctx := context.Background()
 	st := openStore(t, ctx, filepath.Join(t.TempDir(), "store.db"))
@@ -288,24 +307,34 @@ func TestWebhookHungRelayDoesNotDelayTheTick(t *testing.T) {
 	}
 
 	r := newRelay(t)
-	r.delay = 600 * time.Millisecond // every answer outlives the attempt
+	r.hold = make(chan struct{})
+	release := sync.OnceFunc(func() { close(r.hold) })
+	defer release()                      // a failed test must not leave the server's close waiting
+	atomic.StoreInt32(&r.fail, 2*events) // every attempt is answered 500, so each post is tried twice
 	hook := r.hook()
-	hook.Timeout = 150 * time.Millisecond
+	// Far past the deadline below and the pass budget: no attempt gives
+	// up while the relay holds it, so a flush that waits on one cannot
+	// return in time.
+	hook.Timeout = time.Minute
 
-	start := time.Now()
-	if err := NewLoop(st, None{}, nil).WithWebhook(hook).Flush(ctx); err != nil {
-		t.Fatalf("flush: %v", err)
-	}
-	elapsed := time.Since(start)
-	// The worker alone needs events × (attempt + retry) × timeout to
-	// walk the queue — well past a second here; the flush must not wait
-	// for any of it.
-	if elapsed > 250*time.Millisecond {
-		t.Fatalf("flush took %v with a hung relay, want the tick free of webhook I/O", elapsed)
+	flushed := make(chan error, 1)
+	loop := NewLoop(st, None{}, nil).WithWebhook(hook)
+	go func() {
+		flushed <- loop.Flush(ctx)
+	}()
+	// The deadline catches only a real hang, not a slow host.
+	select {
+	case err := <-flushed:
+		if err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("flush still waiting on a hung relay, want the tick free of webhook I/O")
 	}
 	if got := cursorOf(t, ctx, st); got != last {
 		t.Fatalf("cursor = %d, want %d: the cursor advances without one answer", got, last)
 	}
+	release()
 	waitFor(t, "every post through the hung relay", func() bool {
 		return len(r.received()) >= 2*events // each attempt, the retry included
 	})

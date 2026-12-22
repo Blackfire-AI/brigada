@@ -56,6 +56,28 @@ func TestCheckReuseWire(t *testing.T) {
 	}
 }
 
+// TestReleasePushAnswerWire: the push facts ride on an error completion
+// too, where there is no result record to carry them.
+func TestReleasePushAnswerWire(t *testing.T) {
+	client := NewClientWithHTTPClient(&http.Client{Transport: funcTransport(func(req *http.Request) (*http.Response, error) {
+		data, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got completeRequest
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !got.PushStarted || got.PushClear {
+			t.Errorf("push answer = started %v, clear %v: %s", got.PushStarted, got.PushClear, data)
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"answer":"ok"}`))}, nil
+	})}, "test-token")
+	if ans, err := client.Complete(context.Background(), 7, "lease", Completion{Error: "lost", PushStarted: true}); err != nil || ans != "ok" {
+		t.Fatal(ans, err)
+	}
+}
+
 func TestGrantCarriesTheCheckTimeout(t *testing.T) {
 	b, err := json.Marshal(jobGrantOf(&engine.LeaseGrant{JobID: 1, Kind: engine.KindLand, CheckTimeoutMinutes: 25}))
 	if err != nil {
@@ -71,5 +93,26 @@ func TestGrantCarriesTheCheckTimeout(t *testing.T) {
 	b, _ = json.Marshal(jobGrantOf(&engine.LeaseGrant{JobID: 2, Kind: engine.KindLand}))
 	if strings.Contains(string(b), "check_timeout_minutes") {
 		t.Errorf("a zero timeout is on the wire: %s", b)
+	}
+}
+
+// TestGrantCarriesTheCheckMaxParallel: the grant carries a set
+// check_max_parallel under its JSON key, and a zero one — no cap of the
+// project's own — not at all.
+func TestGrantCarriesTheCheckMaxParallel(t *testing.T) {
+	b, err := json.Marshal(jobGrantOf(&engine.LeaseGrant{JobID: 1, Kind: engine.KindLand, CheckMaxParallel: 2}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g JobGrant
+	if err := json.Unmarshal(b, &g); err != nil {
+		t.Fatal(err)
+	}
+	if g.CheckMaxParallel != 2 || !strings.Contains(string(b), `"check_max_parallel":2`) {
+		t.Errorf("grant check_max_parallel = %d, want 2 under check_max_parallel: %s", g.CheckMaxParallel, b)
+	}
+	b, _ = json.Marshal(jobGrantOf(&engine.LeaseGrant{JobID: 2, Kind: engine.KindLand}))
+	if strings.Contains(string(b), "check_max_parallel") {
+		t.Errorf("a zero cap is on the wire: %s", b)
 	}
 }

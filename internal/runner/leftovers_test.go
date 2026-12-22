@@ -36,6 +36,21 @@ func TestSuspectPath(t *testing.T) {
 		"src/main.go":                   false,
 		"docs/credentials-howto.txt":    true,
 		"internal/env/env.go":           false,
+
+		".brigada/areas/status/area.yaml":                                       false,
+		".brigada/areas/status/state.md":                                        false,
+		".brigada/areas/status/decisions/0001-version-reporting-is-additive.md": false,
+		".brigada/areas/":                        false,
+		".brigada/areas/status/":                 false,
+		".brigada/areas/status/.env":             true,
+		".brigada/areas/status/server.key":       true,
+		".brigada/areas/status/credentials.json": true,
+		".brigada/skills/x/SKILL.md":             true,
+		".brigada/instructions/foreman.md":       true,
+		".brigada/project.yaml":                  true,
+		".brigada/areas":                         true,
+		"sub/.brigada/areas/x":                   true,
+		".brigada/areas/status/.hidden/x":        true,
 	} {
 		if got := suspectPath(p); got != want {
 			t.Errorf("suspectPath(%q) = %v, want %v", p, got, want)
@@ -46,9 +61,10 @@ func TestSuspectPath(t *testing.T) {
 func TestSuspectLeftoversReadsOnlyNewFiles(t *testing.T) {
 	// ?? untracked, A staged new, M modified (tracked: never listed), R a
 	// rename carrying its source as a second field.
-	porcelain := "?? .env\x00?? src/new.go\x00 M .env.prod\x00A  keys/server.pem\x00R  renamed.txt\x00.env.old\x00?? .npmrc\x00R  .envrc\x00tracked.txt\x00"
+	porcelain := "?? .env\x00?? src/new.go\x00 M .env.prod\x00A  keys/server.pem\x00R  renamed.txt\x00.env.old\x00?? .npmrc\x00R  .envrc\x00tracked.txt\x00" +
+		"?? .brigada/areas/status/area.yaml\x00A  .brigada/areas/status/state.md\x00?? .brigada/areas/status/decisions/\x00?? .brigada/areas/status/.env\x00"
 	got := suspectLeftovers(porcelain)
-	want := []string{".env", "keys/server.pem", ".npmrc", ".envrc"}
+	want := []string{".env", "keys/server.pem", ".npmrc", ".envrc", ".brigada/areas/status/.env"}
 	if !slices.Equal(got, want) {
 		t.Errorf("suspectLeftovers = %q, want %q", got, want)
 	}
@@ -106,5 +122,67 @@ func TestEnsurePushedRefusesCredentialLookingLeftovers(t *testing.T) {
 	}
 	if err := ws.ensurePushed(ctx); err != nil {
 		t.Fatalf("ensurePushed after the files were removed: %v", err)
+	}
+}
+
+// TestEnsurePushedPublishesAreaLeftoversAndRefusesCredentials: the §20
+// area convention files under .brigada/areas/ ship like any open file,
+// while a credential-looking name in the same directory still stops the push.
+func TestEnsurePushedPublishesAreaLeftoversAndRefusesCredentials(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	remote := newRemote(t)
+	ws, err := prepareWorkspace(ctx, &Config{StateDir: t.TempDir()}, &api.JobGrant{
+		JobID: 24, TaskID: 9, Attempt: 1, RepoURL: remote, BaseRef: "main",
+	})
+	if err != nil {
+		t.Fatalf("prepare the workspace: %v", err)
+	}
+	defer ws.remove(ctx)
+
+	write := func(name string) {
+		t.Helper()
+		p := filepath.Join(ws.dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x=1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	areaFiles := []string{
+		".brigada/areas/status/area.yaml",
+		".brigada/areas/status/state.md",
+		".brigada/areas/status/decisions/0001-version-reporting-is-additive.md",
+	}
+	for _, name := range areaFiles {
+		write(name)
+	}
+	git(t, ws.dir, "add", ".brigada/areas/status/state.md")
+	if err := ws.ensurePushed(ctx); err != nil {
+		t.Fatalf("ensurePushed refused area files: %v", err)
+	}
+	clone := t.TempDir()
+	git(t, "", "clone", "-q", "--branch", ws.branch, remote, clone)
+	for _, name := range areaFiles {
+		if _, err := os.Stat(filepath.Join(clone, name)); err != nil {
+			t.Errorf("the pushed branch lacks %s: %v", name, err)
+		}
+	}
+	shipped, ok := ws.remoteBranchSHA(ctx)
+	if !ok {
+		t.Fatal("the pushed branch is missing on the remote")
+	}
+
+	write(".brigada/areas/status/.env")
+	err = ws.ensurePushed(ctx)
+	if err == nil {
+		t.Fatal("ensurePushed shipped a credential-looking file under .brigada/areas")
+	}
+	if !strings.Contains(err.Error(), ".brigada/areas/status/.env") {
+		t.Errorf("error %q does not name .brigada/areas/status/.env", err)
+	}
+	if sha, _ := ws.remoteBranchSHA(ctx); sha != shipped {
+		t.Errorf("the remote branch moved to %s despite the refusal, want %s", sha, shipped)
 	}
 }

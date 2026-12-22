@@ -12,6 +12,58 @@ import (
 	"github.com/Blackfire-AI/brigada/internal/history"
 )
 
+// EngineVersionNote is the version parenthetical of the status's engine
+// line (§12.1): the version the engine reported, or "version not
+// reported" for an answer that carries none — an older engine. The
+// client's status command and the MCP status tool share it, so both read
+// the version the same way.
+func EngineVersionNote(st Status) string {
+	if st.EngineVersion == "" {
+		return "(version not reported)"
+	}
+	return "(" + st.EngineVersion + ")"
+}
+
+// AnotherBuildLine is the one extra line `brigada status` and `brigada
+// start` print directly after the engine line when the engine's reported
+// version or a connected runner's version differs from the command's own
+// (own is the command's version.String(), runners are the status's
+// RunnerVersions): it names the versions and the way to run this build.
+// Equal texts — two plain 0.0.0-dev included, and any equal -modified
+// pair — are the same build and give no line for that part; an engine or
+// runner that reported no version "doesn't report its version". The way
+// out also says what to do for a runner started by hand. The line says
+// "another build", never "older" or "newer".
+func AnotherBuildLine(engineVersion, own string, runners ...engine.RunnerVersion) string {
+	var parts []string
+	if engineVersion != own {
+		if engineVersion == "" {
+			parts = append(parts, "the engine doesn't report its version")
+		} else {
+			parts = append(parts, fmt.Sprintf("the engine is another build (%s)", engineVersion))
+		}
+	}
+	var runnerParts []string
+	for _, r := range runners {
+		if r.Version == own {
+			continue
+		}
+		if r.Version == "" {
+			runnerParts = append(runnerParts, fmt.Sprintf("runner %s doesn't report its version", r.Name))
+		} else {
+			runnerParts = append(runnerParts, fmt.Sprintf("runner %s is another build (%s)", r.Name, r.Version))
+		}
+	}
+	if len(runnerParts) == 0 {
+		if len(parts) == 0 {
+			return ""
+		}
+		return fmt.Sprintf("%s (this command is %s); to run this build's engine: `brigada stop --engine --drain`, then `brigada start`", parts[0], own)
+	}
+	all := append(parts, runnerParts...)
+	return fmt.Sprintf("this command is %s; %s; to run this build: `brigada stop --engine --drain`, then `brigada start` (for a runner started by hand: start your own runner instead of `brigada start`, then `brigada resume`)", own, strings.Join(all, "; "))
+}
+
 // StatusSections renders one status answer's running jobs, plans,
 // foreman report and "needs you" sections (§6.1, §6.2, §3, §10) as
 // plain text, after the pid/uptime and jobs lines: the `running:` lines
@@ -38,6 +90,9 @@ func StatusSections(st Status) string {
 		if a.QuotaScope != "" {
 			pool = "scope " + a.QuotaScope
 		}
+		if a.CoolingModel != "" {
+			pool += ", model " + a.CoolingModel
+		}
 		lines = append(lines, fmt.Sprintf("cooling: %s/%s until %s (%s)", a.Harness, a.Model, a.Until, pool))
 	}
 	for _, sl := range st.Slots {
@@ -55,11 +110,7 @@ func StatusSections(st Status) string {
 		lines = append(lines, line)
 	}
 	for _, h := range st.Held {
-		what := fmt.Sprintf("job #%d", h.ID)
-		if h.TaskID != 0 {
-			what = fmt.Sprintf("task #%d", h.TaskID)
-		}
-		lines = append(lines, fmt.Sprintf("held: %s %s: %s", what, h.Kind, HeldWait(h)))
+		lines = append(lines, heldLine(h))
 	}
 	for _, p := range st.Pauses {
 		lines = append(lines, PauseLine(p))
@@ -79,7 +130,7 @@ func StatusSections(st Status) string {
 			if state == "reviewing" || state == "needs_foreman" {
 				state = fmt.Sprintf("%s (round %d)", state, p.ReviewRound)
 			}
-			lines = append(lines, fmt.Sprintf("#%d %s %s", p.ID, state, p.Title))
+			lines = append(lines, fmt.Sprintf("#%d %s %s", p.ID, state, p.Title)+heldPlanVersion(p))
 			// The review's latest verdict and findings, so the foreman
 			// reads what the reviewer said through the status tool. The
 			// findings are the event's whole text; the line cuts at its
@@ -115,6 +166,14 @@ func StatusSections(st Status) string {
 				}
 				if len(t.WaitingOn) > 0 {
 					line += " (waiting on " + strings.Join(t.WaitingOn, ", ") + ")"
+				}
+				// A park's link (§6.1): the task the parked one waits for,
+				// and how it ended once its wait_over is appended.
+				switch {
+				case t.WaitsOn != 0 && t.WaitOver != nil:
+					line += fmt.Sprintf(" (waited for task %d, which %s)", t.WaitsOn, history.EndedWords(t.WaitOver.Ended))
+				case t.WaitsOn != 0:
+					line += " (" + engine.WaitingText(t.WaitsOn) + ")"
 				}
 				if t.Continues != "" {
 					line += " (continues " + t.Continues + ")"
@@ -197,6 +256,10 @@ func StatusSections(st Status) string {
 	for _, o := range st.RetroOffers {
 		lines = append(lines, RetroOfferLines(o)...)
 	}
+	// The live releases (§7.1); nothing when there is none.
+	for _, r := range st.Releases {
+		lines = append(lines, engine.ReleaseLine(r))
+	}
 	if st.Report == nil {
 		lines = append(lines, "foreman report: none")
 	} else {
@@ -219,13 +282,17 @@ func StatusSections(st Status) string {
 		lines = append(lines, "needs you:")
 		for _, n := range st.NeedsYou {
 			line := fmt.Sprintf("%s #%d %s", n.Kind, n.ID, n.State)
-			if n.Kind == "project" {
+			if n.Kind == "project" || n.Kind == "release" {
 				lines = append(lines, n.Reason)
 				continue
 			}
 			if n.Kind == "agent" {
 				line = fmt.Sprintf("agent %s %s", n.Title, n.State) // named as `brigada agent reset` takes it
 			}
+			if n.Kind == "engine" {
+				line = "engine " + n.State // its ID is the pause's, no task or plan number
+			}
+			line += needsYouVersion(n)
 			if n.Reason != "" {
 				line += ": " + n.Reason
 			}
@@ -329,11 +396,22 @@ func BehindRetro(commit string) string {
 	return "behind retro " + shortVersion(commit)
 }
 
+// heldLine words one held job entry, "held: job #N work: waiting for a
+// runner slot": the job or task, its kind, and why it waits (HeldWait).
+func heldLine(h engine.HeldJob) string {
+	what := fmt.Sprintf("job #%d", h.ID)
+	if h.TaskID != 0 {
+		what = fmt.Sprintf("task #%d", h.TaskID)
+	}
+	return fmt.Sprintf("held: %s %s: %s", what, h.Kind, HeldWait(h))
+}
+
 // HeldWait words why one held job waits (§8.1): a runner slot, a free
 // slot on a named layer, its agent's quota — the agent and when its
 // cooling ends — an unnamed agent's cooling, or a foreman turn no
 // runner offers the agent for (no_pair), or a retro's job no runner
-// advertising retro is registered for (no_retro). StatusSections renders it
+// advertising retro is registered for (no_retro), or a turn whose agents
+// are all broken (broken). StatusSections renders it
 // after `held: <what> <kind>: ` per held entry, and top's plans tree
 // reuses it, so the two read the same words.
 func HeldWait(h engine.HeldJob) string {
@@ -345,6 +423,8 @@ func HeldWait(h engine.HeldJob) string {
 		wait += " on plan #" + h.Key
 	case h.Layer == "no_pair":
 		wait = "foreman turn waiting: no runner offers " + h.Agent
+	case h.Layer == "broken":
+		wait = brokenWait(h)
 	case h.Layer == "no_retro":
 		wait = "retro waiting: no runner advertises retro"
 	case h.Layer == "runner":
@@ -355,6 +435,41 @@ func HeldWait(h engine.HeldJob) string {
 		wait = "waiting: agent cooling"
 	}
 	return wait
+}
+
+// brokenWait words a turn's wait for a broken agent: the pair and what is
+// wrong first, so they survive top's cut, then what ends the wait.
+func brokenWait(h engine.HeldJob) string {
+	next := "when its runner next polls"
+	if h.Until != "" {
+		next = "next at " + h.Until
+	}
+	if h.LastSeen != "" {
+		switch h.Broken {
+		case "", "stale":
+			runner := "the runner"
+			if h.Runner != 0 {
+				runner = fmt.Sprintf("runner %d", h.Runner)
+			}
+			return fmt.Sprintf("waiting: %s of %s is away (last seen %s); the turn runs when the runner is back", runner, h.Agent, h.LastSeen)
+		case "failures":
+			return fmt.Sprintf("waiting: %s is broken by repeated failures, and its runner is away (last seen %s); brigada tries it again by itself, %s", h.Agent, h.LastSeen, next)
+		}
+	}
+	text, ok := map[string]string{
+		"auth":     "PAIR is broken, its login is refused; log in again, then `brigada agents reset PAIR`",
+		"model":    "PAIR is broken, its model is rejected; fix it, then `brigada agents reset PAIR`",
+		"setting":  "PAIR is broken, a setting is refused; fix it, then `brigada agents reset PAIR`",
+		"harness":  "PAIR is broken, brigada refuses this harness; once brigada isolates it, `brigada agents reset PAIR`",
+		"too_old":  "PAIR is broken, Claude Code is too old; update it, then `brigada agents reset PAIR`",
+		"failures": "PAIR is broken by repeated failures; brigada tries it again by itself, " + next,
+		"stale":    "the runner of PAIR is away; the turn runs when the runner is back",
+		"":         "PAIR was broken and is back; the turn is released shortly",
+	}[h.Broken]
+	if !ok || h.Agent == "" {
+		text = "every agent that could take the turn is broken"
+	}
+	return "waiting: " + strings.ReplaceAll(text, "PAIR", h.Agent)
 }
 
 // PauseScope names a pause's scope (§8.3): "engine", or the project —
@@ -380,6 +495,9 @@ func PauseLine(p engine.LivePause) string {
 	line := fmt.Sprintf("paused: %s since %s", PauseScope(p), p.StartedAt)
 	if p.Origin == engine.PauseOriginDrain {
 		line += " (drain)"
+		if p.Abandoned {
+			line = strings.TrimSuffix(line, ")") + ", abandoned)"
+		}
 	}
 	if len(p.Draining) == 0 {
 		line += "; drained"
@@ -563,10 +681,11 @@ func latestDonePlan(plans []engine.StatusPlan) *engine.StatusPlan {
 // summary of one plan: its line, its task counts by state, the blockers
 // — tasks and the plan itself parked for a person or the foreman, held
 // jobs, waiting retries and land gates — the land head, the spend, the
-// jobs running and the newest transitions of its timeline. The global
-// job totals, other plans, skill inventories and instruction digests
-// are not in a plan-scoped status and never render here. The client's
-// `status --plan` and the MCP status tool's plan argument share it.
+// remaining shape, the jobs running and the newest transitions of its
+// timeline. The global job totals, other plans, skill inventories and
+// instruction digests are not in a plan-scoped status and never render
+// here. The client's `status --plan` and the MCP status tool's plan
+// argument share it.
 func PlanStatusSections(st Status, now time.Time) string {
 	if len(st.Plans) == 0 {
 		return "plan: none"
@@ -576,7 +695,7 @@ func PlanStatusSections(st Status, now time.Time) string {
 	if state == "reviewing" || state == "needs_foreman" {
 		state = fmt.Sprintf("%s (round %d)", state, p.ReviewRound)
 	}
-	lines := []string{fmt.Sprintf("plan #%d %s %s", p.ID, state, p.Title)}
+	lines := []string{fmt.Sprintf("plan #%d %s %s", p.ID, state, p.Title) + heldPlanVersion(p)}
 
 	counts := map[string]int{}
 	for _, t := range p.Tasks {
@@ -598,18 +717,14 @@ func PlanStatusSections(st Status, now time.Time) string {
 
 	var blockers []string
 	for _, n := range append(append([]engine.NeedsYouItem{}, st.NeedsYou...), st.ForemanHolds...) {
-		line := fmt.Sprintf("%s #%d %s", n.Kind, n.ID, n.State)
+		line := fmt.Sprintf("%s #%d %s", n.Kind, n.ID, n.State) + needsYouVersion(n)
 		if n.Reason != "" {
 			line += ": " + n.Reason
 		}
 		blockers = append(blockers, line)
 	}
 	for _, h := range st.Held {
-		what := fmt.Sprintf("job #%d", h.ID)
-		if h.TaskID != 0 {
-			what = fmt.Sprintf("task #%d", h.TaskID)
-		}
-		blockers = append(blockers, fmt.Sprintf("held: %s %s: %s", what, h.Kind, HeldWait(h)))
+		blockers = append(blockers, heldLine(h))
 	}
 	for _, r := range st.Retries {
 		blockers = append(blockers, "waiting: "+RetryLine(r, now))
@@ -635,6 +750,10 @@ func PlanStatusSections(st Status, now time.Time) string {
 		}
 		lines = append(lines, "land head: "+head)
 		lines = append(lines, fmt.Sprintf("spend: %d tokens, $%.2f", sc.Tokens, sc.CostUSD))
+		// The remaining shape (§6.2 "Plan shape"), labelled as that scope
+		// alone: the tasks not done, cancelled or retired, never the kept
+		// set an envelope compares.
+		lines = append(lines, "remaining shape (tasks not done, cancelled or retired):", engine.PlanShapeLine(sc.Shape))
 	}
 	lines = append(lines, runningLines(st.Running, now)...)
 	if sc := st.PlanScope; sc != nil && len(sc.Recent) > 0 {
@@ -647,6 +766,31 @@ func PlanStatusSections(st Status, now time.Time) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// heldPlanVersion is ", version N" for a plan line whose plan has held
+// tasks, the version a release names; "" for every other plan.
+func heldPlanVersion(p engine.StatusPlan) string {
+	if !p.HasHeldTasks {
+		return ""
+	}
+	return versionSuffix(p.Version)
+}
+
+// needsYouVersion is ", version N" for a plan's needs-you line. It goes
+// before the reason, which keeps its own cut.
+func needsYouVersion(n engine.NeedsYouItem) string {
+	if n.Kind != "plan" {
+		return ""
+	}
+	return versionSuffix(n.Version)
+}
+
+func versionSuffix(version int64) string {
+	if version == 0 {
+		return ""
+	}
+	return fmt.Sprintf(", version %d", version)
 }
 
 // noteGist is a pending note on one status line (§6.2): its words on a

@@ -162,15 +162,16 @@ type conflictMerge struct {
 }
 
 // mergeSinceReviewTx finds the conflict round merged into the task's
-// branch after the review job reviewID (§7.1): the newest done fix job of
-// round conflict_rounds above it whose result names a merged head. A
-// since-diff from that review's head would carry the target's own
+// branch after the review job reviewID (§7.1): the newest done conflict fix
+// job above it whose result names a merged head. A no-round size retry still
+// names its conflict_ref, so it remains visible here without spending another
+// round. A since-diff from that review's head would carry the target's own
 // changes, so the re-review judges against the merged head instead. Nil
 // when no conflict round ran since the review.
 func mergeSinceReviewTx(tx *sql.Tx, taskID, reviewID int64) (*conflictMerge, error) {
 	var head, result string
 	err := tx.QueryRow(`SELECT merged_head, COALESCE(result, '') FROM jobs
-		WHERE task_id = ? AND kind = 'fix' AND round = ? AND status = ? AND id > ?
+		WHERE task_id = ? AND kind = 'fix' AND (round = ? OR COALESCE(conflict_ref, '') <> '') AND status = ? AND id > ?
 			AND COALESCE(merged_head, '') <> ''
 		ORDER BY id DESC LIMIT 1`, taskID, roundConflict, statusDone, reviewID).Scan(&head, &result)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -253,12 +254,17 @@ func (e *Engine) resumedReviewTx(tx *sql.Tx, job *jobRow, excludeFamily string, 
 // reReviewPrompt composes the re-review's prompt from the fix round's
 // result: its summary, and the check the runner ran on the round. After a
 // conflict round it is the merged-head case (§7.1): the whole change
-// against the merged head, naming it and the merge's unmerged paths.
-func reReviewPrompt(wr workerResultFields, checkJSON, base, branch string, rr *resumedReview) string {
+// against the merged head, naming it and the merge's unmerged paths. The
+// task's given notes ride it from the reviewer guidance (§6.2) — the
+// re-review template carries no role text or skill, so only the notes are
+// taken from it — a plain note that already stands as the round's worker
+// feedback left out so the returning reviewer does not read it twice.
+func reReviewPrompt(wr workerResultFields, checkJSON, base, branch string, rr *resumedReview, guidance []prompt.Option, feedback string) string {
+	opts := append(append([]prompt.Option{}, guidance...), prompt.WithReviewFeedback(feedback))
 	if rr.merge != nil {
-		return prompt.ComposeMergedReReviewPrompt(wr.Summary, checkJSON, base, branch, rr.merge.head, rr.merge.unmerged)
+		return prompt.ComposeMergedReReviewPrompt(wr.Summary, checkJSON, base, branch, rr.merge.head, rr.merge.unmerged, opts...)
 	}
-	return prompt.ComposeReReviewPrompt(wr.Summary, checkJSON, base, branch, rr.since)
+	return prompt.ComposeReReviewPrompt(wr.Summary, checkJSON, base, branch, rr.since, opts...)
 }
 
 // freshReviewPromptTx is the prompt of a fresh review of the task as it

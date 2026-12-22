@@ -10,12 +10,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/engine"
+	"github.com/Blackfire-AI/brigada/internal/landing"
 	"github.com/Blackfire-AI/brigada/internal/projecturl"
 	"github.com/Blackfire-AI/brigada/internal/prompt"
 )
@@ -218,8 +221,12 @@ func prepareWorkspace(ctx context.Context, cfg *Config, grant *api.JobGrant) (*w
 	// a branch that does not exist yet is created, and one that exists is
 	// refused rather than overwritten. A work job whose remote branch tip its
 	// own task run pushed from an earlier lease (its Brigada-Run trailer)
-	// starts there instead.
+	// starts there instead. An answer starting from a salvage branch still
+	// leases against the task branch's head, not the salvage's.
 	leaseFromStart := false
+	answerSeed := false
+	seedLeaseSHA := ""
+	editState := prompt.WorkerEditsUnknown
 	if isFixJob(grant) && grant.Branch != "" {
 		// The round continues the task's branch (§3): the worktree
 		// starts at the branch's head as the remote holds it, fetched by
@@ -231,11 +238,55 @@ func prepareWorkspace(ctx context.Context, cfg *Config, grant *api.JobGrant) (*w
 		// all fails the job instead: reading that as absence would
 		// silently rebuild the round from the base and throw away the
 		// work it was sent to continue.
-		if _, holds, err := w.remoteBranch(ctx, grant.Branch); err != nil {
+		taskSHA, taskExists, err := w.remoteBranch(ctx, grant.Branch)
+		if err != nil {
 			return nil, err
-		} else if holds {
-			if err := w.fetchBranch(ctx, grant.Branch); err != nil {
+		}
+		taskFetched := false
+		if grant.IsAnswer && grant.SeedBranch != "" {
+			// An answer carries on the asking run's salvage. It may do so
+			// only while that history contains the task branch's current
+			// head: otherwise the branch moved after the question, and the
+			// ordinary fix-round start keeps the newer work instead.
+			if _, holds, err := w.remoteBranch(ctx, grant.SeedBranch); err != nil {
 				return nil, err
+			} else if !holds {
+				editState = prompt.WorkerEditsMissing
+			} else {
+				if err := w.fetchBranch(ctx, grant.SeedBranch); err != nil {
+					return nil, err
+				}
+				answerSeed = true
+				seedLeaseSHA = taskSHA
+				editState = prompt.WorkerEditsPresent
+				if grant.AnswerMergeAborted {
+					editState = prompt.WorkerEditsMergeAborted
+				}
+				if taskExists {
+					if err := w.fetchBranch(ctx, grant.Branch); err != nil {
+						return nil, err
+					}
+					taskFetched = true
+					if out, err := w.git(ctx, "--git-dir", w.mirror, "merge-base", "--is-ancestor", taskSHA, grant.SeedBranch); err != nil {
+						var exit *exec.ExitError
+						if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+							return nil, fmt.Errorf("check the answer's salvage contains the task branch: %w", trimCmdError(out, err))
+						}
+						answerSeed = false
+						editState = prompt.WorkerEditsMoved
+					}
+				}
+				if answerSeed {
+					start = grant.SeedBranch
+					leaseFromStart = true
+				}
+			}
+		}
+		if !answerSeed && taskExists {
+			if !taskFetched {
+				if err := w.fetchBranch(ctx, grant.Branch); err != nil {
+					return nil, err
+				}
 			}
 			start = grant.Branch
 			leaseFromStart = true
@@ -303,6 +354,9 @@ func prepareWorkspace(ctx context.Context, cfg *Config, grant *api.JobGrant) (*w
 	}
 	if leaseFromStart {
 		w.leaseSHA = w.base // the head the worktree really started from
+		if answerSeed {
+			w.leaseSHA = seedLeaseSHA // the task branch's head, empty when never pushed
+		}
 	}
 	// A conflict round (§7.1) merges the published ref its landing
 	// conflicted on into the worktree before the worker starts, leaving
@@ -313,12 +367,23 @@ func prepareWorkspace(ctx context.Context, cfg *Config, grant *api.JobGrant) (*w
 			w.discardLocked(ctx)
 			return nil, err
 		}
+		// An answer job runs its worker even on a clean merge, so it is
+		// told what the merge actually left — in progress, or committed.
+		if grant.IsAnswer {
+			grant.Prompt = prompt.WithAnswerConflictMerge(grant.Prompt, grant.ConflictRef, w.conflictClean)
+		}
 	}
 	named := baseRef
 	if (grant.SeedBranch != "" && start == grant.SeedBranch) || w.ownStart {
 		named = start // the seeded or own-head attempt is told the branch it carries on
 	}
-	grant.Prompt = prompt.WithWorkerBase(grant.Prompt, named, w.base)
+	// Absolute, as the worker is told it: the CLI is started in w.dir.
+	dir, err := filepath.Abs(w.dir)
+	if err != nil {
+		w.discardLocked(ctx)
+		return nil, fmt.Errorf("resolve the worktree path %s: %w", w.dir, err)
+	}
+	grant.Prompt = prompt.WithWorkerBase(grant.Prompt, named, w.base, dir, editState)
 	return w, nil
 }
 
@@ -332,6 +397,11 @@ func prepareWorkspace(ctx context.Context, cfg *Config, grant *api.JobGrant) (*w
 // HEAD), the branch the land job creates the target from, and the
 // fallback is logged. A remote that cannot be asked at all fails the job
 // as an infrastructure error instead of reading as absence.
+//
+// A standalone review whose base is a land target off the default branch
+// (strictReviewBase) never falls back: a remote that does not hold the
+// target fails the job with missingLandTargetError, for a review against
+// another base would read other commits as the branch's own.
 //
 // A base may also be a target's waiting ref (refs/brigada/land/<target>,
 // §6.1): the task was restarted onto a dependency whose landing waits at
@@ -360,24 +430,34 @@ func (w *workspace) materializeWithBase(ctx context.Context, cfg *Config, grant 
 			base = target
 		}
 	}
+	strict := strictReviewBase(grant)
 	fetchBase := base
 	if waitRef != "" {
 		fetchBase = waitRef
-	} else if brigadaRef(base) != "" {
+	} else if strict || brigadaRef(base) != "" {
+		// The remote is asked, never the mirror: it may hold a stale ref,
+		// for its fetch neither updates nor prunes a brigada/ branch.
 		if _, holds, err := w.remoteBranch(ctx, base); err != nil {
 			return "", &infraError{err}
 		} else if !holds {
+			if strict {
+				return "", &missingLandTargetError{repoURL: w.repoURL, branch: base}
+			}
 			fetchBase = "" // nothing to fetch by name; judged below
 		}
 	}
-	if err := w.materializeMirror(ctx, fetchBase); err != nil {
+	if err := w.materializeMirror(ctx, cfg, grant.JobID, fetchBase); err != nil {
 		return "", err
 	}
 	if waitRef != "" {
 		return waitRef, nil
 	}
-	if w.refExists(ctx, "refs/heads/"+base) || (brigadaRef(base) == "" && w.refExists(ctx, base)) {
+	// A strict base is that branch alone: not a tag of the same name.
+	if w.refExists(ctx, "refs/heads/"+base) || (!strict && brigadaRef(base) == "" && w.refExists(ctx, base)) {
 		return base, nil
+	}
+	if strict { // removed from the remote since it was asked above
+		return "", &missingLandTargetError{repoURL: w.repoURL, branch: base}
 	}
 	out, err := w.git(ctx, "--git-dir", w.mirror, "symbolic-ref", "--short", "HEAD")
 	def := strings.TrimSpace(string(out))
@@ -390,6 +470,49 @@ func (w *workspace) materializeWithBase(ctx context.Context, cfg *Config, grant 
 			"job_id", grant.JobID, "task_id", grant.TaskID, "base_ref", base, "default_branch", def)
 	}
 	return def, nil
+}
+
+// strictReviewBase reports whether the job's diff base must be the very
+// branch the grant names: a standalone review (§7) whose grant carries a
+// land target off the project's default branch.
+func strictReviewBase(grant *api.JobGrant) bool {
+	return engine.Kind(grant.Kind) == engine.KindReview && grant.TaskID == 0 &&
+		grant.DefaultBranch != "" && grant.BaseRef != grant.DefaultBranch
+}
+
+// missingLandTargetError is the report of a standalone review whose land
+// target the remote answered cleanly that it does not hold.
+type missingLandTargetError struct {
+	repoURL string
+	branch  string
+}
+
+// Error stays under 500 bytes, where the engine cuts an event's reason:
+// a long branch name or repository URL is shortened in the middle, so
+// the advice at the end survives.
+func (e *missingLandTargetError) Error() string {
+	return fmt.Sprintf("the project's land target \"%s\" is not on %s, and a review uses no other base: "+
+		"create that branch there, or change or clear `land_target` (`brigada project set land_target=` clears it), "+
+		"then run `brigada review` again",
+		elideMiddle(e.branch, 100), elideMiddle(engine.RedactRepoURL(e.repoURL), 150))
+}
+
+// elideMiddle shortens s to at most max bytes, keeping both ends around
+// an ellipsis and cutting no rune in two. max is at least the ellipsis.
+func elideMiddle(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	const gap = "..."
+	head := (max - len(gap)) / 2
+	tail := len(s) - (max - len(gap) - head)
+	for head > 0 && !utf8.RuneStart(s[head]) {
+		head--
+	}
+	for tail < len(s) && !utf8.RuneStart(s[tail]) {
+		tail++
+	}
+	return s[:head] + gap + s[tail:]
 }
 
 // landWaitPrefix starts every target's waiting ref (see landWaitRef).
@@ -452,7 +575,21 @@ func (w *workspace) mergeConflictRef(ctx context.Context, cfg *Config, grant *ap
 	}
 	head := strings.TrimSpace(string(out))
 	w.conflictHead = head
-	if out, err := w.git(ctx, "-C", w.dir, "merge", "--no-commit", "--no-ff", head); err != nil {
+	// A branch that continues a landed task's branch merges from that
+	// task's recorded tip (§7.1), the base its landing diffs from, so a
+	// conflict shows the task's own lines alone and never the landed
+	// task's changes, which the conflict ref holds as a squash.
+	base, err := w.recordedMergeBase(ctx, "HEAD", head)
+	if err != nil {
+		return err
+	}
+	merge := func() ([]byte, error) {
+		return w.git(ctx, "-C", w.dir, "merge", "--no-commit", "--no-ff", head)
+	}
+	if base != "" {
+		merge = func() ([]byte, error) { return w.mergeFromBase(ctx, base, head, grant.ConflictRef) }
+	}
+	if out, err := merge(); err != nil {
 		unmerged, uerr := w.unmergedPaths(ctx)
 		if uerr != nil {
 			return uerr
@@ -481,6 +618,75 @@ func (w *workspace) mergeConflictRef(ctx context.Context, cfg *Config, grant *ap
 	}
 	w.conflictClean = true
 	return nil
+}
+
+// recordedMergeBase is the merge base a conflict round merges theirs
+// into ours from (§7.1): the recorded tip landing.LandedTip finds for
+// ours on theirs' history, when it sits past the merge-base git would
+// pick — the same base the landing's diff starts from. "" leaves git's
+// own merge-base.
+func (w *workspace) recordedMergeBase(ctx context.Context, ours, theirs string) (string, error) {
+	tip, err := landing.LandedTip(ctx, w.dir, theirs, ours)
+	if err != nil {
+		return "", fmt.Errorf("read the landed tips on %s: %w", theirs, err)
+	}
+	if tip == "" {
+		return "", nil
+	}
+	out, err := w.git(ctx, "-C", w.dir, "merge-base", ours, theirs)
+	if err != nil {
+		return tip, nil // no common history: the tip is the only base
+	}
+	mb := strings.TrimSpace(string(out))
+	if mb == tip {
+		return "", nil
+	}
+	if _, err := w.git(ctx, "-C", w.dir, "merge-base", "--is-ancestor", mb, tip); err != nil {
+		return "", nil // git's own merge-base already sits past the tip
+	}
+	return tip, nil
+}
+
+// mergeFromBase merges head into the worktree's branch, no commit, with
+// base as the merge base (§7.1), leaving the worktree, the index and the
+// merge state as `git merge --no-commit --no-ff` leaves them: git's
+// merge-recursive merges with the base given, honouring the committed
+// .gitattributes, and MERGE_HEAD, MERGE_MODE and MERGE_MSG are written
+// so the merge is in progress for the worker to resolve and the runner
+// to commit as the two-parent merge. A merge that failed with no path
+// left unmerged writes no merge state; its error is git's own.
+func (w *workspace) mergeFromBase(ctx context.Context, base, head, ref string) ([]byte, error) {
+	if out, err := w.git(ctx, "-C", w.dir, "update-ref", "ORIG_HEAD", "HEAD"); err != nil {
+		return out, err
+	}
+	out, mergeErr := w.git(ctx, "-C", w.dir, "merge-recursive", base, "--", "HEAD", head)
+	unmerged, err := w.unmergedPaths(ctx)
+	if mergeErr != nil && (err != nil || len(unmerged) == 0) {
+		return out, mergeErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	// The paths this merge left unmerged are recorded now, before the
+	// worker stages any, for the commit's marker check (mergeConflictPaths).
+	if err := w.recordMergeConflicts(ctx, head, unmerged); err != nil {
+		return nil, err
+	}
+	state := map[string]string{
+		"MERGE_HEAD": head + "\n",
+		"MERGE_MODE": "no-ff",
+		"MERGE_MSG":  fmt.Sprintf("Merge %s into %s\n", ref, w.branch),
+	}
+	for _, name := range []string{"MERGE_MSG", "MERGE_MODE", "MERGE_HEAD"} {
+		p, err := w.git(ctx, "-C", w.dir, "rev-parse", "--path-format=absolute", "--git-path", name)
+		if err != nil {
+			return p, fmt.Errorf("locate %s: %w", name, trimCmdError(p, err))
+		}
+		if err := os.WriteFile(strings.TrimSpace(string(p)), []byte(state[name]), 0o644); err != nil {
+			return nil, fmt.Errorf("write %s: %w", name, err)
+		}
+	}
+	return out, mergeErr
 }
 
 // remoteRefHeld reports whether the remote holds exactly ref: false when
@@ -589,8 +795,10 @@ func (e *infraError) Unwrap() error { return e.err }
 // lives in the runners' own brigada/ namespace, or is a target's waiting
 // ref (refs/brigada/land/...), which no general fetch brings: that one is
 // fetched forced into the same name on a fresh clone as well as an
-// existing mirror, and the caller has checked the remote holds it.
-func (w *workspace) materializeMirror(ctx context.Context, baseRef string) error {
+// existing mirror, and the caller has checked the remote holds it. It
+// ends by deleting the mirror's refs/remotes/ (dropRemoteRefs). The
+// caller holds the mirror's lock.
+func (w *workspace) materializeMirror(ctx context.Context, cfg *Config, jobID int64, baseRef string) error {
 	if _, err := os.Stat(w.mirror); err == nil {
 		// The fetch takes every branch but the runners' own result
 		// branches: those sit in this mirror checked out by live
@@ -631,6 +839,7 @@ func (w *workspace) materializeMirror(ctx context.Context, baseRef string) error
 			return &infraError{fmt.Errorf("fetch the ref %s from %s: %w", baseRef, redactURL(w.repoURL), trimCmdError(out, err))}
 		}
 	}
+	w.dropRemoteRefs(ctx, cfg, jobID)
 	// A fallback identity and no signing, so a fresh worktree can commit
 	// whatever the host's global git config says; a signed-in CLI sets
 	// its own identity per commit. Mirror mode is unset because it
@@ -655,6 +864,53 @@ func (w *workspace) materializeMirror(ctx context.Context, baseRef string) error
 		}
 	}
 	return nil
+}
+
+// dropRemoteRefs deletes every ref under refs/remotes/ of the shared
+// mirror. The runner keeps none of them current, so one that a worktree's
+// fetch with an explicit refspec left there would answer origin/<branch>
+// with an old commit in every worktree of the repository (§5.1). A
+// symbolic ref is deleted itself, never what it points to, and before the
+// direct refs. A failure is logged and never fails the job.
+func (w *workspace) dropRemoteRefs(ctx context.Context, cfg *Config, jobID int64) {
+	warn := func(msg, ref string, out []byte, err error) {
+		if cfg != nil && cfg.Log != nil {
+			cfg.Log.WarnContext(ctx, msg, "job_id", jobID, "ref", ref, "err", trimCmdError(out, err))
+		}
+	}
+	var symbolic, direct []string
+	// The listing can leave out a symbolic ref whose target is gone, so
+	// origin/HEAD is asked for by name.
+	const originHead = "refs/remotes/origin/HEAD"
+	if _, err := w.git(ctx, "--git-dir", w.mirror, "symbolic-ref", "--quiet", originHead); err == nil {
+		symbolic = append(symbolic, originHead)
+	}
+	out, err := w.git(ctx, "--git-dir", w.mirror, "for-each-ref", "--format=%(refname) %(symref)", "refs/remotes/")
+	if err != nil {
+		warn("list the mirror's remote-tracking refs", "refs/remotes/", out, err)
+	} else {
+		for _, line := range strings.Split(string(out), "\n") {
+			// The output carries git's warnings too.
+			f := strings.Fields(line)
+			switch {
+			case len(f) == 0 || !strings.HasPrefix(f[0], "refs/remotes/"):
+			case len(f) == 1:
+				direct = append(direct, f[0])
+			case !slices.Contains(symbolic, f[0]):
+				symbolic = append(symbolic, f[0])
+			}
+		}
+	}
+	for _, ref := range symbolic {
+		if out, err := w.git(ctx, "--git-dir", w.mirror, "symbolic-ref", "--delete", ref); err != nil {
+			warn("delete a remote-tracking ref of the mirror", ref, out, err)
+		}
+	}
+	for _, ref := range direct {
+		if out, err := w.git(ctx, "--git-dir", w.mirror, "update-ref", "--no-deref", "-d", ref); err != nil {
+			warn("delete a remote-tracking ref of the mirror", ref, out, err)
+		}
+	}
 }
 
 // fallbackIdentity is the git identity the runner commits under where no
@@ -795,9 +1051,10 @@ func (w *workspace) discardLocked(ctx context.Context) {
 
 // worktreeDir names the job's worktree path (§5.1). A task job's path
 // is the task's, its role's and its session generation's: a harness
-// session belongs to the directory it started in — opencode resumes
-// only there, while Claude Code tolerates the move — so the jobs that
-// share a session run at one directory: a work job and the fix rounds
+// session belongs to the directory it started in — some CLIs work only
+// there when resumed, while Claude Code tolerates the move, which is why
+// it alone continues another task's session (§6.1) — so the jobs of a
+// task that share a session run at one directory: a work job and the fix rounds
 // that resume it, a review and the re-review that resumes it. The
 // generation is the attempt the engine counts in the task's restarts,
 // so a restart's fresh session never reuses the directory of the one it
@@ -880,7 +1137,7 @@ func leaseRejected(out []byte) bool {
 // from an earlier lease or job — the run's own push — is leased on
 // rather than refused (issue #307); a later lease's head is refused.
 func (w *workspace) ensurePushed(ctx context.Context) error {
-	if err := w.commitLeftovers(ctx, false); err != nil {
+	if _, err := w.commitLeftovers(ctx, false); err != nil {
 		return err
 	}
 	if err := w.stampRun(ctx); err != nil {
@@ -1026,51 +1283,53 @@ func (w *workspace) guardBranch(ctx context.Context, noWorkerCommits bool) error
 	return nil
 }
 
-// salvage saves a failed worker's work on a separate branch, leaving
-// the task's remote branch alone. A clean checkout with no commits
-// beyond the task's remote (or its base, if never pushed) saves nothing.
-func (w *workspace) salvage(ctx context.Context, branch string) (bool, error) {
-	if err := w.commitLeftovers(ctx, true); err != nil {
-		return false, err
+// salvage saves a failed or questioning worker's work on a separate
+// branch, leaving the task's remote branch alone. A clean checkout still at
+// its start saves nothing; nor does one whose work the task's remote already
+// holds. aborted says an unfinished merge was aborted before the other edits
+// were committed.
+func (w *workspace) salvage(ctx context.Context, branch string) (saved, aborted bool, err error) {
+	aborted, err = w.commitLeftovers(ctx, true)
+	if err != nil {
+		return false, aborted, err
 	}
 	head, err := w.worktreeHead(ctx)
 	if err != nil {
-		return false, err
+		return false, aborted, err
+	}
+	if head == w.base {
+		return false, aborted, nil
 	}
 	remote, exists, err := w.remoteBranch(ctx, w.branch)
 	if err != nil {
-		return false, err
+		return false, aborted, err
 	}
-	if !exists {
-		if head == w.base {
-			return false, nil
-		}
-	} else {
+	if exists {
 		if head == remote {
-			return false, nil
+			return false, aborted, nil
 		}
 		// The remote may have advanced since this checkout was built.
 		// Fetch its commit without moving any branch in the shared mirror.
 		if out, err := w.git(ctx, "-C", w.dir, "fetch", "--no-tags", "--no-write-fetch-head", w.repoURL, remote); err != nil {
-			return false, fmt.Errorf("fetch the task branch for salvage: %w", trimCmdError(out, err))
+			return false, aborted, fmt.Errorf("fetch the task branch for salvage: %w", trimCmdError(out, err))
 		}
 		out, err := w.git(ctx, "-C", w.dir, "rev-list", "--max-count=1", "HEAD", "--not", remote)
 		if err != nil {
-			return false, fmt.Errorf("read the worker's unpushed commits: %w", trimCmdError(out, err))
+			return false, aborted, fmt.Errorf("read the worker's unpushed commits: %w", trimCmdError(out, err))
 		}
 		if strings.TrimSpace(string(out)) == "" {
-			return false, nil
+			return false, aborted, nil
 		}
 	}
 	if out, err := w.git(ctx, "-C", w.dir, "push", w.repoURL, "HEAD:refs/heads/"+branch); err != nil {
-		return false, fmt.Errorf("push %s to %s: %w", branch, redactURL(w.repoURL), trimCmdError(out, err))
+		return false, aborted, fmt.Errorf("push %s to %s: %w", branch, redactURL(w.repoURL), trimCmdError(out, err))
 	}
 	if remote, exists, err := w.remoteBranch(ctx, branch); err != nil {
-		return false, err
+		return false, aborted, err
 	} else if !exists || remote != head {
-		return false, fmt.Errorf("salvage branch %s does not hold the worktree's commit after pushing it", branch)
+		return false, aborted, fmt.Errorf("salvage branch %s does not hold the worktree's commit after pushing it", branch)
 	}
-	return true, nil
+	return true, aborted, nil
 }
 
 // commitLeftovers commits whatever the worker left uncommitted, so a
@@ -1083,49 +1342,48 @@ func (w *workspace) salvage(ctx context.Context, branch string) (bool, error) {
 // naming the files, and nothing is committed; on the salvage path it is
 // aborted first, so the original failure is not masked, and the commit
 // records the abort.
-func (w *workspace) commitLeftovers(ctx context.Context, salvage bool) error {
-	aborted := false
+func (w *workspace) commitLeftovers(ctx context.Context, salvage bool) (aborted bool, err error) {
 	// Git's own unmerged index entries are checked whether or not a merge
 	// is in progress: a cherry-pick, stash pop, checkout -m or restore
 	// --merge conflict leaves them with no MERGE_HEAD, and git add -A
 	// would clear them and commit the markers.
 	merging, err := w.merging(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	unfinished, err := w.unfinishedMerge(ctx, merging)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if unfinished != "" {
 		if !salvage {
-			return fmt.Errorf("the worker left an unfinished merge (%s); resolve or abort it before the runner commits", unfinished)
+			return false, fmt.Errorf("the worker left an unfinished merge (%s); resolve or abort it before the runner commits", unfinished)
 		}
 		abort := []string{"-C", w.dir, "merge", "--abort"}
 		if !merging {
 			abort = []string{"-C", w.dir, "reset", "--merge"}
 		}
 		if out, err := w.git(ctx, abort...); err != nil {
-			return fmt.Errorf("abort the unfinished merge: %w", trimCmdError(out, err))
+			return false, fmt.Errorf("abort the unfinished merge: %w", trimCmdError(out, err))
 		}
 		aborted = true
 	}
 	out, err := w.git(ctx, "-C", w.dir, "status", "--porcelain")
 	if err != nil {
-		return fmt.Errorf("read the worktree's status: %w", trimCmdError(out, err))
+		return aborted, fmt.Errorf("read the worktree's status: %w", trimCmdError(out, err))
 	}
 	if strings.TrimSpace(string(out)) == "" {
-		return nil
+		return aborted, nil
 	}
 	if out, err := w.git(ctx, "-C", w.dir, "status", "--porcelain=v1", "-z", "--untracked-files=all"); err != nil {
-		return fmt.Errorf("read the worktree's status: %w", trimCmdError(out, err))
+		return aborted, fmt.Errorf("read the worktree's status: %w", trimCmdError(out, err))
 	} else if bad := suspectLeftovers(string(out)); len(bad) > 0 {
-		return fmt.Errorf("the worker left files that look like credentials or hidden configuration, "+
+		return aborted, fmt.Errorf("the worker left files that look like credentials or hidden configuration, "+
 			"which the runner will not commit and push: %s; remove them or add them to .gitignore",
 			listPaths(bad, maxListedPaths))
 	}
 	if out, err := w.git(ctx, "-C", w.dir, "add", "-A"); err != nil {
-		return fmt.Errorf("stage the worker's uncommitted changes: %w", trimCmdError(out, err))
+		return aborted, fmt.Errorf("stage the worker's uncommitted changes: %w", trimCmdError(out, err))
 	}
 	msg := "brigada runner: the worker's uncommitted changes"
 	if aborted {
@@ -1135,9 +1393,9 @@ func (w *workspace) commitLeftovers(ctx context.Context, salvage bool) error {
 		msg += "\n\n" + runTrailer + ": " + w.run.String() // the result's push carries it (§5.4)
 	}
 	if out, err := w.git(ctx, "-C", w.dir, "commit", "-m", msg); err != nil {
-		return fmt.Errorf("commit the worker's uncommitted changes: %w", trimCmdError(out, err))
+		return aborted, fmt.Errorf("commit the worker's uncommitted changes: %w", trimCmdError(out, err))
 	}
-	return nil
+	return aborted, nil
 }
 
 // merging reports whether a merge is in progress in the worktree: git
@@ -1207,14 +1465,72 @@ func (w *workspace) unmergedPaths(ctx context.Context) ([]string, error) {
 	return files, nil
 }
 
+// mergeConflictsFile is the file under the worktree's git dir, never in
+// the tree or a commit, where mergeFromBase records the paths its merge
+// left unmerged: the merged head, then each path, NUL-terminated.
+const mergeConflictsFile = "BRIGADA_MERGE_CONFLICTS"
+
+// recordMergeConflicts records the paths the merge of head left unmerged
+// (none for a clean merge) in mergeConflictsFile.
+func (w *workspace) recordMergeConflicts(ctx context.Context, head string, paths []string) error {
+	p, err := w.git(ctx, "-C", w.dir, "rev-parse", "--path-format=absolute", "--git-path", mergeConflictsFile)
+	if err != nil {
+		return fmt.Errorf("locate %s: %w", mergeConflictsFile, trimCmdError(p, err))
+	}
+	var b strings.Builder
+	for _, s := range append([]string{head}, paths...) {
+		b.WriteString(s)
+		b.WriteByte(0)
+	}
+	if err := os.WriteFile(strings.TrimSpace(string(p)), []byte(b.String()), 0o644); err != nil {
+		return fmt.Errorf("record the merge's conflicted paths: %w", err)
+	}
+	return nil
+}
+
+// recordedMergeConflicts reads the paths recordMergeConflicts recorded
+// for the merge of head; ok is false when no record names head.
+func (w *workspace) recordedMergeConflicts(ctx context.Context, head string) (paths []string, ok bool, err error) {
+	p, err := w.git(ctx, "-C", w.dir, "rev-parse", "--path-format=absolute", "--git-path", mergeConflictsFile)
+	if err != nil {
+		return nil, false, fmt.Errorf("locate %s: %w", mergeConflictsFile, trimCmdError(p, err))
+	}
+	data, err := os.ReadFile(strings.TrimSpace(string(p)))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	} else if err != nil {
+		return nil, false, fmt.Errorf("read the merge's recorded conflicted paths: %w", err)
+	}
+	fields := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
+	if fields[0] != head {
+		return nil, false, nil
+	}
+	for _, f := range fields[1:] {
+		if f != "" {
+			paths = append(paths, f)
+		}
+	}
+	return paths, true, nil
+}
+
 // mergeConflictPaths names the paths the merge in progress conflicted on
-// — the paths git held unmerged before the worker staged them — by
-// replaying the merge of HEAD and MERGE_HEAD in memory with
-// `git merge-tree --write-tree --name-only`, which touches neither the
-// index nor the tree. It exits 1 when the merge conflicts, listing the
-// paths after the result tree's line.
+// — the paths git held unmerged before the worker staged them. A merge
+// the round ran from a landed task's recorded tip (§7.1) recorded them
+// itself (recordMergeConflicts), and that record is read. Any other
+// merge is replayed, HEAD and MERGE_HEAD from git's own merge base, in
+// memory with `git merge-tree --write-tree --name-only`, which touches
+// neither the index nor the tree. It exits 1 when the merge conflicts,
+// listing the paths after the result tree's line.
 func (w *workspace) mergeConflictPaths(ctx context.Context) ([]string, error) {
-	out, err := w.git(ctx, "-C", w.dir, "merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", "MERGE_HEAD")
+	out, err := w.git(ctx, "-C", w.dir, "rev-parse", "--verify", "--quiet", "MERGE_HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("read the merge's head: %w", trimCmdError(out, err))
+	}
+	if paths, ok, err := w.recordedMergeConflicts(ctx, strings.TrimSpace(string(out))); err != nil || ok {
+		return paths, err
+	}
+	args := []string{"-C", w.dir, "merge-tree", "--write-tree", "--name-only", "--no-messages"}
+	out, err = w.git(ctx, append(args, "HEAD", "MERGE_HEAD")...)
 	if err != nil {
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) || exit.ExitCode() != 1 {

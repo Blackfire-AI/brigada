@@ -16,17 +16,18 @@ import (
 // ways forward. The foreman exact-pair and the land/sweep invariants hold
 // through the suite's existing placement, cap and sweep tests.
 
-// TestCoolingWaitIsBoundedAndVisible: a job whose only agent cools waits
-// visibly — the status names the agent and its reset — and past the
-// cooling bound the sweep parks it with a reason naming the agent, the
-// reset and the bound, instead of holding silently for the reset.
+// TestCoolingWaitIsBoundedAndVisible: a job whose only agent cools with a
+// reset inside the bound waits visibly — the status names the agent and
+// its reset — and when the agent keeps cooling again the sweep parks it
+// past the cooling bound with a reason naming the agent, the reset and
+// the bound, instead of holding silently.
 func TestCoolingWaitIsBoundedAndVisible(t *testing.T) {
 	e := newEnvCfg(t, func(c *Config) {
 		c.CoolingWait = 30 * time.Minute
 		c.RunnerStale = time.Hour // the runner stays seen: the cooling alone is at stake
 	})
 	codex := e.addAgent(e.runner1, "codex", "gpt-5", "work")
-	until := e.coolUntil(codex, 2*time.Hour)
+	until := e.coolUntil(codex, 25*time.Minute)
 	fix := e.pinnedFix(codex)
 
 	// The wait is visible before the bound: the cooling hold names the
@@ -43,7 +44,9 @@ func TestCoolingWaitIsBoundedAndVisible(t *testing.T) {
 		t.Fatalf("held = %+v, want codex/gpt-5 cooling until %s", info.Held, fmtTime(until))
 	}
 
-	// Past the bound, the sweep parks the job — never a silent hold.
+	// The agent cools again before the job leases. Past the bound, the
+	// sweep parks the job — never a silent hold.
+	e.coolUntil(codex, 25*time.Minute)
 	e.elapse(21 * time.Minute)
 	if status := e.str("SELECT status FROM jobs WHERE id = ?", fix.JobID); status != statusFailed {
 		t.Fatalf("status past the bound = %q, want failed", status)

@@ -41,8 +41,10 @@ type HistoryQuery struct {
 }
 
 // History reads one page of the timeline (§9): events and messages
-// merged, oldest first, as one story. Like every engine call it sweeps
-// first, so the log it reads is the rules' current word. The next
+// merged, oldest first, as one story. It sweeps first when a sweep is
+// due (statusSweepDueTx), in its own short write, so the log it reads is
+// the rules' current word, and then reads a deferred, read-only
+// snapshot, never holding the store's write lock to read. The next
 // cursor is empty when the timeline is exhausted. In Last mode the page
 // is the newest Limit items, still oldest first within it, and the next
 // cursor is always empty: there is no forward continuation from the
@@ -64,12 +66,12 @@ func (e *Engine) History(ctx context.Context, q HistoryQuery) (history.Page, err
 	}
 
 	var page history.Page
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
-		if _, err := e.sweepTx(tx, e.cfg.Now()); err != nil {
-			return err
-		}
+	err := e.sweptView(ctx, func(tx *sql.Tx) error {
 		events, err := historyEventsTx(tx, q, cursor)
 		if err != nil {
+			return err
+		}
+		if err := markUnrecordedIssueWritesTx(tx, events); err != nil {
 			return err
 		}
 		messages, err := historyMessagesTx(tx, q, cursor)
@@ -92,6 +94,66 @@ func (e *Engine) History(ctx context.Context, q HistoryQuery) (history.Page, err
 		return history.Page{}, fmt.Errorf("history: %w", err)
 	}
 	return page, nil
+}
+
+// issueOutcomeNotRecorded is the payload field history adds to a
+// role_issue_write_started event whose outcome is not recorded.
+const issueOutcomeNotRecorded = "outcome_not_recorded"
+
+// markUnrecordedIssueWritesTx annotates the page's historical
+// role_issue_write_started events whose outcome is not recorded, in one
+// query for the page: a started event is paired with the first role_issue_written or
+// role_issue_write_failed of the same role and key that follows it and
+// precedes the key's next started event, so an earlier failure of the
+// key never answers a later attempt. One with no paired result whose
+// turn has ended gets issueOutcomeNotRecorded in its payload; one whose
+// turn still runs stays a plain started row, its outcome still to come.
+func markUnrecordedIssueWritesTx(tx *sql.Tx, events []history.Event) error {
+	var ids []any
+	at := map[int64]int{}
+	for i, ev := range events {
+		if ev.Kind == evRoleIssueWriteStarted {
+			ids = append(ids, ev.ID)
+			at[ev.ID] = i
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	same := func(alias string) string {
+		return alias + `.project_id IS s.project_id
+			AND json_extract(` + alias + `.payload, '$.role_id') = json_extract(s.payload, '$.role_id')
+			AND json_extract(` + alias + `.payload, '$.idempotency_key') = json_extract(s.payload, '$.idempotency_key')`
+	}
+	args := append([]any{statusDone, statusFailed, statusCancelled, statusStalled,
+		evRoleIssueWritten, evRoleIssueWriteFailed, evRoleIssueWriteStarted}, ids...)
+	rows, err := tx.Query(`SELECT s.id FROM events s
+		WHERE EXISTS (SELECT 1 FROM jobs j WHERE j.id = json_extract(s.payload, '$.job') AND j.status IN (?, ?, ?, ?))
+		AND NOT EXISTS (SELECT 1 FROM events r WHERE r.kind IN (?, ?) AND r.id > s.id AND `+same("r")+`
+			AND NOT EXISTS (SELECT 1 FROM events n WHERE n.kind = ? AND n.id > s.id AND n.id < r.id AND `+same("n")+`))
+		AND s.id IN (?`+strings.Repeat(", ?", len(ids)-1)+`)`, args...)
+	if err != nil {
+		return fmt.Errorf("read the outcomes of the issue writes: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return fmt.Errorf("read the outcomes of the issue writes: %w", err)
+		}
+		ev := &events[at[id]]
+		var m map[string]json.RawMessage
+		if json.Unmarshal(ev.Payload, &m) != nil || m == nil {
+			m = map[string]json.RawMessage{}
+		}
+		m[issueOutcomeNotRecorded] = json.RawMessage("true")
+		b, err := json.Marshal(m)
+		if err != nil {
+			return fmt.Errorf("mark issue write %d: %w", id, err)
+		}
+		ev.Payload = b
+	}
+	return rows.Err()
 }
 
 // historyEventsTx reads the page's events, oldest first — newest first in

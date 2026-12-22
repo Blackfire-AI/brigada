@@ -21,6 +21,7 @@ import (
 	"github.com/Blackfire-AI/brigada/internal/adapter/opencode"
 	"github.com/Blackfire-AI/brigada/internal/adapter/qwencode"
 	"github.com/Blackfire-AI/brigada/internal/api"
+	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/lifecycle"
 	"github.com/Blackfire-AI/brigada/internal/runner"
 )
@@ -47,16 +48,16 @@ func runRunner(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		maxParallel  int
 		noStart      bool
 	)
-	fs.StringVar(&harness, "harness", "claude", "the harness this runner offers: claude, kimi, codex, opencode, dsh (experimental), qwen-code (experimental), or fake with --worker-script")
-	fs.StringVar(&model, "model", "", "the model to run (claude default: sonnet; kimi, codex, opencode and qwen-code default: the CLI's own; opencode model: provider/model; dsh default: deepseek-flash; fake default: fake-1)")
+	fs.StringVar(&harness, "harness", "claude", "the harness this runner offers: claude, kimi, codex, opencode, dsh (experimental; every dsh job is refused until a verified isolation exists), qwen-code (experimental), or fake with --worker-script")
+	fs.StringVar(&model, "model", "", "the model to run (claude default: sonnet; kimi, codex, opencode and qwen-code default: the CLI's own; opencode model: provider/model; dsh default: deepseek-flash (every dsh job is refused until a verified isolation exists); fake default: fake-1)")
 	fs.StringVar(&workerScript, "worker-script", "", "with --harness fake: the scripted worker the fake adapter drives (tests)")
 	fs.StringVar(&agentFile, "agent-file", "", "with --harness kimi: the agent definition file the CLI session starts under")
-	fs.StringVar(&classes, "classes", defaultClasses, "the task classes this runner takes, comma-separated")
+	fs.StringVar(&classes, "classes", defaultClasses, "the task classes this runner takes, comma-separated, or none")
 	fs.StringVar(&labels, "labels", "", "labels this runner offers on every lease poll, comma-separated")
 	fs.IntVar(&maxParallel, "max-parallel", 0, "how many concurrent jobs this runner runs, advertised at register (0 = unset, one at a time)")
 	fs.BoolVar(&noStart, "no-start", false, "do not start the engine on demand; fail when none is running")
 	agents := &agentSpecs{}
-	fs.Var(agents, "agent", "one offered agent, --agent once per harness and model: harness=<h>[,model=<m>][,classes=<c1>+<c2>|none][,account=<label>][,quota_scope=<scope>][,agent-file=<path>][,effort=<level>][,tools=<p1>+<p2>|none][,permission=<mode>][,read-scope=true|false]; permission= is the mode the harness runs in (claude default: bypassPermissions) and tools= its deprecated alias; read-scope= turns the read-scope hook off (default on); account defaults to the harness name; quota_scope defaults to opencode/<provider> for opencode and the account label elsewhere; effort is validated per harness (claude, codex, opencode, dsh; kimi and qwen-code have none); tools= (claude only) takes Claude Code tool patterns under acceptEdits, none = file tools only; replaces --harness/--model/--classes/--agent-file")
+	fs.Var(agents, "agent", "one offered agent, --agent once per harness and model: harness=<h>[,model=<m>][,classes=<c1>+<c2>|none][,account=<label>][,quota_scope=<scope>][,agent-file=<path>][,effort=<level>][,tools=<p1>+<p2>|none][,permission=<mode>][,read-scope=true|false]; permission= is the mode the harness runs in (claude default: bypassPermissions) and tools= its deprecated alias; read-scope= turns the read-scope hook off (default on); account defaults to the harness name; quota_scope defaults to opencode/<provider> for opencode and the account label elsewhere; effort is validated per harness (claude, codex, opencode, dsh; kimi and qwen-code have none; every dsh job is refused until a verified isolation exists); tools= (claude only) takes Claude Code tool patterns under acceptEdits, none = file tools only; replaces --harness/--model/--classes/--agent-file")
 	if code, stop := common.parse(stdout, stderr, args); stop {
 		return code
 	}
@@ -66,6 +67,12 @@ func runRunner(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	rt, code := resolveRuntime(common, stderr)
 	if code != 0 {
 		return code
+	}
+	// Absolute before moveToStateDir changes the working directory, or a
+	// relative --config would resolve to the wrong place.
+	jobConfig, err := absJobConfig(rt.configPath)
+	if err != nil {
+		return fail(stderr, err)
 	}
 	if code := moveToStateDir(rt, stderr); code != 0 {
 		return code
@@ -87,11 +94,20 @@ func runRunner(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		if !set["classes"] {
 			classes = strings.Join(harnessDefaultClasses(harness), ",")
 		}
-		if len(splitList(classes)) == 0 {
-			return usagef(stderr, "the agent for harness %q takes no classes: --classes must name at least one", harness)
+		// none is a foreman-only agent, as classes=none is in --agent.
+		list := []string{}
+		if classes != "none" {
+			if list = splitList(classes); len(list) == 0 {
+				return usagef(stderr, "the agent for harness %q takes no classes: --classes must name at least one, or none", harness)
+			}
+		}
+		for _, class := range list {
+			if err := engine.ValidateClass(class); err != nil {
+				return usagef(stderr, "--classes: %v", err)
+			}
 		}
 		agents.specs = append(agents.specs, agentSpec{
-			harness: harness, model: model, classes: splitList(classes), agentFile: agentFile,
+			harness: harness, model: model, classes: list, agentFile: agentFile,
 		})
 	}
 
@@ -152,6 +168,8 @@ func runRunner(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		Socket:      rt.paths.Socket,
 		Token:       secret,
 		StateDir:    runnerStateDir(rt),
+		JobStateDir: rt.stateDir, // absolute since moveToStateDir
+		JobConfig:   jobConfig,
 		Agents:      adverts,
 		AgentSpecs:  runnerSpecStrings(agents.specs),
 		Adapters:    ads,
@@ -273,7 +291,13 @@ func (s agentSpec) quotaScopeLabel() string {
 // harness — the shorthand --classes default and the --agent form's own,
 // kept one constant so the two forms cannot drift. A review runs under the
 // agent's permission= like any job.
-const defaultClasses = "implement,review,answer"
+var defaultClasses = func() string {
+	var names []string
+	for _, c := range engine.TaskClasses() {
+		names = append(names, c.Name)
+	}
+	return strings.Join(names, ",")
+}()
 
 // harnessDefaultClasses is what an agent of the harness takes when no
 // classes were given: the same for every harness.
@@ -368,6 +392,12 @@ func (s *agentSpecs) Set(v string) error {
 	}
 	if !classesNone && len(spec.classes) == 0 {
 		return fmt.Errorf("--agent %q: classes is empty; name at least one, + -separated", v)
+	}
+	// Last, so an unknownClassError says the line has no other fault.
+	for _, class := range spec.classes {
+		if engine.ValidateClass(class) != nil {
+			return &unknownClassError{line: v, class: class, spec: spec}
+		}
 	}
 	s.specs = append(s.specs, spec)
 	return nil

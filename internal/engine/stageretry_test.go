@@ -107,8 +107,8 @@ func TestMissingVerdictRetriesWithoutSpendingRounds(t *testing.T) {
 
 // TestExclusionsHoldThroughoutTheLogicalAttempt: each retry carries the
 // whole set of the attempt's failed agents, and none of them leases
-// again — not even when the only remaining reviewer cools and the wait
-// grows long. The exclusion never lifts within the attempt.
+// again — not even when the only remaining reviewer cools and the job
+// has to wait. The exclusion never lifts within the attempt.
 func TestExclusionsHoldThroughoutTheLogicalAttempt(t *testing.T) {
 	e := newEnv(t)
 	author := e.agented("author", "anthropic", "implement")
@@ -129,9 +129,9 @@ func TestExclusionsHoldThroughoutTheLogicalAttempt(t *testing.T) {
 	if got, want := e.str("SELECT exclude_agents FROM jobs WHERE id = ?", retry2), fmt.Sprintf("[%d,%d]", e.agentOf(first), e.agentOf(second)); got != want {
 		t.Fatalf("second retry exclude_agents = %s, want the whole failed set %s", got, want)
 	}
-	// The only remaining reviewer cools for days: the excluded two do
-	// not qualify again however long the wait — the job waits instead.
-	e.coolUntil(e.agentOf(third), 4*24*time.Hour)
+	// The only remaining reviewer cools for hours: the excluded two do
+	// not qualify again during the wait or after it — the job waits.
+	e.coolUntil(e.agentOf(third), 4*time.Hour)
 	for _, runner := range []int64{first, second} {
 		if g := e.leaseAny(runner); g != nil {
 			t.Fatalf("an excluded reviewer leased the retry while the third cools: %+v", g)
@@ -144,7 +144,12 @@ func TestExclusionsHoldThroughoutTheLogicalAttempt(t *testing.T) {
 	if state := e.str("SELECT state FROM tasks WHERE id = ?", e.task); state != taskReviewing {
 		t.Errorf("task state = %q, want reviewing behind the cooling wait", state)
 	}
-	e.clock.Advance(5 * 24 * time.Hour)
+	e.clock.Advance(5 * time.Hour)
+	for _, runner := range []int64{first, second} {
+		if g := e.leaseAny(runner); g != nil {
+			t.Fatalf("an excluded reviewer leased the retry after the wait: %+v", g)
+		}
+	}
 	g := e.leaseAny(third)
 	if g == nil || g.JobID != retry2 {
 		t.Fatalf("the third reviewer leased %+v, want the second retry %d", g, retry2)

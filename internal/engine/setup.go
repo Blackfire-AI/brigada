@@ -43,6 +43,31 @@ func projectCheckTimeoutTx(tx *sql.Tx, project int64) (int, error) {
 	return defaultCheckTimeoutMinutes, nil
 }
 
+// projectCheckMaxParallelTx is the project's check_max_parallel, how
+// many of the project's checks may run at once on one runner: the
+// positive integer the project sets, 0 when unset or not a positive
+// integer, which is no cap of the project's own.
+func projectCheckMaxParallelTx(tx *sql.Tx, project int64) (int, error) {
+	var raw string
+	if err := tx.QueryRow("SELECT settings FROM projects WHERE id = ?", project).Scan(&raw); err != nil {
+		return 0, fmt.Errorf("read the settings of project %d: %w", project, err)
+	}
+	if raw == "" {
+		return 0, nil
+	}
+	var present map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &present); err != nil {
+		return 0, fmt.Errorf("parse the settings of project %d: %w", project, err)
+	}
+	if v, ok := present[SettingCheckMaxParallel]; ok {
+		var n int
+		if json.Unmarshal(v, &n) == nil && n > 0 {
+			return n, nil
+		}
+	}
+	return 0, nil
+}
+
 // ErrorKindSetup sorts a completion's Error as a setup failure (§5.7): an
 // infrastructure failure of the job, neither a failed check nor a worker
 // failure.

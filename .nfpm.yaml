@@ -21,3 +21,23 @@ contents:
     expand: true
     file_info:
       mode: 0755
+  # Plain entries, not type: doc: nfpm's deb packager drops doc content.
+  - src: LICENSE
+    dst: /usr/share/doc/brigada/LICENSE
+    file_info:
+      mode: 0644
+  - src: NOTICE
+    dst: /usr/share/doc/brigada/NOTICE
+    file_info:
+      mode: 0644
+  - src: THIRD_PARTY_NOTICES.md
+    dst: /usr/share/doc/brigada/THIRD_PARTY_NOTICES.md
+    file_info:
+      mode: 0644
+  # Debian's copyright file, which minimal images keep when they drop the rest
+  # of /usr/share/doc. The workflow generates it from LICENSE and NOTICE.
+  - src: stage/copyright
+    dst: /usr/share/doc/brigada/copyright
+    packager: deb
+    file_info:
+      mode: 0644

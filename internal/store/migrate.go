@@ -155,18 +155,26 @@ func userVersionTx(ctx context.Context, tx *sql.Tx) (int, error) {
 // cannot express, run in the migration's transaction right after its
 // SQL, by migration number.
 var schemaEdits = map[int]func(ctx context.Context, tx *sql.Tx) error{
-	23: relaxJobsTaskCheck,
-	36: widenArtifactKinds,
-	50: widenJobKinds,
-	58: widenPlanReviewChecks,
-	59: widenPlanNeedsForemanCheck,
-	64: seedRoleInstructions,
-	71: widenTaskStates,
-	79: widenTaskBranchSweepChecks,
-	84: widenLandSyncChecks,
-	89: widenLandBatchCheck,
-	94: widenLandProgressConflictCheck,
-	97: widenRoleSourceRetro,
+	23:  relaxJobsTaskCheck,
+	36:  widenArtifactKinds,
+	50:  widenJobKinds,
+	58:  widenPlanReviewChecks,
+	59:  widenPlanNeedsForemanCheck,
+	64:  seedRoleInstructions,
+	71:  widenTaskStates,
+	79:  widenTaskBranchSweepChecks,
+	84:  widenLandSyncChecks,
+	89:  widenLandBatchCheck,
+	94:  widenLandProgressConflictCheck,
+	97:  widenRoleSourceRetro,
+	105: widenRoleChecks,
+	106: allowProjectlessRoleJobs,
+	112: allowProjectlessAttachHolds,
+	113: widenRoleMessageKinds,
+	114: widenRoleMessagePosts,
+	124: widenRoleMessageDismissed,
+	125: widenRoleMessageWithdrawn,
+	130: widenReleaseChecks,
 }
 
 // jobsPairingCheck is the CHECK 0001 put on jobs: foreman jobs have no
@@ -338,6 +346,166 @@ const (
 // retro, by the same in-place edit 0071 used for the tasks state.
 func widenRoleSourceRetro(ctx context.Context, tx *sql.Tx) error {
 	return editTableCheck(ctx, tx, "role_instructions", roleSourceCheck, roleSourceCheckRetro)
+}
+
+// The checks 0105 widens for a role's turn: a role job
+// belongs to no task, like a sync, and runs the role's performer.
+const (
+	jobsKindCheckRole    = "CHECK (kind IN ('work', 'fix', 'review', 'foreman', 'land', 'plan_review', 'sweep', 'sync', 'role'))"
+	jobsPairingCheckRole = "CHECK ((kind = 'foreman') = (task_id IS NULL) OR kind IN ('review', 'plan_review', 'sweep', 'sync', 'land', 'role'))"
+)
+
+func widenRoleChecks(ctx context.Context, tx *sql.Tx) error {
+	// As in 0084 and 0089, accept every live predecessor of this edit: a
+	// store whose earlier migrations ran as SQL alone still carries
+	// 0001's wording, while a jumped or partially edited store may carry
+	// an earlier widening's.
+	if err := editTableCheckEither(ctx, tx, "jobs", []string{jobsKindCheckSync, jobsKindCheckSweep, jobsKindCheckPlanReview, jobsKindCheckLand, jobsKindCheck}, jobsKindCheckRole); err != nil {
+		return err
+	}
+	return editTableCheckEither(ctx, tx, "jobs", []string{jobsPairingCheckBatch, jobsPairingCheckSync, jobsPairingCheckSweep, jobsPairingCheckPlanReview, jobsPairingCheckRelaxed, jobsPairingCheck}, jobsPairingCheckRole)
+}
+
+// The jobs table's project column as 0001 wrote it, and as 0106 leaves
+// it: nullable, with a CHECK beside the pairing CHECK that keeps a NULL
+// project for the role kind alone (a role bound to no project).
+const (
+	jobsProjectColumn         = "project_id        INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,"
+	jobsProjectColumnNullable = "project_id        INTEGER REFERENCES projects(id) ON DELETE CASCADE,"
+	jobsProjectCheck          = "CHECK (project_id IS NOT NULL OR kind = 'role')"
+	jobsPairingCheckProject   = jobsPairingCheckRole + ",\n    " + jobsProjectCheck
+)
+
+// allowProjectlessRoleJobs lets a role job go without a project, by the
+// same in-place edit: the NOT NULL comes off jobs.project_id, and the
+// new CHECK lands after the pairing CHECK. As in 0105, every live
+// predecessor wording of the kind and pairing CHECKs is accepted — a
+// store whose earlier migrations ran as SQL alone still carries 0001's
+// — and each comes out as the current one, so the role kind is admitted
+// whatever the store held.
+func allowProjectlessRoleJobs(ctx context.Context, tx *sql.Tx) error {
+	if err := editTableCheck(ctx, tx, "jobs", jobsProjectColumn, jobsProjectColumnNullable); err != nil {
+		return err
+	}
+	if err := editTableCheckEither(ctx, tx, "jobs", []string{jobsKindCheckRole, jobsKindCheckSync, jobsKindCheckSweep, jobsKindCheckPlanReview, jobsKindCheckLand, jobsKindCheck}, jobsKindCheckRole); err != nil {
+		return err
+	}
+	return editTableCheckEither(ctx, tx, "jobs", []string{jobsPairingCheckRole, jobsPairingCheckBatch, jobsPairingCheckSync, jobsPairingCheckSweep, jobsPairingCheckPlanReview, jobsPairingCheckRelaxed, jobsPairingCheck}, jobsPairingCheckProject)
+}
+
+// The project column 0015 put on attach_holds, and the nullable one 0112
+// leaves.
+const (
+	attachHoldsProjectColumn         = "project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,"
+	attachHoldsProjectColumnNullable = "project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,"
+)
+
+// allowProjectlessAttachHolds lets an attach hold go without a project,
+// for a role bound to none, by the same in-place edit.
+func allowProjectlessAttachHolds(ctx context.Context, tx *sql.Tx) error {
+	return editTableCheck(ctx, tx, "attach_holds", attachHoldsProjectColumn, attachHoldsProjectColumnNullable)
+}
+
+// The role_messages CHECKs 0108 wrote on kind 'request', the ones 0113
+// leaves, which admit a verify and hold it to a request's rules, and
+// the kind CHECK 0114 leaves, which admits a post as well.
+const (
+	roleMessagesKindCheck        = "CHECK (kind IN ('message', 'request', 'reply'))"
+	roleMessagesKindCheckVerify  = "CHECK (kind IN ('message', 'request', 'verify', 'reply'))"
+	roleMessagesKindCheckPost    = "CHECK (kind IN ('message', 'request', 'verify', 'reply', 'post'))"
+	roleMessagesAskCheck         = "CHECK (kind <> 'request' OR (ask <> '' AND deadline <> '' AND source <> ''))"
+	roleMessagesAskCheckVerify   = "CHECK (kind NOT IN ('request', 'verify') OR (ask <> '' AND deadline <> '' AND source <> ''))"
+	roleMessagesNoAskCheck       = "CHECK (kind = 'request' OR (ask = '' AND deadline = '' AND source = ''))"
+	roleMessagesNoAskCheckVerify = "CHECK (kind IN ('request', 'verify') OR (ask = '' AND deadline = '' AND source = ''))"
+	roleMessagesStateCheck       = "CHECK ((kind = 'request') = (state <> 'sent'))"
+	roleMessagesStateCheckVerify = "CHECK ((kind IN ('request', 'verify')) = (state <> 'sent'))"
+)
+
+// The recipient 0108 required of every row as a column CHECK, and the
+// two CHECKs 0114 leaves in its place on the table: a post has no
+// recipient, and no other kind may go without one.
+const (
+	roleMessagesToAddressCheck   = "CHECK (to_address <> '')"
+	roleMessagesNoRecipientCheck = "CHECK (kind <> 'post' OR (to_role_id IS NULL AND to_address = ''))"
+	roleMessagesRecipientCheck   = "CHECK (kind = 'post' OR to_address <> '')"
+)
+
+// widenRoleMessageKinds lets role_messages hold a verify, by the same
+// in-place edit: the kind CHECK admits it, and the three CHECKs that
+// hold a request to an ask, a deadline, a source and a request's states
+// hold a verify to them too.
+func widenRoleMessageKinds(ctx context.Context, tx *sql.Tx) error {
+	for _, edit := range [][2]string{
+		{roleMessagesKindCheck, roleMessagesKindCheckVerify},
+		{roleMessagesAskCheck, roleMessagesAskCheckVerify},
+		{roleMessagesNoAskCheck, roleMessagesNoAskCheckVerify},
+		{roleMessagesStateCheck, roleMessagesStateCheckVerify},
+	} {
+		if err := editTableCheck(ctx, tx, "role_messages", edit[0], edit[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// widenRoleMessagePosts lets role_messages hold a post, by the same
+// in-place edit: the kind CHECK admits it, and the recipient's column
+// CHECK moves to the table level, where the two CHECKs that replace it
+// hold a post to no recipient and every other kind to one. As 0058,
+// 0079 and 0084 did, each edit accepts every wording its predecessors
+// left: a store this binary migrated carries the earlier edits', while
+// one whose earlier migrations ran as their SQL alone still holds
+// 0108's.
+func widenRoleMessagePosts(ctx context.Context, tx *sql.Tx) error {
+	if err := editTableCheckEither(ctx, tx, "role_messages", []string{roleMessagesKindCheckVerify, roleMessagesKindCheck}, roleMessagesKindCheckPost); err != nil {
+		return err
+	}
+	if err := editTableCheck(ctx, tx, "role_messages", roleMessagesToAddressCheck, ""); err != nil {
+		return err
+	}
+	return editTableCheckEither(ctx, tx, "role_messages", []string{roleMessagesStateCheckVerify, roleMessagesStateCheck},
+		roleMessagesStateCheckVerify+",\n    "+roleMessagesNoRecipientCheck+",\n    "+roleMessagesRecipientCheck)
+}
+
+// The values 0108's CHECK admits in role_messages.state, those 0124
+// leaves and those 0125 leaves.
+const (
+	roleMessagesStatesCheck          = "CHECK (state IN ('sent', 'open', 'answered', 'overdue'))"
+	roleMessagesStatesCheckDismissed = "CHECK (state IN ('sent', 'open', 'answered', 'overdue', 'dismissed'))"
+	roleMessagesStatesCheckWithdrawn = "CHECK (state IN ('sent', 'open', 'answered', 'overdue', 'dismissed', 'withdrawn'))"
+)
+
+// widenRoleMessageDismissed lets role_messages hold a dismissed request,
+// by the same in-place edit of the state CHECK.
+func widenRoleMessageDismissed(ctx context.Context, tx *sql.Tx) error {
+	return editTableCheck(ctx, tx, "role_messages", roleMessagesStatesCheck, roleMessagesStatesCheckDismissed)
+}
+
+// widenRoleMessageWithdrawn lets role_messages hold a request its sender
+// withdrew, by the same in-place edit of the state CHECK: no row changes
+// and the role_messages_open partial index stays.
+func widenRoleMessageWithdrawn(ctx context.Context, tx *sql.Tx) error {
+	return editTableCheck(ctx, tx, "role_messages", roleMessagesStatesCheckDismissed, roleMessagesStatesCheckWithdrawn)
+}
+
+// The checks 0130 widens for the release job (§7.1): a release job belongs
+// to a project but no task, like a sync, and runs with the runner's git
+// credentials rather than an agent. The project CHECK 0106 added stays as
+// it is, so a release job always names its project.
+const (
+	jobsKindCheckRelease    = "CHECK (kind IN ('work', 'fix', 'review', 'foreman', 'land', 'plan_review', 'sweep', 'sync', 'role', 'release'))"
+	jobsPairingCheckRelease = "CHECK ((kind = 'foreman') = (task_id IS NULL) OR kind IN ('review', 'plan_review', 'sweep', 'sync', 'land', 'role', 'release'))"
+)
+
+// widenReleaseChecks lets the jobs table hold a release job, by the same
+// in-place edit. As in 0105, it accepts every live predecessor of each
+// CHECK: a store whose earlier migrations ran as SQL alone still carries
+// 0001's wording.
+func widenReleaseChecks(ctx context.Context, tx *sql.Tx) error {
+	if err := editTableCheckEither(ctx, tx, "jobs", []string{jobsKindCheckRole, jobsKindCheckSync, jobsKindCheckSweep, jobsKindCheckPlanReview, jobsKindCheckLand, jobsKindCheck}, jobsKindCheckRelease); err != nil {
+		return err
+	}
+	return editTableCheckEither(ctx, tx, "jobs", []string{jobsPairingCheckRole, jobsPairingCheckBatch, jobsPairingCheckSync, jobsPairingCheckSweep, jobsPairingCheckPlanReview, jobsPairingCheckRelaxed, jobsPairingCheck}, jobsPairingCheckRelease)
 }
 
 // editTableCheckEither is editTableCheck over the wordings an earlier

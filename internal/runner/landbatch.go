@@ -244,10 +244,7 @@ func (r *jobRun) runLandBatchReady(ctx context.Context, dir string, settled map[
 // partway, the error and its kind that settle the rest.
 func (r *jobRun) landBatchLoop(ctx context.Context, dir string, settled map[int64]landMemberJSON) (errMsg, kind string) {
 	grant := r.grant
-	pause := landRetryPause
-	if r.cfg.landRetryPause != nil {
-		pause = r.cfg.landRetryPause
-	}
+	pause := r.cfg.retryPause()
 	// settled holds every member's final outcome as it is reached — the
 	// gate's hold of a member subject to it, a content failure's park, a
 	// dropped dependent, a published member — so a retry re-squashes only

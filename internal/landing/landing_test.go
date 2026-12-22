@@ -320,7 +320,8 @@ func TestSquashHonoursUnionMergeAttribute(t *testing.T) {
 // is the message's subject and body in place of the built ones — subject
 // its first line under the same bound, body indented so no line of it
 // reads as a trailer — and the trailers stay land's own. Absent, blank
-// or subjectless, the message is today's format.
+// or subjectless, it is not usable (HasSubject), and no landing gets so
+// far; Message then builds the task's own parts.
 func TestMessageWorkerCommitMessage(t *testing.T) {
 	msg, _ := Message(Task{ID: 11, Title: "Edit readme", Branch: "b", Head: "h",
 		Spec: "Edit it.", Summary: "edited readme",
@@ -350,9 +351,16 @@ func TestMessageWorkerCommitMessage(t *testing.T) {
 	for _, cm := range []string{"", "   \n\nbody alone", "\n\nbody after a blank line"} {
 		got, _ := Message(Task{ID: 11, Title: "Edit readme", Branch: "b", Head: "h",
 			Spec: "Edit it.", Summary: "edited readme", CommitMessage: cm})
+		if HasSubject(cm) {
+			t.Errorf("commit_message %q must not be usable", cm)
+		}
 		if got != built {
 			t.Errorf("commit_message %q must fall back to the built message:\n got:\n%s\nwant:\n%s", cm, got, built)
 		}
+	}
+
+	if !HasSubject("feat: x") || !HasSubject("feat: x\n\nbody") {
+		t.Error("a message with a subject line is usable")
 	}
 
 	// A long subject is kept whole, never ellipsized.

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -12,6 +13,10 @@ import (
 // layer it is not a cap layer, but it holds like one: cap_held_at keeps
 // the queue TTL from failing the turn, and the status lists it as held.
 const layerNoPair = "no_pair"
+
+// layerBroken is the hold layer of a foreman's turn whose agents are all
+// broken (§8.1); it holds as layerNoPair does.
+const layerBroken = "broken"
 
 // foremanPair is the harness/model a foreman turn must run on.
 type foremanPair struct {
@@ -164,32 +169,42 @@ func requeueForemanTurnTx(tx *sql.Tx, job *jobRow, now time.Time) error {
 	return err
 }
 
-// holdNoPairTx stamps the no-pair hold on every queued foreman turn whose
-// harness/model pair no registered agent offers, renews it on every sweep
-// while that stays so, and lifts it — restarting the TTL clock — once the
-// pair is registered. It runs from the sweep alone: no poll can stamp it
-// (no agent is eligible, so the lease never reaches the cap gate), and no
-// poll of an unrelated runner can lift it.
-func (e *Engine) holdNoPairTx(tx *sql.Tx, now time.Time) error {
-	rows, err := tx.Query(`SELECT `+jobColumns+` FROM jobs WHERE status = 'queued' AND kind = ? ORDER BY id`, string(KindForeman))
+// queuedWakeTurnsTx lists the queued foreman turns and legacy queued role
+// rows in job order.
+func queuedWakeTurnsTx(tx *sql.Tx) ([]*jobRow, error) {
+	rows, err := tx.Query(`SELECT `+jobColumns+` FROM jobs WHERE status = 'queued' AND kind IN (?, ?) ORDER BY id`, string(KindForeman), string(KindRole))
 	if err != nil {
-		return fmt.Errorf("list queued foreman turns: %w", err)
+		return nil, fmt.Errorf("list queued foreman turns: %w", err)
 	}
 	var queued []*jobRow
 	for rows.Next() {
 		j, err := scanJob(rows)
 		if err != nil {
 			rows.Close()
-			return fmt.Errorf("list queued foreman turns: %w", err)
+			return nil, fmt.Errorf("list queued foreman turns: %w", err)
 		}
 		queued = append(queued, j)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return fmt.Errorf("list queued foreman turns: %w", err)
+		return nil, fmt.Errorf("list queued foreman turns: %w", err)
 	}
 	rows.Close()
+	return queued, nil
+}
 
+// holdNoPairTx stamps the no-pair hold on every queued foreman turn — and
+// every legacy queued role row, placed on its recorded pair the same way
+// — whose harness/model pair no registered agent offers, renews it on
+// every sweep while that stays so, and lifts it — restarting the TTL clock
+// — once the pair is registered. It runs from the sweep alone: no poll can
+// stamp it (no agent is eligible, so the lease never reaches the cap gate),
+// and no poll of an unrelated runner can lift it.
+func (e *Engine) holdNoPairTx(tx *sql.Tx, now time.Time) error {
+	queued, err := queuedWakeTurnsTx(tx)
+	if err != nil {
+		return err
+	}
 	nowStr := fmtTime(now)
 	for _, j := range queued {
 		pair, err := foremanPairTx(tx, j)
@@ -217,6 +232,53 @@ func (e *Engine) holdNoPairTx(tx *sql.Tx, now time.Time) error {
 		if _, err := tx.Exec(`UPDATE jobs SET cap_held_at = ?, cap_held_layer = ?, cap_held_key = ?, slot_hold = 0, updated_at = ?
 			WHERE id = ?`, nowStr, layerNoPair, pair.String(), nowStr, j.ID); err != nil {
 			return fmt.Errorf("hold job %d for the pair %s: %w", j.ID, pair, err)
+		}
+	}
+	return nil
+}
+
+// holdBrokenTx stamps the broken hold on every queued foreman turn or
+// legacy queued role row that has agents, none of them ready on a present
+// runner (a cooling one is), and lifts it, restarting the TTL clock, once
+// that is no longer so.
+// Like the no-pair hold, which it leaves alone, it appends no event.
+// cap_held_key is the agent the status names: one with repeated failures,
+// the earliest probe first, then one whose runner is away, then one that
+// needs a reset.
+func (e *Engine) holdBrokenTx(tx *sql.Tx, now time.Time) error {
+	queued, err := queuedWakeTurnsTx(tx)
+	if err != nil {
+		return err
+	}
+	nowStr := fmtTime(now)
+	for _, j := range queued {
+		av, err := e.agentAvailabilityTx(tx, j, 0, now, true)
+		if err != nil {
+			return err
+		}
+		ids, present, ready := "0", "0", false
+		for _, a := range av.agents {
+			ids += fmt.Sprintf(",%d", a.id)
+		}
+		for _, a := range av.available {
+			present += fmt.Sprintf(",%d", a.id)
+			ready = ready || a.health == "ready"
+		}
+		var layer, key any // NULL lifts the hold
+		if len(av.agents) > 0 && !ready {
+			layer = layerBroken
+			if err := tx.QueryRow(`SELECT CAST(id AS TEXT) FROM agents WHERE id IN (`+ids+`)
+				ORDER BY CASE health_reason WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END,
+				probe_at = '', probe_at, CASE WHEN id IN (`+present+`) THEN 1 ELSE 0 END, id LIMIT 1`,
+				brokenFailures, brokenStale).Scan(&key); err != nil {
+				return fmt.Errorf("pick the broken agent job %d waits for: %w", j.ID, err)
+			}
+		} else if j.CapHeldLayer != layerBroken {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE jobs SET cap_held_at = ?, cap_held_layer = ?, cap_held_key = ?, slot_hold = 0, updated_at = ?
+			WHERE id = ?`, nowStr, layer, key, nowStr, j.ID); err != nil {
+			return fmt.Errorf("set the broken hold of job %d: %w", j.ID, err)
 		}
 	}
 	return nil
@@ -269,4 +331,92 @@ func foremanSessionStaleTx(tx *sql.Tx, job *jobRow) (bool, error) {
 		return false, fmt.Errorf("read the foreman of project %d: %w", job.ProjectID, err)
 	}
 	return ranOn != current, nil
+}
+
+// refreshQueuedForemanTurnsTx recomposes the prompt of every queued
+// foreman turn of the project that will open a fresh session (§4.2): the
+// key holds no session id, or the turn runs on another harness than the
+// project's, so its lease resumes nothing. A prompt is composed when the
+// turn is queued, so a harness switch, or a turn requeued after one,
+// would otherwise open the session without the digest. The turn keeps
+// the inbox rows it carries.
+func (e *Engine) refreshQueuedForemanTurnsTx(tx *sql.Tx, project int64, now time.Time) error {
+	fresh, err := foremanDigestDueTx(tx, project)
+	if err != nil {
+		return err
+	}
+	var harness string
+	if err := tx.QueryRow("SELECT foreman_harness FROM projects WHERE id = ?", project).Scan(&harness); err != nil {
+		return fmt.Errorf("read the foreman of project %d: %w", project, err)
+	}
+	rows, err := tx.Query(`SELECT id, harness FROM jobs WHERE project_id = ? AND status = 'queued' AND kind = ? ORDER BY id`,
+		project, string(KindForeman))
+	if err != nil {
+		return fmt.Errorf("list the queued foreman turns of project %d: %w", project, err)
+	}
+	var jobs []int64
+	for rows.Next() {
+		var id int64
+		var on string
+		if err := rows.Scan(&id, &on); err != nil {
+			rows.Close()
+			return fmt.Errorf("list the queued foreman turns of project %d: %w", project, err)
+		}
+		if fresh || (on != "" && on != harness) {
+			jobs = append(jobs, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("list the queued foreman turns of project %d: %w", project, err)
+	}
+	rows.Close()
+	for _, id := range jobs {
+		inbox, err := deliveredForemanInboxTx(tx, project, id)
+		if err != nil {
+			return err
+		}
+		prompt, err := e.freshForemanPromptTx(tx, project, inbox, now)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec("UPDATE jobs SET prompt = ?, updated_at = ? WHERE id = ? AND status = 'queued'", prompt, fmtTime(now), id); err != nil {
+			return fmt.Errorf("recompose foreman turn %d: %w", id, err)
+		}
+	}
+	return nil
+}
+
+// RefreshQueuedForemanTurns recomposes, at the engine's start, the queued
+// foreman turns that will open a fresh session (§4.2): a migration can drop
+// a session after a turn was composed for it. Each project has its own
+// transaction, so one that fails keeps its prompts and stops no other.
+func (e *Engine) RefreshQueuedForemanTurns(ctx context.Context) error {
+	var projects []int64
+	if err := e.store.View(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.Query(`SELECT DISTINCT project_id FROM jobs WHERE status = 'queued' AND kind = ? ORDER BY project_id`, string(KindForeman))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			projects = append(projects, id)
+		}
+		return rows.Err()
+	}); err != nil {
+		return fmt.Errorf("list the projects with queued foreman turns: %w", err)
+	}
+	var failed []error
+	for _, project := range projects {
+		if err := e.store.Update(ctx, func(tx *sql.Tx) error {
+			return e.refreshQueuedForemanTurnsTx(tx, project, e.cfg.Now())
+		}); err != nil {
+			failed = append(failed, fmt.Errorf("refresh the queued foreman turns of project %d: %w", project, err))
+		}
+	}
+	return errors.Join(failed...)
 }

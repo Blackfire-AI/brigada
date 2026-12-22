@@ -114,7 +114,8 @@ func TestServeCallAnswer(t *testing.T) {
 		t.Errorf("questions.answer = %q, want the foreman's, verbatim", answer)
 	}
 	if got, want := strOf(t, e, "SELECT prompt FROM jobs WHERE kind = 'fix'"),
-		prompt.ComposeAnswerPrompt("the spec", "go test ./...", "Use the REST API over the Unix socket."); got != want {
+		prompt.ComposeAnswerPrompt("the spec", "go test ./...", "Use the REST API over the Unix socket.",
+			prompt.WithQuestion("which API should the client call?")); got != want {
 		t.Errorf("answer job prompt = %q\nwant the composed\n%q", got, want)
 	}
 	if mode := strOf(t, e, "SELECT mode FROM jobs WHERE kind = 'fix'"); mode != "session" {
@@ -539,7 +540,7 @@ func seedJob(t *testing.T, e *env, task int64, kind, status, result string) int6
 func seedLandRejected(t *testing.T, e *env) int64 {
 	t.Helper()
 	task := seedParked(t, e, "task_land_failed", `{"reason":"push rejected: non-fast-forward"}`)
-	seedJob(t, e, task, "work", "done", `{"result":"{}"}`)
+	seedJob(t, e, task, "work", "done", `{"result":"{\"status\":\"done\",\"commit_message\":\"feat: add the thing\"}"}`)
 	seedJob(t, e, task, "review", "done", landRetrySeedApprove(t))
 	return task
 }
@@ -670,5 +671,108 @@ func TestServeCallTaskRestartContinueStopped(t *testing.T) {
 	}
 	if n := countOf(t, e, "SELECT COUNT(*) FROM jobs WHERE task_id = ?", task); n != 0 {
 		t.Errorf("jobs after the refusal = %d, want none", n)
+	}
+}
+
+// TestServeCallTaskCommitMessage covers the task_commit_message tool end
+// to end (§7.1): registered, queuing the landing of a task parked for a
+// missing message, and refused once the task is no longer parked.
+func TestServeCallTaskCommitMessage(t *testing.T) {
+	if !slices.Contains(ToolNames(), "task_commit_message") {
+		t.Fatalf("the foreman offer lacks task_commit_message: %v", ToolNames())
+	}
+	e := newEnvToken(t, foremanTokenFile, "foreman-secret-9")
+	task := seedParked(t, e, "task_no_commit_message", `{}`)
+	seedJob(t, e, task, "work", "done", `{"result":"{}"}`)
+	seedJob(t, e, task, "review", "done", landRetrySeedApprove(t))
+	s := start(t, e)
+	call := func(id int, message string) (string, bool) {
+		return toolText(t, s.call(id, "tools/call", map[string]any{
+			"name":      "task_commit_message",
+			"arguments": map[string]any{"task": task, "message": message},
+		}))
+	}
+	if err := e.st.Update(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE tasks SET commit_lines = '["Refs org/r#6"]' WHERE id = ?`, task)
+		return err
+	}); err != nil {
+		t.Fatalf("require a line: %v", err)
+	}
+	if text, isError := call(3, "feat: by hand"); !isError || !strings.Contains(text, `missing "Refs org/r#6"`) {
+		t.Errorf("task_commit_message without the line = %q (error %v), want a refusal naming it", text, isError)
+	}
+	if text, isError := call(1, "feat: by hand\n\nRefs org/r#6"); isError || !strings.Contains(text, "queued") {
+		t.Errorf("task_commit_message = %q (error %v), want the land job queued", text, isError)
+	}
+	if text, isError := call(2, "feat: again"); !isError || !strings.Contains(text, "is done") {
+		t.Errorf("second task_commit_message = %q (error %v), want a refusal naming the state", text, isError)
+	}
+}
+
+// TestServeCallTaskWait covers the task_wait tool end to end (§6.1,
+// §12.2): registered, setting and clearing the link of a parked task, and
+// refused for a link §6.1 refuses.
+func TestServeCallTaskWait(t *testing.T) {
+	if !slices.Contains(ToolNames(), "task_wait") {
+		t.Fatalf("the foreman offer lacks task_wait: %v", ToolNames())
+	}
+	e := newEnvToken(t, foremanTokenFile, "foreman-secret-9")
+	task := seedParked(t, e, "task_needs_help", `{"question":"q"}`)
+	awaited := seedParked(t, e, "task_needs_help", `{"question":"q2"}`)
+	s := start(t, e)
+	call := func(id int, waitsOn int64) (string, bool) {
+		return toolText(t, s.call(id, "tools/call", map[string]any{
+			"name":      "task_wait",
+			"arguments": map[string]any{"task": task, "waits_on": waitsOn},
+		}))
+	}
+	if text, isError := call(1, awaited); isError || text != fmt.Sprintf("task %d is waiting for task %d to land", task, awaited) {
+		t.Errorf("task_wait = %q (error %v), want the link named", text, isError)
+	}
+	if text, isError := call(2, task); !isError || !strings.Contains(text, "cannot wait for itself") {
+		t.Errorf("task_wait on itself = %q (error %v), want a refusal naming why", text, isError)
+	}
+	if text, isError := call(3, 0); isError || !strings.Contains(text, "waits for no task") {
+		t.Errorf("task_wait 0 = %q (error %v), want the link cleared", text, isError)
+	}
+}
+
+// TestServeCallAskUserPlan: ask_user takes the plan the question is
+// about; a plan of another project is the tool's error with nothing
+// recorded.
+func TestServeCallAskUserPlan(t *testing.T) {
+	e := newEnvToken(t, foremanTokenFile, "foreman-secret-9")
+	seedParked(t, e, "task_needs_help", `{"question":"which API?"}`)
+	if err := e.st.Update(t.Context(), func(tx *sql.Tx) error {
+		for _, q := range []string{
+			`INSERT INTO projects (id, repo_url, default_branch, settings, foreman_harness, foreman_model, created_at, updated_at)
+				VALUES (2, 'https://example.invalid/other.git', 'main', '{}', 'claude', 'sonnet', '` + seedTS + `', '` + seedTS + `')`,
+			`INSERT INTO plans (id, project_id, title, state, created_at, updated_at)
+				VALUES (50, 2, 'theirs', 'active', '` + seedTS + `', '` + seedTS + `')`,
+		} {
+			if _, err := tx.Exec(q); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed the other project: %v", err)
+	}
+	s := start(t, e)
+
+	text, isError := toolText(t, s.call(1, "tools/call", map[string]any{
+		"name": "ask_user", "arguments": map[string]any{"text": "which format?", "plan": 50},
+	}))
+	if !isError || !strings.Contains(text, "no such plan") {
+		t.Errorf("ask_user of another project's plan = %q (error %v), want the refusal", text, isError)
+	}
+	if n := countOf(t, e, "SELECT COUNT(*) FROM questions WHERE question = 'which format?'"); n != 0 {
+		t.Errorf("questions after the refusal = %d, want 0", n)
+	}
+	text, isError = toolText(t, s.call(2, "tools/call", map[string]any{
+		"name": "ask_user", "arguments": map[string]any{"text": "which format?", "plan": 1},
+	}))
+	if isError || !strings.Contains(text, "recorded") {
+		t.Errorf("ask_user of the project's plan = %q (error %v)", text, isError)
 	}
 }

@@ -141,3 +141,108 @@ func TestLandDropMarkedWaitingKeepsUnmarkedRef(t *testing.T) {
 		t.Errorf("staleDropped = %q, want no drop reported", r.staleDropped)
 	}
 }
+
+// TestLandDropMarkedWaitingCommit: a restored mark is spent once its
+// forgotten commit reached the target, but still drops a ref that contains
+// the commit while the target lacks it.
+func TestLandDropMarkedWaitingCommit(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name        string
+		targetHolds bool
+		want        string
+	}{
+		{"still needed drops", false, ""},
+		{"spent on the target keeps the waiting stack", true, "waiting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, dir, remote, waiting := staleWaitFixture(t)
+			if tc.targetHolds {
+				git(t, dir, "push", "-q", "origin", waiting+":refs/heads/main")
+				git(t, dir, "fetch", "-q", "origin", "+refs/heads/main:refs/heads/main")
+			}
+			r.grant = &api.JobGrant{LandTarget: "main", DropWaitingRef: true, DropWaitingCommit: waiting}
+			if err := r.landFetchWaiting(ctx, dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.landDropMarkedWaiting(ctx, dir); err != nil {
+				t.Fatal(err)
+			}
+			want := tc.want
+			if want == "waiting" {
+				want = waiting
+			}
+			if got := remoteRefCommit(t, remote, landWaitRef("main")); got != want {
+				t.Errorf("waiting ref = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestLandDropMarkedWaitingCommitNotOnRef: a commit-aware mark does not
+// drop a replacement ref that no longer contains its forgotten commit.
+func TestLandDropMarkedWaitingCommitNotOnRef(t *testing.T) {
+	ctx := context.Background()
+	r, dir, remote, waiting := staleWaitFixture(t)
+	git(t, dir, "checkout", "-q", "--detach", "main")
+	replacement := commitFile(t, dir, "replacement.txt")
+	git(t, dir, "push", "-q", "--force", "origin", replacement+":"+landWaitRef("main"))
+	r.grant = &api.JobGrant{LandTarget: "main", DropWaitingRef: true, DropWaitingCommit: waiting}
+	if err := r.landFetchWaiting(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.landDropMarkedWaiting(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := remoteRefCommit(t, remote, landWaitRef("main")); got != replacement {
+		t.Errorf("waiting ref = %q, want replacement %s", got, replacement)
+	}
+}
+
+// TestLandDropMarkedWaitingUnknownCommitKeepsReplacementRef: a fresh clone
+// does not have the forgotten object after the ref was replaced. An unknown
+// commit is not on the ref, so the landing proceeds and keeps the ref.
+func TestLandDropMarkedWaitingUnknownCommitKeepsReplacementRef(t *testing.T) {
+	ctx := context.Background()
+	r, dir, remote, waiting := staleWaitFixture(t)
+	git(t, dir, "checkout", "-q", "--detach", "main")
+	replacement := commitFile(t, dir, "replacement.txt")
+	git(t, dir, "push", "-q", "--force", "origin", replacement+":"+landWaitRef("main"))
+
+	fresh := t.TempDir()
+	git(t, "", "clone", "-q", "--branch", "main", remote, fresh)
+	r.grant = &api.JobGrant{LandTarget: "main", DropWaitingRef: true, DropWaitingCommit: waiting}
+	if err := r.landFetchWaiting(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if r.landHasCommit(ctx, fresh, waiting) {
+		t.Fatal("the fresh clone unexpectedly holds the forgotten commit")
+	}
+	if err := r.landDropMarkedWaiting(ctx, fresh); err != nil {
+		t.Fatalf("drop check with an unknown marked commit: %v", err)
+	}
+	if got := remoteRefCommit(t, remote, landWaitRef("main")); got != replacement {
+		t.Errorf("waiting ref = %q, want replacement %s", got, replacement)
+	}
+}
+
+// TestSyncAttemptReportsWaitingHead: a behind-stack report names the exact
+// ref head the engine should put in its stale mark.
+func TestSyncAttemptReportsWaitingHead(t *testing.T) {
+	r, dir, remote, waiting := staleWaitFixture(t)
+	git(t, dir, "checkout", "-q", "-b", "master", "main")
+	commitFile(t, dir, "default.txt")
+	git(t, dir, "push", "-q", "origin", "master")
+	git(t, dir, "checkout", "-q", "--detach", "main")
+	r.grant = &api.JobGrant{RepoURL: remote, LandTarget: "main", DefaultBranch: "master"}
+	out, err := r.syncAttempt(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.outcome != syncOutcomeBehindStack || out.waitingHead != waiting {
+		t.Errorf("sync outcome = %+v, want behind stack at %s", out, waiting)
+	}
+	if got := out.record().WaitingHead; got != waiting {
+		t.Errorf("reported waiting head = %q, want %s", got, waiting)
+	}
+}

@@ -22,7 +22,7 @@ import (
 // the task under task_out_of_rounds rather than its own changes event.
 // Answer reads the set to learn what parked the task it was given.
 var parkingEventKinds = []string{
-	evTaskNeedsHelp, evTaskFailed, evTaskCheckFailed, evTaskOutOfRounds, evTaskLoop, evReviewNoVerdict, evTaskLandFailed, evTaskBaseStale,
+	evTaskNeedsHelp, evTaskFailed, evTaskCheckFailed, evTaskOutOfRounds, evTaskLoop, evReviewNoVerdict, evTaskLandFailed, evTaskBaseStale, evTaskNoCommitMessage,
 }
 
 // AnswerResult is what Answer did: the questions row it filled — the
@@ -110,18 +110,49 @@ func (e *Engine) answerTx(tx *sql.Tx, project, taskID int64, text string, now ti
 	if err != nil {
 		return AnswerResult{}, err
 	}
+	// The answer keeps the conflict ref of the job that asked (§7.1): the
+	// question may have come in a conflict round, and the answer's worker
+	// still resolves the merge that round was answering. A clean salvage
+	// seeds the answer from the asking run's work; a guard-refused one is
+	// kept for inspection but seeds nothing. With nothing newly saved, the
+	// answer keeps the asking job's own seed, so a second question without
+	// edits does not lose the work the first answer started from.
+	var conflictRef, askingSeed, storedResult string
+	if err := tx.QueryRow(`SELECT COALESCE(conflict_ref, ''), COALESCE(seed_branch, ''), COALESCE(result, '') FROM jobs
+		WHERE task_id = ? AND kind IN ('work', 'fix') ORDER BY id DESC LIMIT 1`, taskID).
+		Scan(&conflictRef, &askingSeed, &storedResult); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return AnswerResult{}, fmt.Errorf("read the asking job of task %d: %w", taskID, err)
+	}
+	var outcome workerResultFields
+	_ = json.Unmarshal([]byte(jobResultText(storedResult)), &outcome)
+	seed := askingSeed
+	switch {
+	case outcome.SalvageBranch != "" && outcome.SalvageGuardRefused:
+		seed = ""
+	case outcome.SalvageBranch != "" && !outcome.SalvageFailed:
+		seed = outcome.SalvageBranch
+	}
+	mergeAborted := seed != "" && seed == outcome.SalvageBranch && outcome.MergeAborted
+	guidance = append(guidance, prompt.WithQuestion(question))
+	if outcome.SalvageFailed {
+		guidance = append(guidance, prompt.WithAnswerSalvageFailed())
+	}
 	key := fmt.Sprintf("task:%d", taskID)
 	sr, err := e.submitTx(tx, SubmitParams{
-		Key:          key,
-		ProjectID:    project,
-		TaskID:       taskID,
-		Kind:         KindFix,
-		Mode:         ModeSession,
-		Prompt:       prompt.ComposeAnswerPrompt(spec, check, text, guidance...),
-		PromptMeta:   meta,
-		Harness:      harness,
-		RequireAgent: agent,
-		Round:        roundNone,
+		Key:                key,
+		ProjectID:          project,
+		TaskID:             taskID,
+		Kind:               KindFix,
+		Mode:               ModeSession,
+		Prompt:             prompt.ComposeAnswerPrompt(spec, check, text, guidance...),
+		PromptMeta:         meta,
+		Harness:            harness,
+		RequireAgent:       agent,
+		Round:              roundNone,
+		SeedBranch:         seed,
+		ConflictRef:        conflictRef,
+		IsAnswer:           true,
+		AnswerMergeAborted: mergeAborted,
 	}, now)
 	if err != nil {
 		return AnswerResult{}, err
@@ -239,12 +270,16 @@ func (e *Engine) restartTaskTx(tx *sql.Tx, project, taskID int64, note, seed, ca
 		return RestartResult{}, fmt.Errorf(
 			"the task's restart budget is spent; the task stays parked at needs_foreman")
 	}
-	r, err := e.queueSeededRestartTx(tx, project, taskID, note, 0, false, time.Time{}, seed, now)
+	r, err := e.queueSeededRestartTx(tx, project, taskID, note, caller, 0, nil, false, time.Time{}, seed, now)
+	if err != nil {
+		return RestartResult{}, err
+	}
+	cleared, err := clearCommitMessageTx(tx, taskID)
 	if err != nil {
 		return RestartResult{}, err
 	}
 	if _, err := appendEventTx(tx, evTaskRestarted, project, taskID, r.JobID,
-		eventPayload{Run: int64(r.Run), Reason: boundNote(note), Branch: seed, Caller: caller}, now); err != nil {
+		eventPayload{Run: int64(r.Run), Reason: boundNote(note), Branch: seed, Caller: caller, CommitMessageCleared: cleared}, now); err != nil {
 		return RestartResult{}, err
 	}
 	return r, nil
@@ -253,9 +288,11 @@ func (e *Engine) restartTaskTx(tx *sql.Tx, project, taskID int64, note, seed, ca
 // queueTaskRestartTx is shared by the foreman's restart and the automatic
 // retry (§3, §5.6). The caller checks the budget and records the decision;
 // an automatic retry pins the new attempt to a different eligible agent.
-// notBefore, when non-zero, holds the new job out of leasing until then
-// (§3: a retry's growing delay). The base is chosen first by the rebuild
-// base rule (§6.1, rebuildBaseTx), for the restart and the retry alike:
+// A caller may also name the agents the fresh job must never run on in
+// exclude (SubmitParams.ExcludeAgents). notBefore, when non-zero, holds
+// the new job out of leasing until then (§3: a retry's growing delay).
+// The base is chosen first by the rebuild base rule (§6.1, rebuildBaseTx),
+// for the restart and the retry alike:
 // a dependency whose work is on the land target, or whose chain was
 // abandoned (cancelled or retired), gives the land target's tip; any
 // other gives its current result branch, so a dependent the stale-base
@@ -265,8 +302,8 @@ func (e *Engine) restartTaskTx(tx *sql.Tx, project, taskID int64, note, seed, ca
 // gate, or local under gate_push never, is forgotten with its ref
 // (issue #205), so the new head's landing is the land rule's to queue
 // once it is approved.
-func (e *Engine) queueTaskRestartTx(tx *sql.Tx, project, taskID int64, note string, agent int64, retry bool, notBefore time.Time, now time.Time) (RestartResult, error) {
-	return e.queueSeededRestartTx(tx, project, taskID, note, agent, retry, notBefore, "", now)
+func (e *Engine) queueTaskRestartTx(tx *sql.Tx, project, taskID int64, note, caller string, agent int64, exclude []int64, retry bool, notBefore time.Time, now time.Time) (RestartResult, error) {
+	return e.queueSeededRestartTx(tx, project, taskID, note, caller, agent, exclude, retry, notBefore, "", now)
 }
 
 // queueSeededRestartTx is queueTaskRestartTx with a seed: a non-empty seed
@@ -274,13 +311,31 @@ func (e *Engine) queueTaskRestartTx(tx *sql.Tx, project, taskID int64, note stri
 // the task's base (§5.6) — the stopped run's pushed branch a stop-running
 // restart, or a restart with the continue option, carries on. The task's base_ref is the rebuild base all the
 // same, so the review's diff and the landing read the attempt against the
-// task's real base.
-func (e *Engine) queueSeededRestartTx(tx *sql.Tx, project, taskID int64, note string, agent int64, retry bool, notBefore time.Time, seed string, now time.Time) (RestartResult, error) {
+// task's real base. A caller may also name the agents the fresh job must
+// never run on in exclude (SubmitParams.ExcludeAgents).
+//
+// The caller decides the given notes (§6.2): an automatic restart
+// (RestartAuto) keeps them, so the fresh prompt repeats them oldest first
+// ahead of the pending note and its own reason; a foreman or user restart
+// starts a new list, answers too, and its own note — the feedback — is the
+// first of the new list, recorded here so the lease does not record it
+// again. A restart that is not automatic also resets heavy_retry_spent,
+// so the extra heavy attempt (§8) is unspent again; an automatic one
+// keeps it.
+func (e *Engine) queueSeededRestartTx(tx *sql.Tx, project, taskID int64, note, caller string, agent int64, exclude []int64, retry bool, notBefore time.Time, seed string, now time.Time) (RestartResult, error) {
 	if err := e.forgetRestartedLandingTx(tx, taskID, now); err != nil {
 		return RestartResult{}, err
 	}
 	if err := rebuildBaseTx(tx, taskID, now); err != nil {
 		return RestartResult{}, err
+	}
+	if caller != RestartAuto {
+		if err := wipeGivenNotesTx(tx, taskID); err != nil {
+			return RestartResult{}, err
+		}
+		if _, err := tx.Exec(`UPDATE tasks SET heavy_retry_spent = 0 WHERE id = ? AND heavy_retry_spent <> 0`, taskID); err != nil {
+			return RestartResult{}, fmt.Errorf("reset the heavy retry marker of task %d: %w", taskID, err)
+		}
 	}
 	spec, err := taskSpecTx(tx, taskID)
 	if err != nil {
@@ -296,24 +351,30 @@ func (e *Engine) queueSeededRestartTx(tx *sql.Tx, project, taskID int64, note st
 	}
 	key := fmt.Sprintf("task:%d", taskID)
 	sr, err := e.submitTx(tx, SubmitParams{
-		Key:          key,
-		ProjectID:    project,
-		TaskID:       taskID,
-		Kind:         KindWork,
-		Mode:         ModeFresh,
-		Prompt:       prompt.ComposeWorkerPrompt(spec, check, note, guidance...),
-		PromptMeta:   meta,
-		Restart:      true,
-		Retry:        retry,
-		RequireAgent: agent,
-		NotBefore:    notBefore,
-		SeedBranch:   seed,
+		Key:           key,
+		ProjectID:     project,
+		TaskID:        taskID,
+		Kind:          KindWork,
+		Mode:          ModeFresh,
+		Prompt:        prompt.ComposeWorkerPrompt(spec, check, note, guidance...),
+		PromptMeta:    meta,
+		Restart:       true,
+		Retry:         retry,
+		RequireAgent:  agent,
+		ExcludeAgents: exclude,
+		NotBefore:     notBefore,
+		SeedBranch:    seed,
 	}, now)
 	if err != nil {
 		return RestartResult{}, err
 	}
 	if sr.Answer != AnsCreated {
 		return RestartResult{}, fmt.Errorf("queue the restart's job: submit %s answered %s", key, sr.Answer)
+	}
+	if caller != RestartAuto && note != "" {
+		if err := recordGivenNoteTx(tx, taskID, sr.JobID, note, "note", now); err != nil {
+			return RestartResult{}, err
+		}
 	}
 	if _, err := tx.Exec(`UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?`,
 		taskReady, fmtTime(now), taskID); err != nil {

@@ -2,6 +2,7 @@ package dsh
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,15 +12,17 @@ import (
 	"testing"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
-// Command tests inspect the invocation without running the real CLI;
-// parser tests replay the spike's lines from testdata/. The patch files
-// Command writes go to a per-test temp directory.
+// Command refuses every job (TestEveryJobIsRefused); the buildCommand
+// tests inspect the invocation it keeps, without running the real CLI,
+// and parser tests replay the spike's lines from testdata/. The patch
+// files buildCommand writes go to a per-test temp directory.
 func stubCLI(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "dsh"), []byte("#!/bin/sh\nexit 111\n"), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(dir, "dsh"), []byte("#!/bin/sh\nexit 111\n")); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
@@ -52,14 +55,70 @@ func TestNameAndForemanCapability(t *testing.T) {
 		t.Errorf("Name() = %q", a.Name())
 	}
 	if adapter.ResumeCapable(a.Name()) {
-		t.Fatal("dsh is worker-only: no MCP-config flag is known")
+		t.Fatal("dsh is absent from the resume-capable harnesses: its adapter refuses every job until a verified isolation mechanism exists")
+	}
+}
+
+// TestEveryJobIsRefused: Command refuses every job before any process
+// starts or any file is written — a worker, a review, a resume, a job
+// carrying an MCP config, an effort with a permission, a foreman turn —
+// with one *adapter.SettingError, harness=dsh, whose text is the way back
+// first, another harness, and then what is wrong.
+func TestEveryJobIsRefused(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	mark := filepath.Join(t.TempDir(), "started")
+	stub := filepath.Join(t.TempDir(), "dsh")
+	if err := testsupport.WriteExecutable(stub, []byte("#!/bin/sh\ntouch '"+mark+"'\n")); err != nil {
+		t.Fatal(err)
+	}
+	a := &Adapter{Binary: stub}
+	const wayBack = "run this agent on another harness (claude, codex, kimi, opencode or qwen-code); "
+	const wrong = "until a verified isolation mechanism exists"
+	for _, tc := range []struct {
+		name, resume string
+		job          adapter.Job
+	}{
+		{"worker", "", adapter.Job{Prompt: "do the thing", Model: "deepseek-v4-pro"}},
+		{"review", "", adapter.Job{Prompt: "p", Review: true}},
+		{"resume", "session-1", adapter.Job{Prompt: "p"}},
+		{"MCP config", "", adapter.Job{Prompt: "p", MCPConfig: "/x/mcp.json"}},
+		{"effort and permission", "", adapter.Job{Prompt: "p", Effort: "high", Permission: "read-only"}},
+		{"foreman turn", "", adapter.Job{Kind: adapter.JobForeman, MCPConfig: "/x/mcp.json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, err := a.Command(tc.job, "/work", tc.resume)
+			if cmd != nil {
+				t.Errorf("command = %v, want none", cmd)
+			}
+			var setting *adapter.SettingError
+			if !errors.As(err, &setting) {
+				t.Fatalf("error = %v, want a *adapter.SettingError", err)
+			}
+			if setting.Var != "harness=dsh" {
+				t.Errorf("Var = %q, want harness=dsh", setting.Var)
+			}
+			text := setting.Text
+			if !strings.HasPrefix(text, wayBack) || !strings.Contains(text, wrong) || strings.Index(text, wrong) < len(wayBack) {
+				t.Errorf("Text = %q\nwant it to open with the way back, %q, and then say %q", text, wayBack, wrong)
+			}
+			if !strings.Contains(text, "an unisolated job never runs") {
+				t.Errorf("Text = %q, want the reason an unisolated job is refused", text)
+			}
+			if dirs, _ := filepath.Glob(filepath.Join(tmp, "brigada-dsh-*")); len(dirs) != 0 {
+				t.Errorf("Command wrote %v under TMPDIR", dirs)
+			}
+			if _, err := os.Stat(mark); err == nil {
+				t.Error("the stub was started")
+			}
+		})
 	}
 }
 
 func TestCommand(t *testing.T) {
 	stubCLI(t)
 	a := &Adapter{}
-	cmd, err := a.Command(adapter.Job{Prompt: "do the thing", Model: "deepseek-v4-pro", Effort: "high"}, "/work", "")
+	cmd, err := a.buildCommand(adapter.Job{Prompt: "do the thing", Model: "deepseek-v4-pro", Effort: "high"}, "/work", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +138,7 @@ func TestCommand(t *testing.T) {
 		t.Errorf("stdin = %q, %v", stdin, err)
 	}
 
-	cmd, err = a.Command(adapter.Job{Prompt: "p", Model: DefaultModel}, "/work", "session-1")
+	cmd, err = a.buildCommand(adapter.Job{Prompt: "p", Model: DefaultModel}, "/work", "session-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +158,7 @@ func TestPatchFile(t *testing.T) {
 		{"", "off", "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: \"deepseek-flash\"\n    reasoningEffort: \"off\"\n"},
 		{"odd\nmodel: x", "", "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: \"odd\\nmodel: x\"\n"},
 	} {
-		cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p", Model: tc.model, Effort: tc.effort}, worktree, "")
+		cmd, err := (&Adapter{}).buildCommand(adapter.Job{Prompt: "p", Model: tc.model, Effort: tc.effort}, worktree, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -117,19 +176,22 @@ func TestPatchFile(t *testing.T) {
 	}
 }
 
+// TestCommandRefusals covers the builder's own refusals, which no job
+// reaches while Command refuses every job first: an MCP config, an effort
+// dsh has no level for, and a binary that is not there.
 func TestCommandRefusals(t *testing.T) {
 	stubCLI(t)
 	a := &Adapter{}
-	if _, err := a.Command(adapter.Job{Prompt: "p", MCPConfig: "/x/mcp.json"}, "/work", ""); err == nil {
+	if _, err := a.buildCommand(adapter.Job{Prompt: "p", MCPConfig: "/x/mcp.json"}, "/work", ""); err == nil {
 		t.Error("an MCP config was accepted")
 	}
 	for _, effort := range []string{"medium", "xhigh", "none"} {
-		if _, err := a.Command(adapter.Job{Prompt: "p", Effort: effort}, "/work", ""); err == nil || !strings.Contains(err.Error(), "dsh") {
+		if _, err := a.buildCommand(adapter.Job{Prompt: "p", Effort: effort}, "/work", ""); err == nil || !strings.Contains(err.Error(), "dsh") {
 			t.Errorf("effort %q: err = %v", effort, err)
 		}
 	}
 	t.Setenv("PATH", t.TempDir())
-	if _, err := a.Command(adapter.Job{Prompt: "p"}, "/work", ""); err == nil {
+	if _, err := a.buildCommand(adapter.Job{Prompt: "p"}, "/work", ""); err == nil {
 		t.Error("a missing binary was accepted")
 	}
 }
@@ -140,9 +202,9 @@ func TestCommandRefusals(t *testing.T) {
 func TestCommandRefusesAPermissionDshHasNoModeFor(t *testing.T) {
 	stubCLI(t)
 	for _, perm := range []string{"plan", "bypassPermissions", adapter.ToolsAliasPermission([]string{"Bash(go test:*)"}), adapter.ToolsAliasPermission(nil)} {
-		cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p", Permission: perm}, "/work", "")
+		cmd, err := (&Adapter{}).buildCommand(adapter.Job{Prompt: "p", Permission: perm}, "/work", "")
 		if err == nil || cmd != nil || !strings.Contains(err.Error(), `"`+perm+`"`) || !strings.HasPrefix(err.Error(), "dsh: ") {
-			t.Errorf("permission %q: Command = %v, %v; want a refusal naming it", perm, cmd, err)
+			t.Errorf("permission %q: buildCommand = %v, %v; want a refusal naming it", perm, cmd, err)
 		}
 	}
 }
@@ -166,7 +228,7 @@ func TestCommandEnv(t *testing.T) {
 		{true, "read-only", "read-only"},
 		{false, "danger-full-access", "danger-full-access"},
 	} {
-		cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p", Review: tc.review, Permission: tc.perm}, "/work", "")
+		cmd, err := (&Adapter{}).buildCommand(adapter.Job{Prompt: "p", Review: tc.review, Permission: tc.perm}, "/work", "")
 		if err != nil {
 			t.Fatal(err)
 		}

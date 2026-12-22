@@ -29,7 +29,7 @@ func probeWorkRepo(t *testing.T) (root, remote string) {
 func probeHook(t *testing.T, remote, script string) {
 	t.Helper()
 	hook := filepath.Join(remote, "hooks", "pre-receive")
-	if err := os.WriteFile(hook, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(hook, []byte("#!/bin/sh\n"+script)); err != nil {
 		t.Fatal(err)
 	}
 }

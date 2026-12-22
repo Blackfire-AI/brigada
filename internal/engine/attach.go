@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/Blackfire-AI/brigada/internal/adapter"
 )
 
 // attachHoldTTL is how long an attach hold lives without a heartbeat
@@ -13,6 +15,101 @@ import (
 // a bounded silence — long enough for a pause in the chat, short enough
 // that judgment events do not wait on a dead client.
 const attachHoldTTL = 90 * time.Second
+
+// attachSessionKeptUnder bounds, where only the time it ran can tell, the
+// chat that leaves its key's session as it was (chatEndOf).
+const attachSessionKeptUnder = 60 * time.Second
+
+// AttachQuickExitUnder: a CLI that exits sooner was too quick for a chat.
+const AttachQuickExitUnder = 10 * time.Second
+
+// ChatEnd is what the client reports of how an attached chat's CLI ended:
+// whether with an error, how long the CLI that ran last ran, and its proof.
+type ChatEnd struct {
+	Failed bool
+	Ran    time.Duration
+	Proof  adapter.ChatProof
+}
+
+// Released answers a started chat's release: NotStored says the session
+// was started over under the chat, Returned counts the waiting rows that
+// went back to pending, and SessionKept says that the key's session stays
+// as it was by how the chat ended (chatEndOf).
+type Released struct {
+	Answer      Answer
+	NotStored   bool
+	Returned    int64
+	SessionKept bool
+}
+
+// The levels of a hold's sign: created, whoami came, another request came.
+const (
+	signCreated = iota
+	signWhoami
+	signUsed
+)
+
+// MarkHoldUsed records a request made with an attached chat's token;
+// whoami says it was the bridge's own, which no model made.
+func (e *Engine) MarkHoldUsed(hold int64, whoami bool) {
+	level := signUsed
+	if whoami {
+		level = signWhoami
+	}
+	e.noteSign(hold, level)
+}
+
+// noteSign raises a hold's sign to level; it never lowers one.
+func (e *Engine) noteSign(hold int64, level int) {
+	e.signMu.Lock()
+	defer e.signMu.Unlock()
+	if e.signed == nil {
+		e.signed = map[int64]int{}
+	}
+	e.signed[hold] = max(e.signed[hold], level)
+}
+
+// chatEndOf decides what a chat's end means for its hold: unread, that
+// its waiting rows go back to pending, and keep, that the key's session
+// stays as it was. A hold with no sign at all was created before an engine
+// restart and saw no request since. In doubt the rows come back.
+func (e *Engine) chatEndOf(hold int64, end ChatEnd) (unread, keep bool) {
+	e.signMu.Lock()
+	defer e.signMu.Unlock()
+	level, noted := e.signed[hold]
+	short := end.Ran < attachSessionKeptUnder
+	quick := end.Ran < AttachQuickExitUnder
+	switch {
+	case end.Failed:
+		unread = level < signUsed
+		keep = unread && short || end.Proof == adapter.ProofNone ||
+			end.Proof == adapter.ProofBridge && noted && level == signCreated
+	case end.Proof == adapter.ProofBridge && !noted:
+		unread, keep = true, short
+	case end.Proof == adapter.ProofBridge:
+		unread = level == signCreated || level == signWhoami && quick
+		keep = unread
+	case end.Proof == adapter.ProofQuick:
+		unread = level < signUsed && quick
+		keep = unread
+	case end.Proof == adapter.ProofTool:
+		unread = level < signUsed
+	case end.Proof == adapter.ProofNone:
+		unread, keep = true, true
+	}
+	return unread, keep
+}
+
+// dropHoldMark forgets a hold's sign once its release went through: one
+// that failed is tried again and still needs it.
+func (e *Engine) dropHoldMark(hold int64, ans Answer, err error) {
+	if err != nil || ans == AnsGone {
+		return
+	}
+	e.signMu.Lock()
+	defer e.signMu.Unlock()
+	delete(e.signed, hold)
+}
 
 // AttachResult is what Attach hands the caller (§4.2 item 1): the busy
 // answer carries what made it busy — a live turn's id, or a live hold's —
@@ -38,7 +135,13 @@ type AttachResult struct {
 	Effort        string // the foreman's reasoning-effort level; '' = unset
 	SessionID     string // the key's current harness session id; '' = none
 	Prompt        string // the opening prompt
-	ExpiresAt     time.Time
+	// FreshPrompt is the opening prompt with the digest, sent when the
+	// attach resumes a session so the client can open the fresh fallback
+	// with it if the CLI refuses the resume. FreshErr says why composing
+	// it failed; it stays in process and never goes over the wire.
+	FreshPrompt string
+	FreshErr    error
+	ExpiresAt   time.Time
 }
 
 // Attach takes the foreman's key for the user's interactive session with
@@ -65,6 +168,11 @@ func (e *Engine) Attach(ctx context.Context, project int64, force bool) (AttachR
 		res = r
 		return nil
 	})
+	// Only a created hold: a busy answer names the live one, which may
+	// date from before an engine restart.
+	if err == nil && res.Answer == AnsCreated {
+		e.noteSign(res.HoldID, signCreated)
+	}
 	return res, err
 }
 
@@ -93,7 +201,7 @@ func (e *Engine) attachTx(tx *sql.Tx, project int64, force bool, now time.Time) 
 	// The second-attach rule (§4.2 item 1): one live hold at a time, so
 	// two terminals never resume one session at once.
 	var liveHold int64
-	err = tx.QueryRow(`SELECT id FROM attach_holds WHERE project_id = ? AND state = 'live' AND expires_at > ?`,
+	err = tx.QueryRow(`SELECT id FROM attach_holds WHERE project_id = ? AND role_id IS NULL AND state = 'live' AND expires_at > ?`,
 		project, fmtTime(now)).Scan(&liveHold)
 	switch {
 	case err == nil:
@@ -134,8 +242,9 @@ func (e *Engine) attachTx(tx *sql.Tx, project int64, force bool, now time.Time) 
 		Effort:        effort,
 		ExpiresAt:     now.Add(attachHoldTTL),
 	}
-	resHold, err := tx.Exec(`INSERT INTO attach_holds (project_id, state, expires_at, created_at) VALUES (?, 'live', ?, ?)`,
-		project, fmtTime(res.ExpiresAt), fmtTime(now))
+	resHold, err := tx.Exec(`INSERT INTO attach_holds (project_id, session_gen, state, expires_at, created_at)
+		SELECT id, foreman_session_gen, 'live', ?, ? FROM projects WHERE id = ?`,
+		fmtTime(res.ExpiresAt), fmtTime(now), project)
 	if err != nil {
 		return AttachResult{}, fmt.Errorf("create the attach hold of project %d: %w", project, err)
 	}
@@ -166,21 +275,27 @@ func (e *Engine) attachTx(tx *sql.Tx, project int64, force bool, now time.Time) 
 		return AttachResult{}, fmt.Errorf("read the session of %s: %w", key, err)
 	}
 	// The opening prompt is the composition a headless turn gets (§4.2
-	// item 1): the instructions, then the wake template with the pending
-	// events verbatim. Marking them delivered to the hold is the same
-	// move the wake makes for a turn, with the hold in job_id's place —
-	// and job_id cleared: a forced attach takes rows a cancelled turn
-	// carried, and the stale job_id would send the recovery's heal after
-	// them (§13) while the hold still lives.
-	inbox, err := pendingInboxTx(tx, project)
+	// item 1): the instructions, then the wake template with the bounded
+	// inbox selection. Marking only the rows the prompt carried delivered
+	// to the hold is the same move the wake makes for a turn, with the
+	// hold in job_id's place — and job_id cleared: a forced attach takes
+	// rows a cancelled turn carried, and the stale job_id would send the
+	// recovery's heal after them (§13) while the hold still lives. The
+	// rows that did not fit stay pending, so releaseAttach consumes only
+	// what the chat was shown.
+	inbox, carried, err := selectForemanInboxTx(tx, project)
 	if err != nil {
 		return AttachResult{}, err
 	}
 	if res.Prompt, err = foremanPromptTx(tx, e.cfg.Review.Family, project, inbox, now); err != nil {
 		return AttachResult{}, err
 	}
-	if _, err := tx.Exec(`UPDATE foreman_inbox SET state = ?, hold_id = ?, job_id = NULL WHERE project_id = ? AND state = ?`,
-		inboxDelivered, res.HoldID, project, inboxPending); err != nil {
+	if res.SessionID != "" {
+		res.FreshPrompt, res.FreshErr = e.freshForemanPromptTx(tx, project, inbox, now)
+	}
+	if _, err := tx.Exec(`UPDATE foreman_inbox SET state = ?, hold_id = ?, job_id = NULL WHERE project_id = ? AND state = ?
+		AND event_id IN (`+idMarks(carried)+`)`,
+		append([]any{inboxDelivered, res.HoldID, project, inboxPending}, idsToAny(carried)...)...); err != nil {
 		return AttachResult{}, fmt.Errorf("deliver the inbox of project %d to hold %d: %w", project, res.HoldID, err)
 	}
 	_, err = appendEventTx(tx, evForemanAttached, project, 0, 0,
@@ -229,30 +344,48 @@ func (e *Engine) AttachHeartbeat(ctx context.Context, holdID int64) (Answer, tim
 // ReleaseAttach ends an attached chat (§4.2 item 1). The session id the
 // client ended on is written back to the key's sessions row — created if
 // the key never had one — because a resume forks session ids, and the
-// next wake must resume the id the chat actually reached. The rows
+// next wake must resume the id the chat actually reached. A session
+// started over while the chat was open stays as it is instead, and
+// notStored is set (writeBackSessionTx). The rows
 // delivered to the hold are consumed: the attached foreman read them, or
 // the chat would not end on them. The hold's token is revoked, and the
 // wake is re-evaluated, for the events that arrived while the hold lived
-// and were never read. A release that arrives after the hold lapsed —
-// the laptop slept through the expiry — still writes the session id (the
+// and were never read. A chat that chatEndOf finds unread read nothing: its
+// rows go back to pending uncounted; it also says when the session stays. A release that arrives after the hold lapsed —
+// the laptop slept through the expiry — treats the session id alike (the
 // chat forked it whatever the engine did about the hold) and answers
 // expired; the expiry has already returned the rows, revoked the token
 // and re-evaluated the wake, and no detach is logged for a hold that was
 // not live to detach.
-func (e *Engine) ReleaseAttach(ctx context.Context, holdID int64, sessionID string) (Answer, error) {
-	var ans Answer
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
+func (e *Engine) ReleaseAttach(ctx context.Context, holdID int64, sessionID string, end ChatEnd) (Released, error) {
+	return e.releaseAttach(ctx, holdID, sessionID, false, end)
+}
+
+// ReleaseUnstartedAttach releases a hold whose CLI never started a chat
+// (§4.2 item 1): the rows its opening prompt took go back to pending
+// with no attempt counted, the tokens are revoked, the hold is released
+// at once, the key's session row stays as it was, and the foreman's wake
+// is evaluated again. No hold is left to lapse.
+func (e *Engine) ReleaseUnstartedAttach(ctx context.Context, holdID int64) (Answer, error) {
+	res, err := e.releaseAttach(ctx, holdID, "", true, ChatEnd{})
+	return res.Answer, err
+}
+
+func (e *Engine) releaseAttach(ctx context.Context, holdID int64, sessionID string, unstarted bool, end ChatEnd) (res Released, err error) {
+	unread, keep := e.chatEndOf(holdID, end)
+	err = e.store.Update(ctx, func(tx *sql.Tx) error {
+		res = Released{}
 		now := e.cfg.Now()
 		if _, err := e.sweepTx(tx, now); err != nil {
 			return err
 		}
 		var project int64
 		var state string
-		err := tx.QueryRow("SELECT project_id, state FROM attach_holds WHERE id = ?", holdID).
+		err = tx.QueryRow("SELECT project_id, state FROM attach_holds WHERE id = ?", holdID).
 			Scan(&project, &state)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			ans = AnsGone
+			res.Answer = AnsGone
 			return nil
 		case err != nil:
 			return fmt.Errorf("read attach hold %d: %w", holdID, err)
@@ -260,27 +393,41 @@ func (e *Engine) ReleaseAttach(ctx context.Context, holdID int64, sessionID stri
 			// The late release's one duty: the write-back. The id the chat
 			// ended on outlives the hold, because the next wake resumes
 			// the key's session and the chat is what moved it.
-			if sessionID != "" {
-				if err := upsertSessionTx(tx, fmt.Sprintf("foreman:%d", project), 0, sessionID, now); err != nil {
+			res.SessionKept = keep
+			if !unstarted && !keep && sessionID != "" {
+				if res.NotStored, err = writeBackSessionTx(tx, holdID, fmt.Sprintf("foreman:%d", project), sessionID, now); err != nil {
 					return err
 				}
 			}
-			ans = AnsExpired
+			res.Answer = AnsExpired
 			return nil
 		case state != "live":
-			ans = AnsGone
+			res.Answer = AnsGone
 			return nil
 		}
-		if _, err := tx.Exec(`UPDATE foreman_inbox SET state = ? WHERE hold_id = ? AND state = ?`,
-			inboxConsumed, holdID, inboxDelivered); err != nil {
-			return fmt.Errorf("consume the inbox delivered to hold %d: %w", holdID, err)
+		to := inboxConsumed
+		if unstarted || unread {
+			to = inboxPending
 		}
-		// The write-back (§4.2): resume forks session ids, so the key's
-		// row must carry the id the attached chat ended on. The runner
-		// is no engine's — an attached chat runs in the user's own
-		// terminal — so the row holds the session id alone.
-		if err := upsertSessionTx(tx, fmt.Sprintf("foreman:%d", project), 0, sessionID, now); err != nil {
-			return err
+		rows, err := tx.Exec(`UPDATE foreman_inbox SET state = ? WHERE hold_id = ? AND state = ?`,
+			to, holdID, inboxDelivered)
+		if err != nil {
+			return fmt.Errorf("settle the inbox delivered to hold %d: %w", holdID, err)
+		}
+		if unread {
+			if res.Returned, err = rows.RowsAffected(); err != nil {
+				return fmt.Errorf("count the inbox returned by hold %d: %w", holdID, err)
+			}
+		}
+		res.SessionKept = keep
+		if !unstarted && !keep {
+			// The write-back (§4.2): resume forks session ids, so the key's
+			// row must carry the id the attached chat ended on. The runner
+			// is no engine's — an attached chat runs in the user's own
+			// terminal — so the row holds the session id alone.
+			if res.NotStored, err = writeBackSessionTx(tx, holdID, fmt.Sprintf("foreman:%d", project), sessionID, now); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec("DELETE FROM hold_tokens WHERE hold_id = ?", holdID); err != nil {
 			return fmt.Errorf("revoke the hold token of hold %d: %w", holdID, err)
@@ -288,15 +435,35 @@ func (e *Engine) ReleaseAttach(ctx context.Context, holdID int64, sessionID stri
 		if _, err := tx.Exec("UPDATE attach_holds SET state = 'released' WHERE id = ?", holdID); err != nil {
 			return fmt.Errorf("release attach hold %d: %w", holdID, err)
 		}
-		if _, err := appendEventTx(tx, evForemanDetached, project, 0, 0, eventPayload{Hold: holdID}, now); err != nil {
+		// A chat that never started, or whose rows came back unread, ran
+		// nothing (announceForemanStopTx).
+		if _, err := appendEventTx(tx, evForemanDetached, project, 0, 0, eventPayload{Hold: holdID, NeverRan: unstarted || unread}, now); err != nil {
 			return err
 		}
-		ans = AnsOK
+		res.Answer = AnsOK
 		// Events that arrived while the hold lived and were not read
 		// through `events` get their wake now (§4.2 item 1).
 		return e.wakeForemanTx(tx, project, now)
 	})
-	return ans, err
+	e.dropHoldMark(holdID, res.Answer, err)
+	return res, err
+}
+
+// writeBackSessionTx stores the id a chat ended on as the key's session,
+// unless the session generation moved on since the attach — a change of
+// harness, or a rotation; a missing one counts as moved. The row then stays
+// as it is, and notStored reports the id withheld.
+func writeBackSessionTx(tx *sql.Tx, holdID int64, key, sessionID string, now time.Time) (notStored bool, err error) {
+	var same bool
+	if err := tx.QueryRow(`SELECT COALESCE(h.session_gen = COALESCE(r.session_gen, p.foreman_session_gen), 0)
+		FROM attach_holds h LEFT JOIN roles r ON r.id = h.role_id LEFT JOIN projects p ON p.id = h.project_id
+		WHERE h.id = ?`, holdID).Scan(&same); err != nil {
+		return false, fmt.Errorf("compare the session generation of attach hold %d: %w", holdID, err)
+	}
+	if !same {
+		return sessionID != "", nil
+	}
+	return false, upsertSessionTx(tx, key, 0, sessionID, now)
 }
 
 // ForemanEvents reads the project's pending inbox (§4.2): the one check
@@ -331,6 +498,32 @@ func (e *Engine) ForemanEvents(ctx context.Context, project int64) (ForemanInbox
 		return nil
 	})
 	return inbox, err
+}
+
+// ForemanEventsAgain is the events long poll asking again after its
+// first ForemanEvents came back empty (§4.2, §12.3). It looks at the
+// inbox without the sweep, read-only, and runs ForemanEvents — sweep,
+// read and consume — only once something is pending: a retry that swept
+// every time would sweep the store five times a second for as long as a
+// chat stays attached. What only the sweep would add is seen by the
+// poll's next first ask or the engine's own sweep tick.
+func (e *Engine) ForemanEventsAgain(ctx context.Context, project int64) (ForemanInbox, error) {
+	var pending bool
+	err := e.store.View(ctx, func(tx *sql.Tx) error {
+		if err := activeProjectTx(tx, project); err != nil {
+			return err
+		}
+		inbox, err := pendingInboxTx(tx, project)
+		if err != nil {
+			return err
+		}
+		pending = !inbox.Empty()
+		return nil
+	})
+	if err != nil || !pending {
+		return ForemanInbox{}, err
+	}
+	return e.ForemanEvents(ctx, project)
 }
 
 // HoldTokenScope resolves the secret of an attach hold's foreman token to

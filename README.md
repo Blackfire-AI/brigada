@@ -51,7 +51,7 @@ The operator writes the spec, asks brigada to implement it, watches the work, ve
 
 brigada drives the official coding-agent CLIs you already use, each signed in with your own account. The foreman plans the work, the dispatcher chooses an available agent, checks run against the result, a reviewer inspects it, and brigada lands approved tasks. It records every outcome locally so later choices improve.
 
-Workers run locally in git worktrees under your harness permissions. Use brigada only with repositories you trust; agents and checks can reach the credentials and network access you give them. See [SECURITY.md](SECURITY.md) and [the guide](docs/GUIDE.md) for permissions, supported harnesses, and configuration.
+Workers run locally in git worktrees, and a headless job (a worker, a reviewer or a foreman turn) runs isolated from your personal harness configuration as far as the design documents, its residuals included ([SECURITY.md](SECURITY.md)); on macOS a headless claude job still loads your claude settings, plugins, hooks and instructions; its scope comes from each agent's `permission=` (a foreman turn's from brigada's own per-harness flags and settings instead) and the settings you configure explicitly. Workers keep their model sign-in, while checks and setup commands get neither it nor your forge credentials, and all of it is still code running as you with network access, so use brigada only with repositories you trust. See [SECURITY.md](SECURITY.md) and [the guide](docs/GUIDE.md) for permissions, supported harnesses, and configuration.
 
 ## Configure with `brigada init`
 
@@ -83,7 +83,7 @@ To skip the operator, run `brigada attach` inside the repository. Your attached 
 
 ## No telemetry
 
-brigada sends no usage data, analytics, or crash reports anywhere and runs no hosted service. The agent CLIs still send prompts and code to their model providers under your account. The runner pushes work to your git remote, and GitHub issue reads and configured notification webhooks make network calls.
+brigada sends no usage data, analytics, or crash reports anywhere and runs no hosted service. The agent CLIs still send prompts and code to their model providers under your account. brigada itself pushes to and fetches from your git remotes, reads your issue tracker, pushes a release's branches and merge when you ask for one, and pushes the scratch ref `brigada init` and `brigada doctor` probe to your remote and deletes it.
 
 [docs/TERMS.md](docs/TERMS.md) lists everything that leaves your machine and how credentials are handled.
 

@@ -13,20 +13,22 @@ import (
 
 // The reasons an agent is broken (§8 "Health"). The runner-stale one is
 // the only one the runner's return clears, and repeated failures the only
-// one a probe clears; auth and a rejected model wait for the user's
-// reset. A rejected model's reason carries the provider's words after
-// the constant.
+// one a probe clears; auth, a rejected model, a refused setting and an
+// outdated Claude Code wait for the user's reset. A rejected model's
+// reason carries the provider's words after the constant; a refused
+// setting's is settingReason and an outdated CLI's is cliTooOldReason.
 const (
-	brokenAuth     = "auth"
-	brokenModel    = "model rejected"
-	brokenFailures = "repeated failures"
-	brokenStale    = "runner stale"
+	brokenAuth      = "auth"
+	brokenModel     = "model rejected"
+	brokenFailures  = "repeated failures"
+	brokenStale     = "runner stale"
+	brokenCLITooOld = "CLI too old"
 )
 
 // Shipped defaults of the quota and health settings (§8).
 const (
 	// defaultLimitCooling is how long a limit with no known reset cools
-	// the account: a known reset may name hours, an unknown one is
+	// the quota scope: a known reset may name hours, an unknown one is
 	// retried sooner.
 	defaultLimitCooling = 30 * time.Minute
 	// defaultFailureStreak is how many consecutive failed completions
@@ -42,6 +44,15 @@ const (
 	// failed ones (§8 "Health").
 	defaultProbeMaxDelay = 1 * time.Hour
 )
+
+// ErrorKindPromptTooBig sorts a completion's Error as a prompt the
+// agent's CLI could not be started with (§5.2): the CLI takes the prompt
+// as a command-line argument, and the system refuses a command of that
+// size. The CLI never ran, so the failure is no verdict on the agent and
+// never counts toward the failure streak; and the same prompt would meet
+// the same limit again, so it is no infrastructure failure: it gets no
+// infra backoff and ends an infra streak like any other kind.
+const ErrorKindPromptTooBig = "prompt_too_big"
 
 // maxModelReason bounds the provider's words kept in a model-rejected
 // agent's reason.
@@ -65,14 +76,50 @@ func isModelReason(reason string) bool {
 	return reason == brokenModel || strings.HasPrefix(reason, brokenModel+": ")
 }
 
+// harnessRefusalPrefix is how the refusal of a whole harness shows in the
+// text of its adapter.SettingError: Error() is "unusable setting " + Var +
+// ": " + Text, and a harness refused whole is named by its Var
+// "harness=<name>", as the dsh adapter's is (§5.2).
+const harnessRefusalPrefix = "unusable setting harness="
+
+// settingReason is the broken reason of an agent whose adapter refused a
+// setting (adapter.SettingError): the error on one line, whole, then the
+// one command that brings the agent back. Two cases. A setting of the
+// user's ends "; fix it, then `brigada agents reset <harness>/<model>`".
+// A harness refused whole, told by the text beginning with
+// harnessRefusalPrefix, has no setting of the user's to fix: its reason
+// keeps the adapter's text, the way back first, and ends by saying the
+// agent stays out of rotation until brigada can isolate the harness, then
+// the same reset command. In both the backticked command is the very last
+// thing in the string, and internal/notify's banner keeps the ending
+// whole from its marker.
+func settingReason(errText, harness, model string) string {
+	text := foldSpace(errText)
+	if strings.HasPrefix(text, harnessRefusalPrefix) {
+		return text + "; the agent stays out of rotation until brigada can isolate this harness; once one exists, bring it back with `brigada agents reset " + harness + "/" + model + "`"
+	}
+	return text + "; fix it, then `brigada agents reset " + harness + "/" + model + "`"
+}
+
+// cliTooOldReason is the broken reason of an agent whose Claude Code is
+// older than --tools: the constant, brigada's own words, then the reset.
+func cliTooOldReason(harness, model string) string {
+	return brokenCLITooOld + ": Claude Code has no `--tools`, which limits a turn's tools; update it, then `brigada agents reset " + harness + "/" + model + "`"
+}
+
+func isCLITooOldReason(reason string) bool {
+	return strings.HasPrefix(reason, brokenCLITooOld+": ")
+}
+
 // ErrNoAgent is the reset's refusal when no registered agent matches
 // the harness and model named.
 var ErrNoAgent = errors.New("no such agent")
 
 // agentOutcomeTx keeps the quota and health states (§8) from what a
 // job completion of any kind shows — work, fix, review or foreman: a
-// limit cools the account, an auth error or a streak of failures marks
-// the agent broken. A job that ran
+// limit cools its quota scope or one model line in it, an auth error, a
+// rejected model, a refused setting, an outdated CLI or a streak of failures
+// marks the agent broken. A job that ran
 // on no recorded agent, or a completion without an error, changes
 // nothing.
 func (e *Engine) agentOutcomeTx(tx *sql.Tx, job *jobRow, c Completion, now time.Time) error {
@@ -82,13 +129,10 @@ func (e *Engine) agentOutcomeTx(tx *sql.Tx, job *jobRow, c Completion, now time.
 	switch c.ErrorKind {
 	case "limit":
 		// A limit is quota, not health: it never counts toward the
-		// failure streak. Any job's limit cools the account it ran on, a
-		// foreman turn's included (§4.4: a foreman limit-hit cools that
-		// account): the quota the CLI names is the account's, so the task
-		// workers sharing its label cool with the foreman, the dispatcher
-		// serves another tier's agents instead of walking into the same
-		// wall, and the status shows every agent of the account cooling
-		// until the reset.
+		// failure streak. Any job's limit cools the quota scope it ran on,
+		// a foreman turn's included (§4.4). A limit naming one model line
+		// cools that line plus the failed agent; the scope's other models
+		// remain eligible.
 		return e.coolAccountTx(tx, job, c, now)
 	case "balance":
 		// A spent balance is the same quota's permanent face: the account
@@ -100,11 +144,23 @@ func (e *Engine) agentOutcomeTx(tx *sql.Tx, job *jobRow, c Completion, now time.
 		return e.markBrokenTx(tx, job, job.AgentID, brokenAuth, now)
 	case string(adapter.ErrModel):
 		return e.markBrokenTx(tx, job, job.AgentID, modelReason(c.Error), now)
-	case ErrorKindSetup, ErrorKindInfra, ErrorKindPublish, ErrorKindBranchGuard:
+	case string(adapter.ErrSetting), string(adapter.ErrCLITooOld):
+		var harness, model string
+		err := tx.QueryRow("SELECT harness, model FROM agents WHERE id = ?", job.AgentID).Scan(&harness, &model)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("read agent %d: %w", job.AgentID, err)
+		}
+		if c.ErrorKind == string(adapter.ErrCLITooOld) {
+			return e.markBrokenTx(tx, job, job.AgentID, cliTooOldReason(harness, model), now)
+		}
+		return e.markBrokenTx(tx, job, job.AgentID, settingReason(c.Error, harness, model), now)
+	case ErrorKindSetup, ErrorKindInfra, ErrorKindPublish, ErrorKindBranchGuard, ErrorKindPromptTooBig, string(adapter.ErrResumeFailed):
 		// The environment or the runner's own plumbing failed, not the
 		// agent (§5.7, §5.1), the runner's push of a sound run's branch
-		// did (§5.4), or the branch guard refused what the worker left
-		// (§5.2): the failure is neither quota nor health, and never
+		// did (§5.4), the branch guard refused what the worker left
+		// (§5.2), the prompt was too big to start the CLI with (§5.2),
+		// or the CLI no longer knows the session the job resumed
+		// (§5.6): the failure is neither quota nor health, and never
 		// counts toward the streak.
 		return nil
 	}
@@ -113,13 +169,15 @@ func (e *Engine) agentOutcomeTx(tx *sql.Tx, job *jobRow, c Completion, now time.
 	// stalled jobs on the agent, newest first — less the failures that
 	// are not the agent's health: setup and infra (the environment), a
 	// publish failure (the runner's push of a sound run's branch, §5.4),
-	// a branch guard refusal (§5.2) and a limit or a spent balance (quota), each of which sits between
-	// real failures without padding or masking them.
+	// a branch guard refusal (§5.2), a prompt too big to start the CLI
+	// with (§5.2), a resume the CLI refused as unknown (§5.6) and a
+	// limit or a spent balance (quota), each of which sits between real
+	// failures without padding or masking them.
 	n := e.cfg.FailureStreak
 	rows, err := tx.Query(`SELECT status FROM jobs
 		WHERE agent_id = ? AND status IN ('done', 'failed', 'stalled')
-		AND NOT (status = 'failed' AND (result LIKE '%"error":"setup failed%' OR error_kind IN (?, ?, ?, ?, ?)))
-		ORDER BY updated_at DESC, id DESC LIMIT ?`, job.AgentID, ErrorKindInfra, ErrorKindPublish, ErrorKindBranchGuard, string(adapter.ErrLimit), string(adapter.ErrBalance), n)
+		AND NOT (status = 'failed' AND (result LIKE '%"error":"setup failed%' OR error_kind IN (?, ?, ?, ?, ?, ?, ?)))
+		ORDER BY updated_at DESC, id DESC LIMIT ?`, job.AgentID, ErrorKindInfra, ErrorKindPublish, ErrorKindBranchGuard, ErrorKindPromptTooBig, string(adapter.ErrResumeFailed), string(adapter.ErrLimit), string(adapter.ErrBalance), n)
 	if err != nil {
 		return fmt.Errorf("count the failures of agent %d: %w", job.AgentID, err)
 	}
@@ -146,23 +204,35 @@ func (e *Engine) agentOutcomeTx(tx *sql.Tx, job *jobRow, c Completion, now time.
 }
 
 // limitResetCap bounds how far a completion's reset time may cool the
-// account: a window further out than eight days is a suspicious parse,
+// quota scope: a window further out than eight days is a suspicious parse,
 // not a quota window (§8), and cools no longer than the cap.
 const limitResetCap = 8 * 24 * time.Hour
 
-// coolAccountTx cools every agent sharing the failed job's agent's
-// quota scope (§8 "Quota"): until the completion's reset time when it
-// lies ahead, else now plus the configured default. A reset beyond
-// eight days out is suspect and capped there.
+// cappedReset reads a completion's reset time: known is false when the
+// time does not parse or has passed, and a time further out than the
+// cap is brought back to it, so one suspect parse never holds an agent,
+// a role or the foreman past eight days.
+func cappedReset(c Completion, now time.Time) (t time.Time, known bool) {
+	at, err := time.Parse(time.RFC3339, c.LimitUntil)
+	if err != nil || !at.After(now) {
+		return time.Time{}, false
+	}
+	if at.Sub(now) > limitResetCap {
+		at = now.Add(limitResetCap)
+	}
+	return at, true
+}
+
+// coolAccountTx cools the failed job's agent's quota scope, or only the
+// known model line its completion names plus the failed agent (§8 "Quota"):
+// until the completion's reset time when it lies ahead, else now plus the
+// configured default. A reset beyond eight days out is suspect and capped.
 func (e *Engine) coolAccountTx(tx *sql.Tx, job *jobRow, c Completion, now time.Time) error {
 	until := now.Add(e.cfg.LimitCooling)
-	if t, err := time.Parse(time.RFC3339, c.LimitUntil); err == nil && t.After(now) {
+	if t, known := cappedReset(c, now); known {
 		until = t
-		if t.Sub(now) > limitResetCap {
-			until = now.Add(limitResetCap)
-		}
 	}
-	return e.coolUntilTx(tx, job, until, now)
+	return e.coolUntilTx(tx, job, until, adapter.QuotaModelLine(c.LimitModel), now)
 }
 
 // coolBalanceTx cools the quota scope of a spent balance (§8 "Quota"):
@@ -172,17 +242,19 @@ func (e *Engine) coolAccountTx(tx *sql.Tx, job *jobRow, c Completion, now time.T
 // again. A reset time the completion carried anyway is not honored: an
 // empty account stays empty past any clock.
 func (e *Engine) coolBalanceTx(tx *sql.Tx, job *jobRow, now time.Time) error {
-	return e.coolUntilTx(tx, job, now.Add(limitResetCap), now)
+	return e.coolUntilTx(tx, job, now.Add(limitResetCap), "", now)
 }
 
-// coolUntilTx stamps cooling_until on every agent sharing the failed
-// job's agent's quota scope (§8 "Quota"): the scope when it has one, the
-// account label otherwise — an old agent with no scope shares its quota
-// with its account, as it always did. A scope or account already cooling
-// past that keeps its later deadline. An agent with neither shares its
-// quota with no one and cools alone. One plain event names the account
-// and the deadline; no inbox, no wake.
-func (e *Engine) coolUntilTx(tx *sql.Tx, job *jobRow, until, now time.Time) error {
+// coolUntilTx stamps cooling_until on agents sharing the failed job's
+// agent's quota scope (§8 "Quota"): the scope when it has one, the account
+// label otherwise — an old agent with no scope shares its quota with its
+// account, as it always did. A model line narrows that to the line's agents,
+// with the failed agent always included; an empty or unknown line means the
+// whole scope. An agent with neither scope nor account cools alone. A later
+// deadline already standing keeps its own model mark. A deadline this call
+// moves takes this call's mark, empty for the whole scope. One plain event
+// names the pool, model line and deadline; no inbox, no wake.
+func (e *Engine) coolUntilTx(tx *sql.Tx, job *jobRow, until time.Time, modelLine string, now time.Time) error {
 	var scope, account string
 	if err := tx.QueryRow("SELECT quota_scope, account FROM agents WHERE id = ?", job.AgentID).Scan(&scope, &account); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -194,10 +266,8 @@ func (e *Engine) coolUntilTx(tx *sql.Tx, job *jobRow, until, now time.Time) erro
 	if key == "" {
 		key = account
 	}
-	untilStr := fmtTime(until)
-	query := `UPDATE agents SET cooling_until = ?, updated_at = ?
-		WHERE (cooling_until IS NULL OR cooling_until < ?) AND `
-	args := []any{untilStr, fmtTime(now), untilStr}
+	query := "SELECT id, model FROM agents WHERE "
+	args := []any{}
 	if key == "" {
 		query += "id = ?"
 		args = append(args, job.AgentID)
@@ -205,11 +275,38 @@ func (e *Engine) coolUntilTx(tx *sql.Tx, job *jobRow, until, now time.Time) erro
 		query += "(CASE WHEN quota_scope <> '' THEN quota_scope ELSE account END) = ?"
 		args = append(args, key)
 	}
-	if _, err := tx.Exec(query, args...); err != nil {
-		return fmt.Errorf("cool quota scope %q: %w", key, err)
+	rows, err := tx.Query(query+" ORDER BY id", args...)
+	if err != nil {
+		return fmt.Errorf("list quota scope %q: %w", key, err)
 	}
-	_, err := appendEventTx(tx, evAgentCooling, job.ProjectID, job.TaskID, job.ID,
-		eventPayload{Account: account, QuotaScope: scope, Until: untilStr}, now)
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		var model string
+		if err := rows.Scan(&id, &model); err != nil {
+			rows.Close()
+			return fmt.Errorf("list quota scope %q: %w", key, err)
+		}
+		if modelLine == "" || id == job.AgentID || adapter.QuotaModelLine(model) == modelLine {
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("list quota scope %q: %w", key, err)
+	}
+	rows.Close()
+
+	untilStr := fmtTime(until)
+	for _, id := range ids {
+		if _, err := tx.Exec(`UPDATE agents SET cooling_until = ?, cooling_model = ?, updated_at = ?
+			WHERE id = ? AND (cooling_until IS NULL OR cooling_until < ?)`,
+			untilStr, modelLine, fmtTime(now), id, untilStr); err != nil {
+			return fmt.Errorf("cool agent %d in quota scope %q: %w", id, key, err)
+		}
+	}
+	_, err = appendEventTx(tx, evAgentCooling, job.ProjectID, job.TaskID, job.ID,
+		eventPayload{Account: account, QuotaScope: scope, CoolingModel: modelLine, Until: untilStr}, now)
 	return err
 }
 
@@ -219,8 +316,8 @@ func (e *Engine) coolUntilTx(tx *sql.Tx, job *jobRow, until, now time.Time) erro
 // reason over, so the runner's return does not clear what the agent's
 // own failures earned. A failure streak also schedules the probe that
 // may bring the agent back by itself (§8 "Health"): the first probe is
-// ProbeDelay out, and the schedule stays empty for auth, rejected-model and stale
-// reasons, which never probe.
+// ProbeDelay out, and the schedule stays empty for auth, rejected-model,
+// refused-setting, outdated-CLI and stale reasons, which never probe.
 func (e *Engine) markBrokenTx(tx *sql.Tx, job *jobRow, agent int64, reason string, now time.Time) error {
 	var harness, model, health, why string
 	if err := tx.QueryRow("SELECT harness, model, health, health_reason FROM agents WHERE id = ?", agent).
@@ -349,7 +446,7 @@ func (e *Engine) ResetAgents(ctx context.Context, harness, model string) (int, e
 		if _, err := e.sweepTx(tx, now); err != nil {
 			return err
 		}
-		res, err := tx.Exec(`UPDATE agents SET health = 'ready', health_reason = '', cooling_until = NULL,
+		res, err := tx.Exec(`UPDATE agents SET health = 'ready', health_reason = '', cooling_until = NULL, cooling_model = '',
 			probe_at = '', probe_delay = 0, updated_at = ?
 			WHERE harness = ? AND model = ?`, fmtTime(now), harness, model)
 		if err != nil {
@@ -391,8 +488,8 @@ type Probe struct {
 
 // DueProbes lists the runner's agents broken by repeated failures whose
 // next probe is due (§8 "Health"), for the runner to probe and report.
-// An auth-broken agent — which waits for the user's reset — is never
-// listed, and neither is a failure-broken one whose probe time has not
+// An agent that waits for the user's reset (auth, a rejected model, a
+// refused setting, an outdated CLI) is never listed, and neither is a failure-broken one whose probe time has not
 // arrived.
 func (e *Engine) DueProbes(ctx context.Context, runner int64) ([]Probe, error) {
 	var out []Probe
@@ -485,13 +582,15 @@ type CoolingAgent struct {
 	// QuotaScope is the pool the cooling spans; empty when the agent has
 	// none and cools with its account.
 	QuotaScope string `json:"quota_scope,omitempty"`
-	Until      string `json:"until"`
+	// CoolingModel is the one model line cooling in the pool, empty for all.
+	CoolingModel string `json:"cooling_model,omitempty"`
+	Until        string `json:"until"`
 }
 
 // statusCoolingTx lists the agents cooling at now that are not broken
 // (a broken agent is in the needs-you queue instead).
 func statusCoolingTx(tx *sql.Tx, now time.Time) ([]CoolingAgent, error) {
-	rows, err := tx.Query(`SELECT id, harness, model, account, quota_scope, cooling_until FROM agents
+	rows, err := tx.Query(`SELECT id, harness, model, account, quota_scope, cooling_model, cooling_until FROM agents
 		WHERE health = 'ready' AND cooling_until > ? ORDER BY id`, fmtTime(now))
 	if err != nil {
 		return nil, fmt.Errorf("list the cooling agents: %w", err)
@@ -500,7 +599,7 @@ func statusCoolingTx(tx *sql.Tx, now time.Time) ([]CoolingAgent, error) {
 	out := []CoolingAgent{}
 	for rows.Next() {
 		var a CoolingAgent
-		if err := rows.Scan(&a.ID, &a.Harness, &a.Model, &a.Account, &a.QuotaScope, &a.Until); err != nil {
+		if err := rows.Scan(&a.ID, &a.Harness, &a.Model, &a.Account, &a.QuotaScope, &a.CoolingModel, &a.Until); err != nil {
 			return nil, fmt.Errorf("list the cooling agents: %w", err)
 		}
 		out = append(out, a)

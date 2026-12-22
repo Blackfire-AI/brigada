@@ -9,13 +9,21 @@ import (
 	"github.com/Blackfire-AI/brigada/internal/defaults"
 )
 
+// mustRole reads the fixture project's role the way the engine's own
+// readers do — roleInstructionTx, the step the status read and an
+// import's removal and role-file steps share — in a read transaction,
+// failing the test on an error.
 func mustRole(t *testing.T, e *env, role string) *RoleInstruction {
 	t.Helper()
-	ri, err := e.eng.RoleInstruction(e.ctx, envRepo, role)
-	if err != nil || ri == nil {
-		t.Fatalf("read %s instructions: %v, %+v", role, err, ri)
+	var ri RoleInstruction
+	if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+		var err error
+		ri, err = roleInstructionTx(tx, e.project, envRepo, role)
+		return err
+	}); err != nil {
+		t.Fatalf("read %s instructions: %v", role, err)
 	}
-	return ri
+	return &ri
 }
 
 // mustSetRole sets a role text, failing the test on a refusal.
@@ -28,12 +36,15 @@ func mustSetRole(t *testing.T, e *env, role, text string) *RoleInstruction {
 	return ri
 }
 
-// TestRoleInstructionStates: a role starts not configured, with no text
+// TestRoleInstructionTxStates: a role starts not configured, with no text
 // of its own — at run time the engine never falls back to a text in the
 // binary (§5.9); a set makes it a file text with local provenance; an
 // empty set is an empty-by-choice mark that suppresses the default; the
-// worker role mirrors the instructions setting.
-func TestRoleInstructionStates(t *testing.T) {
+// worker role mirrors the instructions setting. Each read is
+// roleInstructionTx, the step the engine's readers run. A role no map
+// may name is refused at the import, and a repo without a project has no
+// stored role for the import's first read to find.
+func TestRoleInstructionTxStates(t *testing.T) {
 	e := newEnv(t)
 	ri := mustRole(t, e, RoleForeman)
 	if ri.State != RoleStateNotConfigured || ri.Source != SourceDefault || ri.Text != "" || ri.Bytes != 0 || ri.Digest != instructionsDigest("") || ri.Version != "" {
@@ -69,15 +80,18 @@ func TestRoleInstructionStates(t *testing.T) {
 		t.Errorf("instructions setting after an empty worker set = %+v, want none/default", sv)
 	}
 
-	if _, err := e.eng.RoleInstruction(e.ctx, envRepo, "boss"); err == nil || !strings.Contains(err.Error(), "unknown role") {
-		t.Errorf("unknown role err = %v, want unknown role", err)
+	if _, err := e.eng.ImportProject(e.ctx, envRepo, cfgFile(""), nil, map[string]string{"boss": "x"}, nil, true); !errors.Is(err, ErrInvalidSetting) || !strings.Contains(err.Error(), "unknown role") {
+		t.Errorf("an import naming an unknown role: err = %v, want ErrInvalidSetting, unknown role", err)
 	}
-	if _, err := e.eng.RoleInstruction(e.ctx, envRepo, RoleForeman); err != nil {
-		t.Fatalf("read role: %v", err)
-	}
-	missing, err := e.eng.RoleInstruction(e.ctx, "https://example.invalid/none.git", RoleForeman)
-	if err != nil || missing != nil {
-		t.Errorf("role of a repo without a project = %+v, %v; want nil, nil", missing, err)
+	// The foreman reads back without error after the refusals.
+	mustRole(t, e, RoleForeman)
+	var stored map[string]RoleInstruction
+	if err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		var err error
+		stored, err = storedRetroRolesTx(tx, "https://example.invalid/none.git")
+		return err
+	}); err != nil || stored != nil {
+		t.Errorf("the stored roles of a repo without a project = %v, %v; want none, no error", stored, err)
 	}
 }
 
@@ -137,7 +151,21 @@ func TestSettingsSyncWorkerRoleRow(t *testing.T) {
 	}
 }
 
-// TestUnimportRoleFiles: an import whose request no longer configures a
+// unimportRoleFiles runs the import's role-removal step
+// (unimportRoleFilesTx) for the repo in the same kind of write
+// transaction production uses.
+func (e *env) unimportRoleFiles(repoURL string, configured map[string]bool) ([]RoleFileRemoval, error) {
+	e.t.Helper()
+	var out []RoleFileRemoval
+	err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		var err error
+		out, err = e.eng.unimportRoleFilesTx(tx, repoURL, configured)
+		return err
+	})
+	return out, err
+}
+
+// TestUnimportRoleFilesTx: an import whose request no longer configures a
 // role moves it to not configured — its imported row is removed (§5.9
 // 'Three states, no hidden fallback'), so dropping a key from
 // project.yaml's instructions map is a choice that sticks. A local
@@ -145,13 +173,15 @@ func TestSettingsSyncWorkerRoleRow(t *testing.T) {
 // the conflict ErrRoleTextKept reports for a file the map still names.
 // The upgrade's seed stands (no import owns the role), the worker never
 // moves here — its text imports with project.yaml itself — and a repo
-// without a project has nothing to remove.
-func TestUnimportRoleFiles(t *testing.T) {
+// without a project has nothing to remove. The removals are the import's
+// own step, unimportRoleFilesTx, in the write transaction the whole
+// import opens; an import with no repo is refused before any step runs.
+func TestUnimportRoleFilesTx(t *testing.T) {
 	e := newEnv(t)
-	if _, err := e.eng.ImportRoleFile(e.ctx, envRepo, RoleForeman, "file foreman rules"); err != nil {
+	if _, err := e.importRole(RoleForeman, "file foreman rules"); err != nil {
 		t.Fatalf("import foreman: %v", err)
 	}
-	if _, err := e.eng.ImportRoleFile(e.ctx, envRepo, RoleReviewer, "file reviewer rules"); err != nil {
+	if _, err := e.importRole(RoleReviewer, "file reviewer rules"); err != nil {
 		t.Fatalf("import reviewer: %v", err)
 	}
 	mustSetRole(t, e, RolePlanReview, "my local plan review")
@@ -167,7 +197,7 @@ func TestUnimportRoleFiles(t *testing.T) {
 	}
 	seed(RoleWorker, "seeded worker")
 
-	removals, err := e.eng.UnimportRoleFiles(e.ctx, envRepo, map[string]bool{RoleReviewer: true})
+	removals, err := e.unimportRoleFiles(envRepo, map[string]bool{RoleReviewer: true})
 	if err != nil {
 		t.Fatalf("unimport: %v", err)
 	}
@@ -208,7 +238,7 @@ func TestUnimportRoleFiles(t *testing.T) {
 
 	// An empty configured set removes every non-worker imported row; the
 	// seed and the local row still stand, the local one as a conflict.
-	removals, err = e.eng.UnimportRoleFiles(e.ctx, envRepo, nil)
+	removals, err = e.unimportRoleFiles(envRepo, nil)
 	if err != nil || len(removals) != 2 {
 		t.Fatalf("unimport all = %+v, %v; want the reviewer removed and the local plan_review kept", removals, err)
 	}
@@ -230,11 +260,11 @@ func TestUnimportRoleFiles(t *testing.T) {
 		t.Errorf("reviewer after the second removal = %+v, want not configured", ri)
 	}
 
-	if got, err := e.eng.UnimportRoleFiles(e.ctx, "https://example.invalid/none.git", nil); err != nil || got != nil {
+	if got, err := e.unimportRoleFiles("https://example.invalid/none.git", nil); err != nil || got != nil {
 		t.Errorf("a repo without a project = %+v, %v; want nil, nil", got, err)
 	}
-	if _, err := e.eng.UnimportRoleFiles(e.ctx, "", nil); !errors.Is(err, ErrInvalidSetting) {
-		t.Errorf("no repo: err = %v, want ErrInvalidSetting", err)
+	if _, err := e.eng.ImportProject(e.ctx, "", cfgFile(""), nil, nil, nil, true); !errors.Is(err, ErrInvalidSetting) {
+		t.Errorf("an import with no repo: err = %v, want ErrInvalidSetting", err)
 	}
 }
 
