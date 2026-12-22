@@ -1,8 +1,14 @@
 // Package kimi drives the Kimi Code CLI headless (design §5.2): one run
 // per job, `kimi -p` with stream-json output, resumed by session id
-// when the job carries one. The CLI's own login state — its tokens, its
-// configuration — is the ambient environment's business; brigada adds
-// nothing of its own to it and takes the runner's share back out.
+// when the job carries one. A headless job runs in a home of brigada's
+// own (KIMI_CODE_HOME; internal/adapter/harnesshome) that holds a
+// config.toml of brigada's own — the model and sign-in wiring of the
+// user's config.toml, and nothing of its hooks, plugins, rules, MCP
+// servers, services, permissions or instructions — and links to the
+// user's sign-in directories, so the user's own configuration is out of
+// reach of a repository job. The sign-in is still the user's: the linked
+// directories, or the key variables of the ambient environment. brigada
+// writes no policy.toml: in a kimi home it is inert.
 package kimi
 
 import (
@@ -13,12 +19,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/adapter/harnesshome"
 )
 
 // Adapter drives the kimi CLI (2.1.x) in its headless prompt mode: -p
@@ -42,7 +50,10 @@ type Adapter struct {
 	ExtraArgs []string
 }
 
-var _ adapter.Adapter = (*Adapter)(nil)
+var (
+	_ adapter.Adapter          = (*Adapter)(nil)
+	_ adapter.FailureExplainer = (*Adapter)(nil)
+)
 
 // DefaultModel is the agent's name for the CLI's own default model: the
 // one the CLI picks when no -m names another. The runner offers it when
@@ -70,8 +81,35 @@ func (a *Adapter) ProbeCommand(ctx context.Context) *exec.Cmd {
 // the engine's product (§1.4), not the adapter's to edit. The
 // environment is the runner's ambient set minus brigada's own share of
 // it (§5.1): every BRIGADA_-prefixed variable is dropped, so no runner
-// token or engine secret rides along, while the CLI's login state —
-// untouched — is exactly what it needs to run.
+// token or engine secret rides along. A headless job — a worker, a fix,
+// a review or a plan review, all built here — runs in a home of
+// brigada's own that internal/adapter/harnesshome makes and
+// KIMI_CODE_HOME names: the variable is appended once after that set, in
+// place of the ambient entry. The user's kimi home is the directory a
+// non-empty ambient KIMI_CODE_HOME names, else <HOME>/.kimi-code, read
+// from the environment the command is built in before that variable is
+// replaced; the home is ensured and its file written before the
+// environment is built, and an error names the path.
+//
+// The home holds one file of brigada's own and two links. The links,
+// credentials and oauth, lead to the user's kimi home while their
+// targets exist: the sign-in is the user's, through them or through the
+// key variables of the ambient environment. The file, config.toml, is
+// built from the user's own config.toml and holds its model and sign-in
+// wiring alone — default_model, the [models] records and the
+// [providers] entries they name, with type, base_url, api_key_env,
+// api_key and the oauth table — never a hook, a service, an MCP server,
+// a permission, a plugin, an instruction or any other setting. The
+// CLI runs no session without that wiring, which its /login writes into
+// the user's file. default_model is the user's, copied when it names a
+// copied record and omitted otherwise: brigada chooses no model, so a
+// job without a model= is refused by the CLI as on the user's own file,
+// and the job's model still rides -m, which the CLI resolves against the
+// copied [models] and refuses when the alias is not there. The bytes
+// depend on the user's file alone, and the file is rewritten atomically
+// whenever they differ from what is there. brigada writes no
+// policy.toml — kimi 2.10.1 reads one from its managed root alone, so in
+// a home it is inert — and removes the one an earlier build wrote.
 func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*exec.Cmd, error) {
 	// The CLI has no MCP-config flag, so a job that carries one — a
 	// foreman turn with the `brigada mcp` bridge (§12.2) — cannot run
@@ -109,8 +147,61 @@ func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*ex
 		return nil, cmd.Err
 	}
 	cmd.Dir = workdir
-	cmd.Env = workerEnv(os.Environ())
+	// The user's kimi home is read from the environment as it stands,
+	// since the variable that may name it is replaced in the command's
+	// own; the home of brigada's is made before that environment is
+	// built.
+	user := kimiHomeOf(adapter.FailedRun{Env: os.Environ(), WorkDir: workdir})
+	if user == "" {
+		return nil, errNoUserHome
+	}
+	links := make(harnesshome.Links, len(signInDirs))
+	for _, name := range signInDirs {
+		links[name] = filepath.Join(user, name)
+	}
+	home, err := harnesshome.Ensure("kimi", links)
+	if err != nil {
+		return nil, fmt.Errorf("kimi: %w", err)
+	}
+	if err := writeOwnedHome(home, user); err != nil {
+		return nil, fmt.Errorf("kimi: %w", err)
+	}
+	cmd.Env = withHome(workerEnv(os.Environ()), home)
 	return cmd, nil
+}
+
+// errNoUserHome is the failure of a Command built where no environment
+// names the user's home: there is no sign-in to link.
+var errNoUserHome = errors.New("kimi: the user's kimi home is unknown: neither KIMI_CODE_HOME nor HOME names a directory")
+
+// homeVar is the variable the CLI takes its configuration directory
+// from. kimi 2.10.1 has no flag or variable that stops its hooks, its
+// memory loader or its plugin loader, and none that names one file of
+// its configuration: KIMI_CODE_HOME moves them all together — by the
+// count of an audit of the CLI, config.toml, config.d/, rules/, policy.toml,
+// mcp.json, plugins/, AGENTS.md, credentials/ and oauth/ — so a job
+// gets a home of brigada's own, and what crosses into it is the sign-in
+// and the model wiring of the user's config.toml.
+const homeVar = "KIMI_CODE_HOME"
+
+// signInDirs are the directories of a kimi home that hold a sign-in and
+// nothing else: the CLI keeps its tokens under credentials/
+// (FileTokenStorage(join(homeDir, "credentials"))) and its refresh locks
+// under oauth/. The home of brigada's links to each while it exists.
+var signInDirs = []string{"credentials", "oauth"}
+
+// withHome returns env with homeVar set to dir: the ambient entry of
+// that name is dropped and the adapter's own appended once, so the
+// command's environment carries exactly one.
+func withHome(env []string, dir string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, homeVar+"=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, homeVar+"="+dir)
 }
 
 // permissionArgs maps a job's permission= onto kimi's own permission
@@ -137,8 +228,14 @@ func permissionArgs(permission string) ([]string, error) {
 const envPrefix = "BRIGADA_"
 
 // workerEnv is the ambient environment minus everything brigada-prefixed.
-// What is left is the machine's and the CLI's own — PATH, HOME, the
-// vendor's tokens — which the worker needs to run and to push (§5.3).
+// What is left is the machine's — PATH, HOME, the vendor's key
+// variables — which the worker needs to run and to push (§5.3). The
+// CLI's configuration is not the ambient environment's to give: a
+// headless job reads it from the home of brigada's own that Command
+// names in KIMI_CODE_HOME (internal/adapter/harnesshome), which holds a
+// config.toml of brigada's own and links to the user's sign-in
+// directories, so the variable is set in Command's environment and
+// never here.
 func workerEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
@@ -292,48 +389,80 @@ func assistantEvent(lj lineJSON) (adapter.Event, bool) {
 // reason that follows is what the phrase table sorts.
 const errorLine = "error: failed to run prompt:"
 
-// errorPhrase is one row of the phrase table: what a failure's reason
-// looks like, case-insensitively, and the kind each sorts into. First
-// match wins; extend the table, not the code.
-type errorPhrase struct {
-	kind   adapter.ErrorKind
-	phrase string
-}
-
-// errorPhrases sorts a failure line's reason. Resume sorts first: a
-// session id is hex digits, and the numeric code phrases ("401", "429")
-// must not read a gone session's id as its kind. The phrases that name a
-// limit come next, ahead of the auth ones: the CLI prefixes a quota
+// errorPhrases sorts a failure's reason, printed or recorded in the
+// session. Resume sorts first: a
+// session id is hex digits, and nothing in it may give a gone session
+// another kind. The phrases that name a limit come next, ahead of the auth ones: the CLI prefixes a quota
 // message with the provider's error code (`provider.auth_error: 403
 // You've reached your 5-hour usage limit…`), and the code must not
-// outvote what the message says.
-var errorPhrases = []errorPhrase{
+// outvote what the message says. Among the limit rows, those that name a
+// window, a usage limit or a quota stand before the throttle rows, so a
+// text that reaches those names none: a throttle lasts throttleCooldown,
+// the others have no known end. provider.rate_limit is a throttle whatever
+// else its text says, and stays first.
+var errorPhrases = []adapter.ErrorPhrase{
 	// A resume that cannot happen: the session --session named is gone
 	// (§5.6), and the answer is a fresh run in place, not another
 	// resume.
-	{adapter.ErrResumeFailed, `" not found`},
+	{Kind: adapter.ErrResumeFailed, Phrase: `" not found`},
 	// The account's quota window (§8): the account cools, the job moves.
 	// "usage limit" and "5-hour" are from a real capture (kimi 2.1.1);
 	// the rest is the vocabulary other limit messages are expected to
-	// carry.
-	{adapter.ErrLimit, "rate limit"},
-	{adapter.ErrLimit, "usage limit"},
-	{adapter.ErrLimit, "quota"},
-	{adapter.ErrLimit, "5-hour"},
-	{adapter.ErrLimit, "reset window"},
+	// carry. "provider.rate_limit" is kimi-code's own code
+	// (https://github.com/MoonshotAI/kimi-code/blob/main/packages/agent-core-v2/src/features/providerCatalog/catalog/protocol/errors.ts,
+	// read 2026-12-16: retryable, action "Retry after the provider rate
+	// limit resets."); its underscore keeps "rate limit" from matching.
+	{Kind: adapter.ErrLimit, Phrase: rateLimitCode, RetryAfter: throttleCooldown},
+	// The provider overloaded
+	// (https://github.com/MoonshotAI/kimi-code/blob/main/packages/agent-core-v2/src/features/providerCatalog/catalog/protocol/errors.ts,
+	// read 2026-12-16: 'provider.overloaded', action "Retry after the
+	// provider recovers from overload."): it asks to wait, so it cools half
+	// an hour.
+	{Kind: adapter.ErrLimit, Phrase: "provider.overloaded", RetryAfter: overloadCooldown},
+	{Kind: adapter.ErrLimit, Phrase: "usage limit"},
+	{Kind: adapter.ErrLimit, Phrase: "quota"},
+	{Kind: adapter.ErrLimit, Phrase: "5-hour"},
+	{Kind: adapter.ErrLimit, Phrase: "reset window"},
+	{Kind: adapter.ErrLimit, Phrase: "rate limit", RetryAfter: throttleCooldown},
 	// The CLI's login (§8): the agent is broken until a probe passes.
-	{adapter.ErrAuth, "authorization grant is invalid"},
-	{adapter.ErrAuth, "no credential configured"},
-	{adapter.ErrAuth, "unauthorized"},
-	{adapter.ErrAuth, "401"},
+	{Kind: adapter.ErrAuth, Phrase: "authorization grant is invalid"},
+	{Kind: adapter.ErrAuth, Phrase: "no credential configured"},
+	{Kind: adapter.ErrAuth, Phrase: "unauthorized"},
+	// The vendor not answering, retried as infra with no strike.
+	// "provider.connection_error" is the code of a failed connection and of
+	// a time-out (https://github.com/MoonshotAI/kimi-code/blob/main/packages/agent-core-v2/src/_base/errors/serialize.ts,
+	// read 2026-12-16). A 5xx that is no overload is "provider.api_error",
+	// printed as "<code>: <message>"
+	// (https://github.com/MoonshotAI/kimi-code/blob/main/apps/kimi-code/src/cli/v2/run-v2-print.ts),
+	// the message beginning with the status
+	// (https://github.com/openai/openai-node/blob/master/src/core/error.ts,
+	// read 2026-12-16: `${status} ${msg}`). These stand before the bare
+	// status codes, which a request id can hold.
+	{Kind: adapter.ErrInfra, Phrase: "provider.connection_error"},
+	{Kind: adapter.ErrInfra, Phrase: "provider.api_error: 500"},
+	{Kind: adapter.ErrInfra, Phrase: "provider.api_error: 502"},
+	{Kind: adapter.ErrInfra, Phrase: "provider.api_error: 503"},
+	{Kind: adapter.ErrInfra, Phrase: "provider.api_error: 504"},
+	{Kind: adapter.ErrAuth, Phrase: "401", Number: true},
 	// Bare status codes: a line that names no limit keeps the kind its
 	// other words give it, and the status code outvotes the generic
 	// provider-error words below it.
-	{adapter.ErrLimit, "429"},
-	{adapter.ErrLimit, "too many requests"},
-	{adapter.ErrAuth, "auth_error"},
-	{adapter.ErrAuth, "invalid api key"},
+	{Kind: adapter.ErrLimit, Phrase: "429", Number: true, RetryAfter: throttleCooldown},
+	{Kind: adapter.ErrLimit, Phrase: "too many requests", RetryAfter: throttleCooldown},
+	{Kind: adapter.ErrAuth, Phrase: "auth_error"},
+	{Kind: adapter.ErrAuth, Phrase: "invalid api key"},
 }
+
+// overloadCooldown is how long an overloaded provider cools the account.
+const overloadCooldown = 30 * time.Minute
+
+// rateLimitCode is kimi-code's code for a throttle.
+const rateLimitCode = "provider.rate_limit"
+
+// throttleCooldown is how long a throttle cools the account when its text
+// names no reset time: a short window, not a quota window, and a
+// performer change resolves nothing.
+const throttleCooldown = 30 * time.Minute
 
 // now is the clock limitReset reads; tests replace it.
 var now = time.Now
@@ -391,31 +520,63 @@ func limitReset(text string, at time.Time) string {
 // errorFromText reads one plain line: a failure line is an error event
 // sorted by what its reason names; any other line is not an event.
 func errorFromText(text string) (adapter.Event, bool) {
-	lower := strings.ToLower(text)
-	if !strings.HasPrefix(lower, errorLine) {
+	if !strings.HasPrefix(strings.ToLower(text), errorLine) {
 		return adapter.Event{}, false
 	}
-	kind := adapter.ErrOther
-	if adapter.IsModelRejectedText(text) {
-		kind = adapter.ErrModel
+	if ev, ok := phraseEvent(text, limitUntil); ok {
+		return ev, true
 	}
-	for _, m := range errorPhrases {
-		if kind != adapter.ErrOther {
-			break
-		}
-		if strings.Contains(lower, m.phrase) {
-			kind = m.kind
-			break
-		}
+	return adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrOther, Text: text}, true
+}
+
+// phraseEvent is adapter.PhraseEvent over errorPhrases. The table's rows
+// spell the window "5-hour"; a text that spells it another way must not
+// be timed by a throttle row either.
+func phraseEvent(text string, reset adapter.ResetReader) (adapter.Event, bool) {
+	at := now()
+	ev, ok := adapter.PhraseEvent(errorPhrases, text, at, reset)
+	lower := strings.ToLower(text)
+	if ok && fiveHourRe.MatchString(text) && limitUntil(text, at) == "" &&
+		!strings.Contains(lower, rateLimitCode) && !strings.Contains(lower, "provider.overloaded") {
+		ev.LimitUntil = ""
 	}
-	if kind == adapter.ErrOther && adapter.IsInfraText(text) {
-		kind = adapter.ErrInfra
+	return ev, ok
+}
+
+// namesWindow reports whether text names a window, a usage limit or a
+// quota and is no throttle by its code: a limit with no known end.
+func namesWindow(text string) bool {
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, rateLimitCode) {
+		return false
 	}
-	ev := adapter.Event{Kind: adapter.EvError, ErrorKind: kind, Text: text}
-	if kind == adapter.ErrLimit {
-		ev.LimitUntil = limitReset(text, now())
+	return fiveHourRe.MatchString(lower) || strings.Contains(lower, "usage limit") ||
+		strings.Contains(lower, "quota") || strings.Contains(lower, "reset window")
+}
+
+// monthlyHold is how far ahead a monthly limit that names no reset is
+// held.
+const monthlyHold = 8 * 24 * time.Hour
+
+var (
+	fiveHourRe = regexp.MustCompile(`(?i)\b5[- ]?hour`)
+	// Up to three words may stand between "monthly" and what it limits.
+	monthlyRe = regexp.MustCompile(`(?i)\bmonthly\s+(?:[\w-]+\s+){0,3}(?:limit|quota)|\bbilling[- ]cycle`)
+)
+
+// limitUntil is a limit message's LimitUntil: the reset it names, else,
+// for a monthly limit, monthlyHold ahead. That is a bound and not a
+// known reset: the account cools, and a foreman or a role is held, until
+// then. A 5-hour limit wins over the words "monthly" and "billing cycle"
+// in its advice.
+func limitUntil(text string, at time.Time) string {
+	if reset := limitReset(text, at); reset != "" {
+		return reset
 	}
-	return ev, true
+	if fiveHourRe.MatchString(text) || !monthlyRe.MatchString(text) {
+		return ""
+	}
+	return at.Add(monthlyHold).Format(time.RFC3339)
 }
 
 // ResultText implements adapter.Adapter: the run's final answer is the

@@ -18,6 +18,22 @@ jobs:
 
   release:
     needs: checks
+    # Runs when checks succeeded even though a job inside it was skipped
+    # (newest is skipped on a release tag), never when checks failed or was
+    # cancelled. !cancelled() replaces the default success() status check,
+    # which skips a job whose need was skipped; the result test keeps this
+    # off a failed or skipped checks. GitHub: "If a job fails or is skipped,
+    # all jobs that need it are skipped unless the jobs use a conditional
+    # expression that causes the job to continue"
+    # (https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds),
+    # and "A default status check of success() is applied unless you include
+    # one of these functions"
+    # (https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions).
+    # They do not say whether a job skipped inside the called checks workflow
+    # makes the calling checks job read as skipped here: on the first release
+    # tag that runs with this condition, confirm in the Actions run that
+    # release, homebrew and install actually ran.
+    if: ${{ !cancelled() && needs.checks.result == 'success' }}
     runs-on: ubuntu-latest
     # Creating the release and uploading assets needs contents:write. The
     # attestation needs id-token:write to get a signing identity from GitHub
@@ -32,6 +48,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 1.27.x
+          check-latest: true
       # Fails when the tag has no CHANGELOG section.
       - name: notes
         run: go run ./internal/tools/relnotes CHANGELOG.md "$GITHUB_REF_NAME" > release-notes.md
@@ -46,6 +63,10 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           mkdir dist stage
+          # The licence files ride in every tarball and are release assets
+          # of their own; fixed modes keep the tarball reproducible.
+          install -m 0644 LICENSE NOTICE THIRD_PARTY_NOTICES.md stage/
+          install -m 0644 LICENSE NOTICE THIRD_PARTY_NOTICES.md dist/
           for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
             os="${target%/*}"
             arch="${target#*/}"
@@ -53,12 +74,15 @@ jobs:
             GOOS="$os" GOARCH="$arch" go build -trimpath -buildvcs=false \
               -ldflags "-s -w -buildid= -X github.com/Blackfire-AI/brigada/internal/version.Version=${version}" \
               -o "stage/brigada" ./cmd/brigada
-            # Raw binary (curl-able) and a tarball holding the same binary.
+            chmod 0755 stage/brigada
+            # Raw binary (curl-able) and a tarball holding the same binary
+            # with the licence files.
             cp stage/brigada "dist/${name}"
             # Fixed order, owner and mtime and no gzip header name or time, so
             # the tarball is as reproducible as the binary.
             tar -C stage --sort=name --owner=0 --group=0 --numeric-owner \
-              --mtime=@0 -cf - brigada | gzip -n > "dist/${name}.tar.gz"
+              --mtime=@0 -cf - brigada LICENSE NOTICE THIRD_PARTY_NOTICES.md \
+              | gzip -n > "dist/${name}.tar.gz"
           done
       # nfpm stays out of go.mod: a pinned release archive checked against the
       # release's own checksums file, as CI does for gitleaks.
@@ -75,6 +99,10 @@ jobs:
           (cd "$dir" && grep " $archive\$" checksums.txt | sha256sum -c -)
           tar -xzf "$dir/$archive" -C "$dir" nfpm
           sudo install "$dir/nfpm" /usr/local/bin/nfpm
+      # The deb's copyright file. It goes to stage/, not dist/, whose files all
+      # become release assets.
+      - name: debian copyright
+        run: go run ./internal/tools/debcopyright -o stage/copyright LICENSE NOTICE
       # One .deb and one .rpm per arch from dist/brigada-linux-<arch> (never
       # stage/brigada, which the build loop overwrites). A tag v<base>-<suffix>
       # becomes nfpm's version <base> and prerelease <suffix>; nfpm renders the
@@ -96,13 +124,76 @@ jobs:
               ARCH="$arch" nfpm package --config .nfpm.yaml --packager "$packager" --target dist/
             done
           done
+      # Fails the release, before anything is checksummed, when a tarball or
+      # package lacks a licence file, a deb's copyright file is not the one the
+      # repository's LICENSE and NOTICE give, or the binary prints other texts
+      # than the repository's. It lists the artifacts and reads that one file
+      # from each deb to stdout: nothing is unpacked to disk or installed.
+      - name: licence check
+        run: |
+          set -euo pipefail
+          # dpkg-deb ships with ubuntu-latest; rpm, which lists the .rpm files,
+          # is installed here when the runner image lacks it.
+          if ! command -v rpm >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y rpm
+          fi
+          failed=0
+          # require <artifact> <listing> <prefix>: every licence file must be
+          # a whole line of the listing, under the prefix.
+          require() {
+            local f
+            for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
+              if ! grep -qxF -e "$3$f" <<<"$2"; then
+                echo "licence check: $1 is missing $3$f" >&2
+                failed=1
+              fi
+            done
+          }
+          # A kind with no file leaves its pattern unexpanded, and listing it
+          # fails the step.
+          for artifact in dist/*.tar.gz; do
+            listing="$(tar -tzf "$artifact")"
+            require "$artifact" "$listing" ""
+          done
+          copyright="$(mktemp)"
+          go run ./internal/tools/debcopyright LICENSE NOTICE >"$copyright"
+          for artifact in dist/*.deb; do
+            # Regular files only, "./usr/..." rewritten to "/usr/...".
+            listing="$(dpkg-deb -c "$artifact" | awk '/^-/ { sub(/^\./, "", $NF); print $NF }')"
+            require "$artifact" "$listing" /usr/share/doc/brigada/
+            if ! grep -qxF /usr/share/doc/brigada/copyright <<<"$listing"; then
+              echo "licence check: $artifact is missing /usr/share/doc/brigada/copyright" >&2
+              failed=1
+            elif ! cmp -s "$copyright" <(dpkg-deb --fsys-tarfile "$artifact" | tar -xOf - ./usr/share/doc/brigada/copyright); then
+              echo "licence check: $artifact: copyright differs from the one generated from LICENSE and NOTICE" >&2
+              failed=1
+            fi
+          done
+          for artifact in dist/*.rpm; do
+            listing="$(rpm -qlp "$artifact")"
+            require "$artifact" "$listing" /usr/share/doc/brigada/
+          done
+          # The binary must print the root files, each under its header.
+          want="$(mktemp)"
+          got="$(mktemp)"
+          for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
+            printf '=== %s ===\n' "$f"
+            cat "$f"
+          done >"$want"
+          dist/brigada-linux-amd64 licenses >"$got"
+          if ! cmp "$want" "$got"; then
+            echo "licence check: dist/brigada-linux-amd64 licenses differs from the repository's licence files" >&2
+            failed=1
+          fi
+          exit "$failed"
       # The packages must exist before SHA256SUMS is written, so they are
       # checksummed and attested like the tarballs.
       - name: checksums
         run: |
           set -euo pipefail
           cd dist
-          sha256sum brigada-* brigada_*.deb > SHA256SUMS
+          sha256sum brigada-* brigada_*.deb LICENSE NOTICE THIRD_PARTY_NOTICES.md > SHA256SUMS
           ls -l
       # Signs a provenance attestation for every checksum in SHA256SUMS, which
       # lists each file the release publishes. Users check it with
@@ -123,7 +214,10 @@ jobs:
 
   homebrew:
     needs: release
-    if: ${{ !contains(github.ref_name, '-') }}
+    # Only after a successful release, never a failed one, and only for a
+    # final (non-prerelease) tag, which has no dash in its name. !cancelled()
+    # keeps the job off GitHub's default success() condition.
+    if: ${{ !cancelled() && needs.release.result == 'success' && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -134,6 +228,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 1.27.x
+          check-latest: true
       - name: generate formula
         run: |
           set -euo pipefail
@@ -162,13 +257,17 @@ jobs:
           fi
 
   # Installs the just-published amd64 packages in clean distro containers and
-  # runs `brigada version`. amd64 only: running arm64 containers on this
+  # runs `brigada version` and `brigada licenses`, checking the packaged
+  # licence files. amd64 only: running arm64 containers on this
   # runner needs emulation, which is out of scope. The job-level container
   # runs every step inside the image, which ships neither git nor curl, so the
   # bootstrap step installs them before anything uses them. No checkout is
   # needed: the packages come from the release by curl.
   install:
     needs: release
+    # Only after a successful release, never a failed one. !cancelled() keeps
+    # the job off GitHub's default success() condition.
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -213,6 +312,21 @@ jobs:
           printf '%s\n' "$deb" "$rpm" > names
           # Verify before anything is installed.
           grep -F -e " $deb" -e " $rpm" SHA256SUMS | sha256sum -c -
+      # The debian and ubuntu images ship dpkg config files excluding
+      # /usr/share/doc, which would drop the packaged licence files on
+      # install. Both dpkg config syntaxes appear: debian's docker file
+      # writes `path-exclude /usr/share/doc/*`, ubuntu's excludes file
+      # `path-exclude=/usr/share/doc/*`. Remove those files so the deb
+      # keeps the licence files; rpm has no such exclusion.
+      - name: allow doc files
+        if: ${{ matrix.asset == 'deb' }}
+        run: |
+          set -euo pipefail
+          for f in /etc/dpkg/dpkg.cfg.d/*; do
+            if [ -f "$f" ] && grep -Eq 'path-exclude[[:space:]]*=?[[:space:]]*/usr/share/doc' "$f"; then
+              rm -f "$f"
+            fi
+          done
       - name: install package
         run: |
           set -euo pipefail
@@ -225,3 +339,13 @@ jobs:
           ${{ matrix.install }} "./$f"
       - name: brigada version
         run: brigada version
+      - name: brigada licenses
+        run: |
+          set -euo pipefail
+          brigada licenses
+          for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
+            test -f "/usr/share/doc/brigada/$f"
+          done
+          if [ "${{ matrix.asset }}" = deb ]; then
+            test -f /usr/share/doc/brigada/copyright
+          fi

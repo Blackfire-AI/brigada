@@ -3,6 +3,7 @@ package engine
 import (
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -716,6 +717,8 @@ func TestPauseShiftsARetrysNotBefore(t *testing.T) {
 // that spans a pause longer than the retry window (§5.1) is not spent on
 // account of the pause — without the shift the failure after the resume
 // would be past the window and park the task.
+// The window counts failures, not time, so no paused time is deducted:
+// this pins that a long pause spends nothing of a task's run.
 func TestPauseShiftsTheInfraWindowOfATaskRetry(t *testing.T) {
 	e := newEnvCfg(t, func(c *Config) { c.SweepInterval = 5 * time.Minute })
 	author := e.agented("author", "fam", "implement")
@@ -742,6 +745,8 @@ func TestPauseShiftsTheInfraWindowOfATaskRetry(t *testing.T) {
 // failed on the infrastructure as the pause began has its re-wake held
 // by the pause; at the resume the wake's streak is measured without the
 // paused time, so the wake answers instead of naming a spent outage.
+// The window counts failures, not time, so no paused time is deducted:
+// this pins that the resume wakes the foreman and names no outage.
 func TestPauseShiftsTheInfraWindowOfAForemanWake(t *testing.T) {
 	e := newEnvCfg(t, func(c *Config) { c.SweepInterval = 5 * time.Minute })
 	e.park("which file?")
@@ -769,6 +774,8 @@ func TestPauseShiftsTheInfraWindowOfAForemanWake(t *testing.T) {
 // TestPauseShiftsTheInfraWindowOfAPlanReview: the plan review's infra
 // retry (§5.1, §6.2) shares the window check, so a streak that spans a
 // pause is not held for the foreman on account of the paused time.
+// The window counts failures, not time, so no paused time is deducted:
+// this pins that a long pause holds no plan for the foreman.
 func TestPauseShiftsTheInfraWindowOfAPlanReview(t *testing.T) {
 	e := newEnvCfg(t, func(c *Config) { c.PlanReview = nil; c.SweepInterval = 5 * time.Minute })
 	e.offerForeman(e.runner1)
@@ -814,7 +821,7 @@ func TestRunningJobWallTimeCapFiresDuringAPause(t *testing.T) {
 		t.Fatal("the work job was not leased")
 	}
 	e.pauseProject(PauseOriginUser, "cli")
-	limit := e.eng.cfg.HardCaps[KindWork]
+	limit := e.eng.cfg.HardCaps[KindWork] + fixtureCheck
 	// The lease outlives the cap, so the cap and not its expiry ends it.
 	e.exec("UPDATE jobs SET lease_expires_at = ? WHERE id = ?", fmtTime(e.clock.Now().Add(limit+time.Hour)), job)
 	e.elapse(limit + time.Minute)
@@ -931,8 +938,9 @@ func TestStatusListsThePauseWithItsDrainingJobs(t *testing.T) {
 
 // TestPauseSurvivesAnEngineRestart: the pause is stored, not
 // remembered (§8.3 "Storage and stopping") — a new engine over the same
-// store keeps the scope paused, lists the pause, and its resume shifts
-// the held time across the restart.
+// store keeps the scope paused and lists the pause. Its first sweep
+// restarts the queue clock (§13), so the resume counts the held time
+// from the restart and the job has the full queue TTL from the lift.
 func TestPauseSurvivesAnEngineRestart(t *testing.T) {
 	e := newEnv(t)
 	t0 := e.clock.Now()
@@ -955,18 +963,17 @@ func TestPauseSurvivesAnEngineRestart(t *testing.T) {
 	if res := e.resumeProject("cli"); !res.Resumed {
 		t.Fatalf("the resume after the restart = %+v, want the stored pause lifted", res)
 	}
-	if got, want := e.queuedAt(job), fmtTime(t0.Add(9*time.Minute)); got != want {
-		t.Errorf("queued_at after the resume = %s, want %s (9m held across the restart)", got, want)
+	if got, want := e.queuedAt(job), fmtTime(t0.Add(10*time.Minute)); got != want {
+		t.Errorf("queued_at after the resume = %s, want %s (the full TTL from the lift)", got, want)
 	}
 	if g := e.leaseAny(e.runner1); g == nil || g.JobID != job {
 		t.Fatalf("the poll after the resume = %+v, want job %d", g, job)
 	}
 }
 
-// TestHeldWithinUnionsTheSpans pins the held-time arithmetic: the
-// union of the spans within the window, a span cut to the window and
-// overlapping or touching spans counted once.
-func TestHeldWithinUnionsTheSpans(t *testing.T) {
+// TestMergeSpansUnionsTheSpans pins the pauses' union: overlapping and
+// touching spans are one.
+func TestMergeSpansUnionsTheSpans(t *testing.T) {
 	t0 := time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC)
 	at := func(m int) time.Time { return t0.Add(time.Duration(m) * time.Minute) }
 	spans := []pauseSpan{
@@ -975,18 +982,111 @@ func TestHeldWithinUnionsTheSpans(t *testing.T) {
 		{start: at(30), end: at(35)}, // touches the second
 		{start: at(50), end: at(60)},
 	}
-	cases := []struct {
-		from, to int
-		want     time.Duration
-	}{
-		{0, 100, 35 * time.Minute},
-		{25, 100, 20 * time.Minute}, // queued mid-pause: from 25 only
-		{0, 12, 2 * time.Minute},
-		{36, 49, 0},
+	want := []pauseSpan{{start: at(10), end: at(35)}, {start: at(50), end: at(60)}}
+	if got := mergeSpans(spans); !slices.Equal(got, want) {
+		t.Errorf("mergeSpans = %v, want %v", got, want)
 	}
-	for _, c := range cases {
-		if got := heldWithin(spans, at(c.from), at(c.to)); got != c.want {
-			t.Errorf("heldWithin([%d, %d]) = %s, want %s", c.from, c.to, got, c.want)
+}
+
+// stageProjectlessJob stores a job of the given status and kind with no
+// project (a legacy role row bound to none) or with project, task NULL.
+func (e *env) stageJob(project any, key, status string) int64 {
+	e.t.Helper()
+	e.exec(`INSERT INTO jobs (project_id, task_id, kind, key, mode, prompt, status, lease_expires_at, created_at, updated_at)
+		VALUES (?, NULL, 'role', ?, 'session', 'a turn', ?, CASE WHEN ? = 'queued' THEN NULL ELSE '2027-01-01T00:00:00.000000000Z' END, ?, ?)`,
+		project, key, status, status, seedTS, seedTS)
+	return e.int("SELECT MAX(id) FROM jobs")
+}
+
+// TestEnginePauseViewCountsJobsOfNoProjectAndOfArchivedProjects: the
+// engine's pause in the unscoped view drains and holds every job of the
+// engine (§8.3): a legacy role row bound to no project and a job of an
+// archived project included; a view scoped to a project shows none of
+// them, and a project's own pause stays its project's.
+func TestEnginePauseViewCountsJobsOfNoProjectAndOfArchivedProjects(t *testing.T) {
+	e := newEnv(t)
+	e.pauseEngine(PauseOriginDrain, "stop --engine --drain")
+	pauses := func(scope int64) []LivePause {
+		t.Helper()
+		st, err := e.eng.Status(e.ctx, scope)
+		if err != nil {
+			t.Fatalf("status: %v", err)
 		}
+		return st.Pauses
+	}
+	if p := pauses(0); len(p) != 1 || !p[0].Drained || p[0].Queued != 0 {
+		t.Fatalf("empty engine: pauses = %+v, want one drained pause with nothing queued", p)
+	}
+
+	running := e.stageJob(nil, "role:901", "running")
+	p := pauses(0)
+	if len(p) != 1 || p[0].Drained || len(p[0].Draining) != 1 || p[0].Draining[0].ID != running {
+		t.Fatalf("a running turn of no project: pauses = %+v, want it draining", p)
+	}
+	if p := pauses(e.project); len(p) != 1 || !p[0].Drained {
+		t.Errorf("the project's view = %+v, want the engine's pause drained of the other scope's job", p)
+	}
+
+	queued := e.stageJob(nil, "role:902", "queued")
+	if p := pauses(0); p[0].Queued != 1 {
+		t.Errorf("queued = %d, want the queued turn of no project (job %d) counted", p[0].Queued, queued)
+	}
+	if p := pauses(e.project); p[0].Queued != 0 {
+		t.Errorf("the project's view queued = %d, want 0", p[0].Queued)
+	}
+
+	// An archived project's jobs, staged as the store can hold them.
+	e.exec("UPDATE projects SET archived_at = ? WHERE id = ?", seedTS, e.project)
+	archRunning := e.stageJob(e.project, "role:903", "leased")
+	e.stageJob(e.project, "role:904", "queued")
+	p = pauses(0)
+	if len(p) != 1 || len(p[0].Draining) != 2 || p[0].Draining[1].ID != archRunning || p[0].Queued != 2 {
+		t.Errorf("with the archived project's jobs: pauses = %+v, want 2 draining and 2 queued", p)
+	}
+	if p := pauses(e.project); len(p) != 0 && (!p[0].Drained || p[0].Queued != 0) {
+		t.Errorf("the archived project's scoped view = %+v, want none of its jobs", p)
+	}
+}
+
+// TestProjectPauseViewKeepsItsOwnJobs: a project's pause drains and
+// holds that project's jobs alone, not a job of no project.
+func TestProjectPauseViewKeepsItsOwnJobs(t *testing.T) {
+	e := newEnv(t)
+	e.pauseProject(PauseOriginUser, "cli")
+	e.stageJob(nil, "role:911", "running")
+	e.stageJob(nil, "role:912", "queued")
+	own := e.stageJob(e.project, "role:913", "running")
+	st, err := e.eng.Status(e.ctx, 0)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if len(st.Pauses) != 1 || len(st.Pauses[0].Draining) != 1 || st.Pauses[0].Draining[0].ID != own || st.Pauses[0].Queued != 0 {
+		t.Fatalf("pauses = %+v, want the project's pause draining its own job %d alone", st.Pauses, own)
+	}
+}
+
+// TestAbandonedDrainAgreesWithTheEnginePauseView: on one staged store
+// the sweep's live test and held count are the view's drained and queued.
+func TestAbandonedDrainAgreesWithTheEnginePauseView(t *testing.T) {
+	e, fake := newDrainEnv(t)
+	e.pauseEngine(PauseOriginDrain, "stop --engine --drain")
+	e.stageJob(nil, "role:921", "running")
+	e.stageJob(nil, "role:922", "queued")
+	e.exec("UPDATE projects SET archived_at = ? WHERE id = ?", seedTS, e.project)
+	e.stageJob(e.project, "role:923", "queued")
+	st, err := e.eng.Status(e.ctx, 0)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if p := st.Pauses[0]; p.Drained || p.Queued != 2 {
+		t.Fatalf("view = %+v, want draining with 2 queued", p)
+	}
+	e.elapse(time.Hour)
+	e.wantDrain("while the turn of no project runs", fake, 0, 0)
+	e.exec("UPDATE jobs SET status = 'done' WHERE status = 'running'")
+	e.elapse(abandonedDrainAfter)
+	e.wantDrain("after it ended", fake, 1, 1)
+	if p, _ := e.eventPayloadOf(evDrainAbandoned); p.Count != 2 {
+		t.Errorf("the event counts %d held jobs, want the view's 2", p.Count)
 	}
 }

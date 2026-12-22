@@ -79,7 +79,7 @@ func runProjectSettings(ctx context.Context, verb string, args []string, stdout,
 	description := "Show a project’s settings and where each value comes from."
 	if verb == "set" {
 		synopsis += " key=value ..."
-		description = "Set project settings, including approval limits and worker instructions."
+		description = "Set project settings, including approval limits and worker instructions. " + engine.SettingRequesterApprovalRules + " and " + engine.SettingReleaseNotify + " are legacy keys: stored and imported values are ignored with a warning, and a new set of either key, including an empty value, is refused because company roles were removed. " + engine.SettingTrackerPublic + "=true marks a gitea tracker public. " + engine.SettingRequireIssue + "=true makes every new implement task name an open issue of the project's tracker, and set warns when the project has no tracker to read."
 	}
 	fs := newFlagSet("project "+verb, synopsis, description)
 	stderr = commandStderr(stderr, fs.Name())
@@ -146,6 +146,9 @@ func runProjectSettings(ctx context.Context, verb string, args []string, stdout,
 			}
 			value = text
 		}
+		if err := engine.ValidateSettingSet(key); err != nil {
+			return usagef(stderr, "%v", err)
+		}
 		if err := engine.ValidateSettingValue(key, value); err != nil {
 			return usagef(stderr, "%v", err)
 		}
@@ -182,15 +185,25 @@ func runProjectSettings(ctx context.Context, verb string, args []string, stdout,
 		err error
 	)
 	if verb == "set" {
+		creator, err := newProjectCreator(ctx, client, repo, "", nil, stderr)
+		if err != nil {
+			return fail(stderr, err)
+		}
 		if len(roleValues) > 0 {
-			if err := client.SetRoleInstructions(ctx, repo, roleValues); err != nil {
+			if err := creator.SetRoleInstructions(ctx, repo, roleValues); err != nil {
 				return fail(stderr, err)
 			}
+			creator.created()
 		}
 		if len(values) > 0 {
-			got, err = client.SetProjectSettings(ctx, repo, values)
+			if got, err = creator.SetProjectSettings(ctx, repo, values); err != nil {
+				return fail(stderr, err)
+			}
+			creator.created()
 		} else {
-			got, err = client.ProjectSettings(ctx, repo)
+			if got, err = client.ProjectSettings(ctx, repo); err != nil {
+				return fail(stderr, err)
+			}
 		}
 	} else {
 		got, err = client.ProjectSettings(ctx, repo)
@@ -203,6 +216,9 @@ func runProjectSettings(ctx context.Context, verb string, args []string, stdout,
 		return fail(stderr, err)
 	}
 	printSettings(stdout, got)
+	if got.Warning != "" {
+		fmt.Fprintf(stderr, "warning: %s\n", got.Warning)
+	}
 	if verb == "show" {
 		printGuidance(ctx, client, stdout, got.ProjectID)
 	}
@@ -211,7 +227,9 @@ func runProjectSettings(ctx context.Context, verb string, args []string, stdout,
 
 // printSettings prints every key with its value and provenance (§13.1):
 // (default), (set) for a local override, or (imported <hash>) for a value
-// the last project.yaml import set.
+// the last project.yaml import set. Each name in approval_classes outside
+// the class table gets a line of its own below the key (§6.3 "Stored
+// classes"): it has no effect, and removing it is the user's own change.
 func printSettings(stdout io.Writer, got engine.ProjectSettings) {
 	for _, s := range got.Settings {
 		state := "set"
@@ -222,7 +240,28 @@ func printSettings(stdout io.Writer, got engine.ProjectSettings) {
 			state = "imported " + shortHash(s.Hash)
 		}
 		fmt.Fprintf(stdout, "%s=%s (%s)\n", s.Key, s.Value, state)
+		if s.Key == engine.SettingApprovalClasses {
+			for _, name := range unknownApprovalClasses(s.Value) {
+				fmt.Fprintf(stdout, "  %s (unknown class: no effect; remove it)\n", name)
+			}
+		}
 	}
+}
+
+// unknownApprovalClasses lists the names of an approval_classes value,
+// as the settings view prints it ('+'-separated, or none), that are not
+// in the class table, in the value's order.
+func unknownApprovalClasses(value string) []string {
+	if value == "" || value == "none" {
+		return nil
+	}
+	var out []string
+	for _, name := range strings.Split(value, "+") {
+		if name = strings.TrimSpace(name); name != "" && engine.ValidateClass(name) != nil {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // readInstructionsArg reads the text of `project set instructions=@path`
@@ -399,7 +438,7 @@ func gitRoot(dir string) (string, error) {
 // still-imported value and print a conflict, with both values, for a
 // local override.
 func runProjectImport(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	return runProjectImportWarn(ctx, args, stdout, stderr, true, func(prompt string) (bool, error) {
+	return runProjectImportWarn(ctx, args, stdout, stderr, true, nil, func(prompt string) (bool, error) {
 		fmt.Fprint(stdout, prompt+" [y/N] ")
 		answer, _ := bufio.NewReader(projectStdin).ReadString('\n')
 		a := strings.ToLower(strings.TrimSpace(answer))
@@ -414,14 +453,17 @@ func runProjectImport(ctx context.Context, args []string, stdout, stderr io.Writ
 // Init supplies its prompt handling so an import confirmation follows the same
 // terminal formatting and EOF rules as the rest of setup. Init prints its own
 // account of the file it writes, so this form does not repeat the
-// deprecation notices of project.yaml.
-func runProjectImportWithConfirm(ctx context.Context, args []string, stdout, stderr io.Writer, confirm func(string) (bool, error)) int {
-	return runProjectImportWarn(ctx, args, stdout, stderr, false, confirm)
+// deprecation notices of project.yaml. plan is what init's plan knows of
+// the default branch.
+func runProjectImportWithConfirm(ctx context.Context, args []string, stdout, stderr io.Writer, plan *branchPlan, confirm func(string) (bool, error)) int {
+	return runProjectImportWarn(ctx, args, stdout, stderr, false, plan, confirm)
 }
 
-// runProjectImportWarn is the import; warn prints the file's deprecation
-// notices (worker_tools, the alias of permission=) to stderr.
-func runProjectImportWarn(ctx context.Context, args []string, stdout, stderr io.Writer, warn bool, confirm func(string) (bool, error)) int {
+// runProjectImportWarn is the import; warn prints the file's compatibility
+// notices to stderr. plan is init's, nil for
+// the command itself: it brings the remote's default branch, and takes back
+// whether the engine knew the project before the import.
+func runProjectImportWarn(ctx context.Context, args []string, stdout, stderr io.Writer, warn bool, plan *branchPlan, confirm func(string) (bool, error)) int {
 	fs := newFlagSet("project import",
 		"brigada project import [--repo URL] [--file PATH] [--yes] [--no-start]",
 		"Import the repository’s .brigada/project.yaml settings.")
@@ -549,7 +591,22 @@ func runProjectImportWarn(ctx context.Context, args []string, stdout, stderr io.
 	if root, err := gitRoot(filepath.Dir(file)); err == nil {
 		ancestors = retroAncestors(ctx, client, repo, root)
 	}
-	res, err := client.ImportProjectConfigHeaders(ctx, repo, content, instructions, roles, headers, skills, yes, ancestors)
+	notices := stderr
+	if !warn {
+		notices = stdout // init's warnings stand in its own output
+	}
+	var asked *engine.RemoteBranch
+	if plan != nil {
+		asked = plan.asked
+	}
+	creator, err := newProjectCreator(ctx, client, repo, "", asked, notices)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if plan != nil {
+		plan.known = creator.known
+	}
+	res, err := creator.ImportProjectConfigHeaders(ctx, repo, content, instructions, roles, headers, skills, yes, ancestors)
 	if err != nil {
 		return fail(stderr, err)
 	}
@@ -566,10 +623,11 @@ func runProjectImportWarn(ctx context.Context, args []string, stdout, stderr io.
 			fmt.Fprintln(stdout, "not imported; nothing changed (--yes accepts the replacement)")
 			return 1
 		}
-		if res, err = client.ImportProjectConfigHeaders(ctx, repo, content, instructions, roles, headers, skills, true, ancestors); err != nil {
+		if res, err = creator.ImportProjectConfigHeaders(ctx, repo, content, instructions, roles, headers, skills, true, ancestors); err != nil {
 			return fail(stderr, err)
 		}
 	}
+	creator.created()
 	fmt.Fprintf(stdout, "imported %s (hash %s)\n", engine.ProjectConfigPath, shortHash(res.Hash))
 	for _, c := range res.Applied {
 		fmt.Fprintf(stdout, "  %s: %s -> %s\n", c.Key, c.Old, c.New)
@@ -590,12 +648,15 @@ func runProjectImportWarn(ctx context.Context, args []string, stdout, stderr io.
 	}
 	if res.Settings != nil {
 		printSettings(stdout, *res.Settings)
+		if res.Settings.Warning != "" {
+			fmt.Fprintf(stderr, "warning: %s\n", res.Settings.Warning)
+		}
 	}
 	return 0
 }
 
-// printConfigWarnings prints the deprecation notices a parsed project.yaml
-// earned (worker_tools, the alias of permission=), one line each.
+// printConfigWarnings prints the compatibility notices a parsed project.yaml
+// earned, one line each.
 func printConfigWarnings(w io.Writer, cfg engine.ProjectConfig) {
 	for _, warning := range cfg.Warnings {
 		fmt.Fprintf(w, "warning: %s: %s\n", engine.ProjectConfigPath, warning)
@@ -768,10 +829,15 @@ func runProjectForeman(ctx context.Context, args []string, stdout, stderr io.Wri
 		fmt.Fprintf(stdout, "harness=%s model=%s%s\n", setting.Harness, setting.Model, effortField(setting.Effort))
 		return 0
 	}
-	setting, err := client.SetProjectForeman(ctx, repo, harness, model, effort)
+	creator, err := newProjectCreator(ctx, client, repo, "", nil, stderr)
 	if err != nil {
 		return fail(stderr, err)
 	}
+	setting, err := creator.SetProjectForeman(ctx, repo, harness, model, effort)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	creator.created()
 	fmt.Fprintf(stdout, "foreman set: harness=%s model=%s%s\n", setting.Harness, setting.Model, effortField(setting.Effort))
 	if len(setting.MovedTurns) > 0 {
 		ids := make([]string, len(setting.MovedTurns))

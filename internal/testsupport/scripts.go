@@ -27,7 +27,7 @@ func HostileToolScript(t testing.TB) string {
 		"sleep 60 &\n" +
 		"echo $! > " + shQuote(pidFile) + "\n" +
 		"wait\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+	if err := WriteExecutable(script, []byte(body)); err != nil {
 		t.Fatalf("write the hostile tool script: %v", err)
 	}
 	t.Cleanup(func() { killPidFile(pidFile) })

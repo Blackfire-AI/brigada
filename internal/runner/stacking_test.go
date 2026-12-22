@@ -19,7 +19,7 @@ if [ -f first.txt ]; then echo second > second.txt; else echo first > first.txt;
 git add -A
 git commit -qm 'fake work'
 br=$(git rev-parse --abbrev-ref HEAD)
-printf '{"type":"result","text":"done: {\\"status\\":\\"done\\",\\"summary\\":\\"stacked\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
+printf '{"type":"result","text":"done: {\\"status\\":\\"done\\",\\"summary\\":\\"stacked\\",\\"commit_message\\":\\"feat: work\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
 `
 
 // TestRunnerStacksADependentOnItsBase is the stacked plan end to end

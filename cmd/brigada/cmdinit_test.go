@@ -69,7 +69,7 @@ case "$*" in
  *) echo 'unexpected harness invocation' >&2; exit 89 ;;
 esac
 `
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0755); err != nil {
+		if err := testsupport.WriteExecutable(filepath.Join(dir, name), []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -292,7 +292,6 @@ func TestInitExplicitKimiClassesStayAsGiven(t *testing.T) {
 		{",classes=answer", "answers questions only"},
 		{",classes=implement", "writes code only"},
 		{",classes=implement+review", "writes code, reviews"},
-		{",classes=custom", "handles custom tasks only"},
 	} {
 		t.Run(tc.classes, func(t *testing.T) {
 			importRepo(t)
@@ -1049,7 +1048,7 @@ case "$*" in
  *) exit 89 ;;
 esac
 `
-		if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), h), []byte(script), 0755); err != nil {
+		if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), h), []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1087,7 +1086,7 @@ func TestInitSignedOutStatus(t *testing.T) {
 			parent, status = "login", "Not logged in"
 		}
 		script := "#!/bin/sh\ncase \"$*\" in\n --help) echo '  " + parent + "  Authentication' ;;\n '" + parent + " --help') echo '  status  Authentication status' ;;\n '" + parent + " status') echo '" + status + "' ;;\n *) exit 89 ;;\nesac\n"
-		if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), h), []byte(script), 0755); err != nil {
+		if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), h), []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		if p := probeHarness(context.Background(), h); p.signedIn || !p.checked || p.status != "not signed in" {
@@ -1235,7 +1234,7 @@ func TestInitApplyDetachedAndRepeat(t *testing.T) {
 		t.Fatalf("runner not replaced: %+v %v", again, e)
 	}
 	assertInitSavedAgents(t, state, again.Specs)
-	// A rerun without --agent defaults to the saved foreman (opus, entry 2) and
+	// A rerun without --agent defaults to the project's foreman (opus, entry 2) and
 	// offers every model of the CLIs it used: that differs from the one model
 	// each --agent named, so declining the restart keeps the runner.
 	code, out, err = initFixedParallel(t, state, "unknown\n\n\n\n\n\nn\n", "--signed-in", "claude,codex", "--no-wiring")
@@ -1367,8 +1366,8 @@ func TestInitSavedDefaults(t *testing.T) {
 				t.Fatalf("saved defaults: %d\n%s\n%s", code, out, errs)
 			}
 			for _, want := range []string{
-				"current", "Pick 1-6, or type harness/model [2]:",
-				"Pick 1-5 or type a level [3]:", "high    current",
+				"Pick 1-6, or type harness/model [2]:",
+				"Pick 1-5 or type a level [3]:",
 				"Use claude's models for tasks (opus, sonnet, haiku)? [Y/n]:",
 				"Use codex's models for tasks (CLI default)? [y/N]:",
 				"Pick numbers (1,3) or -, or type provider/model [-]:",
@@ -1376,6 +1375,13 @@ func TestInitSavedDefaults(t *testing.T) {
 			} {
 				if !strings.Contains(out, want) {
 					t.Errorf("missing %q:\n%s", want, out)
+				}
+			}
+			// With no project on an engine, the saved foreman and its effort
+			// are preselected without the current tag.
+			for _, line := range strings.Split(out, "\n") {
+				if strings.HasSuffix(line, "current") {
+					t.Errorf("saved choice on a setup with no engine project marked current: %q", line)
 				}
 			}
 			question := "Let kimi write code too, not only review? [y/N]:"
@@ -1797,7 +1803,7 @@ max_context_size = 204800
 			parent, status = "login", "Logged in"
 		}
 		script := "#!/bin/sh\ncase \"$*\" in\n --help) echo '  " + parent + "  Authentication' ;;\n '" + parent + " --help') echo '  status  Authentication status' ;;\n '" + parent + " status') echo '" + status + "' ;;\n *) exit 89 ;;\nesac\n"
-		if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), h), []byte(script), 0755); err != nil {
+		if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), h), []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1808,7 +1814,7 @@ max_context_size = 204800
 		t.Fatal(err)
 	}
 	codexScript = bytes.ReplaceAll(codexScript, []byte(`"slug":"gpt-6.1-sol",`), []byte(`"slug":"gpt-6.1-sol","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"max"},{"effort":"ultra"}],"default_reasoning_level":"low",`))
-	if err := os.WriteFile(codexPath, codexScript, 0755); err != nil {
+	if err := testsupport.WriteExecutable(codexPath, codexScript); err != nil {
 		t.Fatal(err)
 	}
 	model := "zai-coding-plan/glm-5.3"
@@ -1961,7 +1967,7 @@ func TestInitUnconfirmedUseQuestions(t *testing.T) {
 			// A CLI with models but no documented authentication status remains
 			// unconfirmed, so init must ask rather than assume it is signed in.
 			script := "#!/bin/sh\ncase \"$*\" in\n --help) echo '  opencode models [provider]' ;;\n models) printf 'zai-coding-plan/glm-5.3\\nzai-coding-plan/glm-4.5-air\\n' ;;\n *) exit 89 ;;\nesac\n"
-			if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script), 0755); err != nil {
+			if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script)); err != nil {
 				t.Fatal(err)
 			}
 			code, out, errOut := initFixedParallel(t, testsupport.ShortStateDir(t), tc.input, "--signed-in", tc.signedIn, "--check", "true", "--tools", "none", "--no-wiring")
@@ -2006,7 +2012,7 @@ func TestInitOpenCodeMenuUnknownFamilies(t *testing.T) {
 				t.Fatal(err)
 			}
 			script = bytes.ReplaceAll(script, []byte("fixture/gpt-5\\nfixture/glm-5.3\\n"), []byte(tc.models))
-			if err := os.WriteFile(path, script, 0755); err != nil {
+			if err := testsupport.WriteExecutable(path, script); err != nil {
 				t.Fatal(err)
 			}
 			// The first Enter answers the foreman's menu, for opencode's
@@ -2120,10 +2126,11 @@ max_context_size = 1048576
 func initApplyCleanup(t *testing.T, state string) {
 	t.Helper()
 	t.Cleanup(func() {
+		paths := lifecycle.PathsOf(state)
 		if rec, running, _ := runnerstate.Running(filepath.Join(state, "runner")); running {
 			_ = syscall.Kill(rec.PID, syscall.SIGTERM)
 		}
-		data, _ := os.ReadFile(lifecycle.PathsOf(state).Lock)
+		data, _ := os.ReadFile(paths.Lock)
 		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
 		if pid > 0 {
 			_ = syscall.Kill(pid, syscall.SIGTERM)
@@ -2131,7 +2138,9 @@ func initApplyCleanup(t *testing.T, state string) {
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			_, live, _ := runnerstate.Running(filepath.Join(state, "runner"))
-			if !live && !lifecycle.EngineRunning(context.Background(), lifecycle.PathsOf(state).Socket) {
+			// The socket closes before the engine's deferred plan mirror
+			// push ends and it releases its lock.
+			if !live && lifecycle.EnginePid(paths.Lock) == 0 && !lifecycle.EngineRunning(context.Background(), paths.Socket) {
 				return
 			}
 			time.Sleep(20 * time.Millisecond)

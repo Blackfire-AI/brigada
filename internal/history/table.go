@@ -2,20 +2,14 @@ package history
 
 import (
 	"encoding/json"
-	"io"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/Blackfire-AI/brigada/internal/term"
 )
 
 // TableRows is how many rows the bare view of `brigada history` prints
 // unless it is asked for them all.
 const TableRows = 50
-
-// tableTimeWidth is the width of `MM-DD HH:MM`.
-const tableTimeWidth = len(readableTimeLayout)
 
 // Titles are the plan and task titles a table row looks up by number.
 type Titles struct {
@@ -31,7 +25,10 @@ type TableRow struct {
 	// AfterLandFailed is set on a landing whose after_land failed; the row
 	// then ends with the text AfterLandText names.
 	AfterLandFailed bool
-	afterLandTask   int64
+	// Handback is the handback text of a role event that carries one; it
+	// follows the row, indented.
+	Handback      string
+	afterLandTask int64
 }
 
 // AfterLandText is the tail of a landing row whose after_land failed.
@@ -55,6 +52,12 @@ type TableWidths struct {
 // allowlist EventColumns accepts. Times show in loc.
 func EventRow(it Item, loc *time.Location, titles Titles) (TableRow, bool) {
 	clock := func(stamp string) string { return readableTime(stamp, loc) }
+	if it.Type == TypeEvent {
+		if line, handback, ok := roleEventText(it.Kind, it.Payload); ok {
+			return TableRow{Time: readableTime(it.CreatedAt, loc), Kind: "role", What: roleRowWhat[it.Kind],
+				Title: line, Handback: strings.TrimRight(handback, "\n")}, true
+		}
+	}
 	cols, ok := EventColumns(it, clock)
 	if !ok {
 		return TableRow{}, false
@@ -70,8 +73,10 @@ func EventRow(it Item, loc *time.Location, titles Titles) (TableRow, bool) {
 	case "task":
 		title = titles.Tasks[cols.Number]
 		// A landing that reused its approved head's check says so beside
-		// the title (§7.1), so the skip never reads as a missing check.
-		if it.Kind == "task_landed" && cols.Subject != "" {
+		// the title (§7.1), so the skip never reads as a missing check. A
+		// heavy retry keeps beside it the agent it moved to, the one that
+		// failed and the reason (§8), which the title alone would hide.
+		if (it.Kind == "task_landed" || it.Kind == "task_heavy_retry") && cols.Subject != "" {
 			if title == "" {
 				title = cols.Subject
 			} else {
@@ -112,80 +117,4 @@ func EventRow(it Item, loc *time.Location, titles Titles) (TableRow, bool) {
 		}
 	}
 	return row, true
-}
-
-// FitWidths are the widths that fit exactly the rows given: each column the
-// widest of its cells, the title the widest among rows with a commit.
-func FitWidths(rows []TableRow) TableWidths {
-	var w TableWidths
-	for _, r := range rows {
-		w.Time = max(w.Time, term.CellWidth(r.Time))
-		w.Kind = max(w.Kind, term.CellWidth(r.Kind))
-		w.Number = max(w.Number, term.CellWidth(r.Number))
-		w.What = max(w.What, term.CellWidth(r.What))
-		if r.Commit != "" {
-			w.Title = max(w.Title, term.CellWidth(r.Title))
-		}
-	}
-	return w
-}
-
-// StatusWidths are the widths known before any row is read: a time, the
-// widest kind (`review`) and what (`landed, push waits`), the widest `#id`
-// of a plan or a task, and the widest task title, since a commit row's title
-// is always a task title.
-func StatusWidths(titles Titles) TableWidths {
-	w := TableWidths{Time: tableTimeWidth, Kind: len("review"), What: len("landed, push waits")}
-	for id := range titles.Plans {
-		w.Number = max(w.Number, len(strconv.FormatInt(id, 10))+1)
-	}
-	for id, title := range titles.Tasks {
-		w.Number = max(w.Number, len(strconv.FormatInt(id, 10))+1)
-		w.Title = max(w.Title, term.CellWidth(strings.Join(strings.Fields(title), " ")))
-	}
-	return w
-}
-
-// Line is the row as one line in the widths given. A cell past its width is
-// never cut: it runs on and shifts its row alone. Trailing spaces go.
-func (r TableRow) Line(w TableWidths, style term.Style) string {
-	pad := func(cell string, width int) string {
-		if n := width - term.CellWidth(cell); n > 0 {
-			return cell + strings.Repeat(" ", n)
-		}
-		return cell
-	}
-	parts := []string{pad(r.Time, w.Time)}
-	for _, c := range []struct {
-		cell  string
-		width int
-	}{{r.Kind, w.Kind}, {r.Number, w.Number}, {r.What, w.What}} {
-		if c.width == 0 && c.cell == "" {
-			continue
-		}
-		parts = append(parts, pad(c.cell, c.width))
-	}
-	switch {
-	case r.Commit != "":
-		if w.Title > 0 || r.Title != "" {
-			parts = append(parts, pad(r.Title, w.Title))
-		}
-		parts = append(parts, r.Commit)
-	case r.Title != "":
-		parts = append(parts, r.Title)
-	}
-	if r.AfterLandFailed {
-		parts = append(parts, style.Bad(r.AfterLandText()))
-	}
-	return strings.TrimRight(strings.Join(parts, "  "), " ")
-}
-
-// WriteTable writes the rows, one line each, in the widths given.
-func WriteTable(out io.Writer, rows []TableRow, w TableWidths, style term.Style) error {
-	for _, r := range rows {
-		if _, err := io.WriteString(out, r.Line(w, style)+"\n"); err != nil {
-			return err
-		}
-	}
-	return nil
 }

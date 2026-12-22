@@ -3,18 +3,21 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/lifecycle"
 	"github.com/Blackfire-AI/brigada/internal/runnerstate"
+	"github.com/Blackfire-AI/brigada/internal/store"
 )
 
 func removalSnapshot(t *testing.T, root string) map[string]string {
@@ -273,7 +276,7 @@ func TestRemoveLiveWorkRefusesThenCancels(t *testing.T) {
 	}
 	before := removalSnapshot(t, ".")
 	code, _, errs := removeDo(t, ctx, state, "", "--yes")
-	if code != 1 || !strings.Contains(errs, "wait") || !strings.Contains(errs, "--cancel") {
+	if code != 1 || strings.Join(strings.Fields(errs), " ") != "brigada: live work remains; wait for it to finish or pass --cancel" {
 		t.Fatalf("code=%d err=%s", code, errs)
 	}
 	if after := removalSnapshot(t, "."); !reflect.DeepEqual(before, after) {
@@ -285,6 +288,66 @@ func TestRemoveLiveWorkRefusesThenCancels(t *testing.T) {
 	}
 	if code, _, errs := removeDo(t, ctx, state, "", "--yes", "--cancel"); code != 0 {
 		t.Fatal(errs)
+	}
+}
+
+// TestRemoveNamesTheLiveRelease: a release that waits with no live job is
+// live work to the plan, and the refusal names it by its id and state and,
+// when it is held, the two commands that decide it.
+func TestRemoveNamesTheLiveRelease(t *testing.T) {
+	for _, releaseState := range []string{"ci_wait", "held"} {
+		t.Run(releaseState, func(t *testing.T) { removeWithLiveRelease(t, releaseState) })
+	}
+}
+
+func removeWithLiveRelease(t *testing.T, releaseState string) {
+	ctx, state, client, remote := removeTestRepo(t)
+	foreman, err := client.ProjectForeman(ctx, remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedRelease(t, state, foreman.ProjectID, 47, releaseState)
+	before := removalSnapshot(t, ".")
+	code, out, errs := removeDo(t, ctx, state, "", "--yes")
+	flat := strings.Join(strings.Fields(errs), " ")
+	want := "brigada: live work remains: the live release 47 (ci_wait); wait for it to finish or pass --cancel"
+	if releaseState == "held" {
+		want = "brigada: live work remains: the live release 47 (held); decide it with `brigada release approve 47` or `brigada release reject 47`; wait for it to finish or pass --cancel"
+	}
+	if code != 1 || flat != want {
+		t.Fatalf("code=%d err=%s, want %s", code, flat, want)
+	}
+	if !strings.Contains(out, "live work: wait for it to finish or pass --cancel") {
+		t.Errorf("the plan does not show the release as live work:\n%s", out)
+	}
+	if projects, err := client.Projects(ctx); err != nil || len(projects) != 1 {
+		t.Errorf("after the refusal: projects=%v err=%v", projects, err)
+	}
+	if after := removalSnapshot(t, "."); !reflect.DeepEqual(before, after) {
+		t.Fatal("busy refusal changed files")
+	}
+	code, out, errs = removeDo(t, ctx, state, "", "--yes", "--cancel")
+	if code != 0 || !strings.Contains(strings.Join(strings.Fields(out), " "), "end a live release (--cancel)") {
+		t.Fatalf("code=%d\n%s\n%s", code, out, errs)
+	}
+}
+
+// seedRelease writes a live release in releaseState into the store of the
+// test engine at state.
+func seedRelease(t *testing.T, state string, project, id int64, releaseState string) {
+	t.Helper()
+	st, err := store.Open(context.Background(), lifecycle.PathsOf(state).Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now().UTC().Format(engine.TimeLayout)
+	if err := st.Update(context.Background(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO releases (id, project_id, requester, sha, land_target, default_branch, candidate_commit, state, ci_wait_started_at, created_at, updated_at)
+			VALUES (?, ?, 'user', '0123abc', 'staging', 'main', 'fedcba9', ?, ?, ?, ?)`, id, project, releaseState, now, now, now)
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

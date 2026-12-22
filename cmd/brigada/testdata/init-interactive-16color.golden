@@ -150,6 +150,8 @@ dsh (experimental): init can't check sign-in.
     opencode 2, qwen-code 1 (change: brigada config)
   [1mCheck:[0m uv run pytest (init doesn't run it; change it later in
     .brigada/project.yaml)
+  [1mDefault branch:[0m main (a guess, the remote could not be asked; no engine is
+    running; a new project records it)
   [1mWhat workers may do:[0m
     claude    edit files and run commands under permission bypassPermissions
     codex     edit files and run commands inside codex's sandbox

@@ -115,8 +115,10 @@ func (e *testEnv) startLandRunner(t *testing.T, workerScript string, adjust ...f
 	// A lease or register that fails on a loaded host (the race job's
 	// two cores) retries on the default 1s..30s backoff, which sums to a
 	// minute after six failures — the whole of a test's wait. Short
-	// backoffs keep a transient failure from costing the test.
+	// backoffs keep a transient failure from costing the test; the
+	// 1 ms push pause does the same for a rejected landing or sync push.
 	shortBackoff := func(c *Config) {
+		c.landRetryPause = func(int) time.Duration { return time.Millisecond }
 		c.BackoffMin = 10 * time.Millisecond
 		c.BackoffMax = 100 * time.Millisecond
 	}
@@ -300,7 +302,7 @@ func TestRunnerLandJobPushes(t *testing.T) {
 		"Brigada-Task: " + strconv.FormatInt(task, 10),
 		"Brigada-Branch: " + branch + "@" + head,
 		"Co-Authored-By: fake-", // whichever agent authored; the testfam family has no address, so the model alone (§7.1)
-		"    added work.txt",    // the worker's summary, indented under its heading
+		"feat: work\n",          // the worker's own commit message (§5.4) leads
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("the squash message lacks %q:\n%s", want, msg)
@@ -330,7 +332,7 @@ func TestRunnerDefaultLabelsLeaseLandJob(t *testing.T) {
 
 // workerResultLine is the review worker template's fixed work-result
 // line, replaced by the tests whose worker writes its own result.
-const workerResultLine = `	printf '{"type":"result","text":"added work.txt: {\\"status\\":\\"done\\",\\"summary\\":\\"added work.txt\\",\\"branch\\":\\"%s\\"}"}\n' "$br"`
+const workerResultLine = `	printf '{"type":"result","text":"added work.txt: {\\"status\\":\\"done\\",\\"summary\\":\\"added work.txt\\",\\"commit_message\\":\\"feat: work\\",\\"branch\\":\\"%s\\"}"}\n' "$br"`
 
 // TestRunnerLandJobUsesTheWorkersCommitMessage: a worker that writes
 // the commit message in its result block (§5.4) has it as the squash
@@ -999,7 +1001,7 @@ while read old new r; do
 done
 exit 0
 `
-	if err := os.WriteFile(hook, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(hook, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	return remote
@@ -1164,7 +1166,7 @@ func TestRunnerRecordsChangedPathsMatchedByLandGate(t *testing.T) {
 	e.waitUntil("the task to be held at the land gate", func() bool {
 		return e.int64Of("SELECT COUNT(*) FROM land_holds WHERE task_id = ?", task) == 1
 	})
-	if reason := e.strOf("SELECT reason FROM land_holds WHERE task_id = ?", task); !strings.Contains(reason, "touches infra/**") {
+	if reason := e.strOf("SELECT reason FROM land_holds WHERE task_id = ?", task); !strings.Contains(reason, "protected paths: infra/**") {
 		t.Errorf("land hold reason = %q, want the protected path the work touched", reason)
 	}
 	if n := e.int64Of("SELECT COUNT(*) FROM jobs WHERE task_id = ? AND kind = 'land'", task); n != 0 {

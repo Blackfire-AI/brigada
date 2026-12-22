@@ -75,6 +75,8 @@ var modelTierTable = []struct {
 	{"openai", TierLight, nil, []string{"luna"}},
 	// Smaller or free-tier models across vendors.
 	{"", TierLight, nil, []string{"mini", "nano", "flash", "lite", "free"}},
+	// Sonnet is the standard tier; the row makes its model line explicit.
+	{"anthropic", TierStandard, []string{"sonnet"}, nil},
 }
 
 // ModelTier labels a model by its name and the family the name identifies.
@@ -116,6 +118,27 @@ func familyModelTier(family, model string) string {
 		}
 	}
 	return TierStandard
+}
+
+// QuotaModelLine names the Anthropic model line in a model name or limit
+// value, independently of its version. It returns the canonical short name,
+// or "" when no known model line is present.
+func QuotaModelLine(model string) string {
+	family, _ := ModelFamily(model)
+	segments := strings.Split(normalizedModelName(model), "-")
+	for _, row := range modelTierTable {
+		if row.family != "anthropic" || family != row.family {
+			continue
+		}
+		for _, segment := range segments {
+			for _, prefix := range row.prefixes {
+				if strings.HasPrefix(segment, prefix) {
+					return prefix
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func validModelIdentifier(model string) bool {

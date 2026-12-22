@@ -57,7 +57,7 @@ func TestServeCallCapacity(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec("UPDATE agents SET quota_scope = 'claude/pool' WHERE id = ?", cooling); err != nil {
+		if _, err := tx.Exec("UPDATE agents SET quota_scope = 'claude/pool', cooling_model = 'sonnet' WHERE id = ?", cooling); err != nil {
 			return err
 		}
 		broken, err := agent("broken", "")
@@ -91,7 +91,7 @@ func TestServeCallCapacity(t *testing.T) {
 	}
 	for _, want := range []string{
 		"agent 1 claude/sonnet tier=standard effort=default account=work cap=none running=1 quota=ready cost=2 permission=bypassPermissions\n",
-		"agent 2 claude/sonnet tier=standard effort=default account=work scope=claude/pool cap=none running=0 quota=cooling until " + coolUntil + " cost=2",
+		"agent 2 claude/sonnet tier=standard effort=default account=work scope=claude/pool cap=none running=0 quota=cooling sonnet until " + coolUntil + " cost=2",
 		"agent 3 claude/sonnet tier=standard effort=high account=work cap=none running=0 quota=broken cost=2 tools=Bash(npm test:*)+Bash(npx jest:*)\n",
 		"runner 1 cap=none use=1 queue=0",
 		"account work cap=none use=1 queue=0",
@@ -122,7 +122,9 @@ func TestServeCallCapacity(t *testing.T) {
 // them; neither tool offers a way to pause or resume.
 func TestServeCallStatusAndCapacityCarryThePause(t *testing.T) {
 	e := newEnvToken(t, foremanTokenFile, "foreman-secret-9")
-	started := time.Now().UTC().Add(-time.Hour).Format(engine.TimeLayout)
+	// Under the 5 minutes after which the engine finds its drain abandoned
+	// and raises an entry for it (§8.3): these pauses only stand.
+	started := time.Now().UTC().Add(-time.Minute).Format(engine.TimeLayout)
 	err := e.st.Update(t.Context(), func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`INSERT INTO pauses (project_id, origin, started_at) VALUES (NULL, 'drain', ?)`, started); err != nil {
 			return err
@@ -238,6 +240,36 @@ func TestServeCallCapacityPins(t *testing.T) {
 		if !strings.HasPrefix(got[i], "pin job ") || !strings.HasSuffix(got[i], want[i]) ||
 			strings.Count(got[i], " ") != strings.Count("pin job N"+want[i], " ") {
 			t.Errorf("pin line %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+// TestServeCallStatusAndCapacityMarkAnAbandonedDrain: the foreman's
+// status and capacity tools mark the engine's abandoned drain on its
+// `paused:` line, and the status tool lists the engine's entry (§8.3).
+func TestServeCallStatusAndCapacityMarkAnAbandonedDrain(t *testing.T) {
+	e := newEnvToken(t, foremanTokenFile, "foreman-secret-9")
+	started := time.Now().UTC().Add(-time.Minute).Format(engine.TimeLayout)
+	err := e.st.Update(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO pauses (project_id, origin, started_at, abandoned_at, abandoned_raised_at)
+			VALUES (NULL, 'drain', ?, ?, ?)`, started, started, started)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed the pause: %v", err)
+	}
+	s := start(t, e)
+	for i, name := range []string{"status", "capacity"} {
+		text, isError := toolText(t, s.call(i+1, "tools/call", map[string]any{"name": name, "arguments": map[string]any{}}))
+		if isError {
+			t.Fatalf("%s errored: %s", name, text)
+		}
+		want := "paused: engine since " + started + " (drain, abandoned); drained"
+		if !strings.Contains(text, want) {
+			t.Errorf("%s text = %q, want the line %q", name, text, want)
+		}
+		if entry := "engine abandoned_drain: a drain paused the engine at " + started; name == "status" && !strings.Contains(text, entry) {
+			t.Errorf("status text = %q, want the engine's entry %q", text, entry)
 		}
 	}
 }

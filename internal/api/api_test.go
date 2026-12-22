@@ -90,7 +90,20 @@ func newEnv(t *testing.T) *env {
 	return newEnvTokens(t, tokenFileBody)
 }
 
+// roleClient is a Client over one token, by its name in the token file.
+func (e *env) roleClient(token string) *Client {
+	return NewClientWithHTTPClient(e.client, e.secrets[token])
+}
+
 func newEnvTokens(t *testing.T, tokens string) *env {
+	t.Helper()
+	return newEnvTokensConfig(t, tokens, nil)
+}
+
+// newEnvTokensConfig is newEnvTokens with a tweak of the engine's config
+// before the engine is built: the chat route (design §19.7) is what a
+// test of the chat's surfaces turns on this way.
+func newEnvTokensConfig(t *testing.T, tokens string, tweak func(*engine.Config)) *env {
 	t.Helper()
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -138,7 +151,11 @@ func newEnvTokens(t *testing.T, tokens string) *env {
 	if err := os.WriteFile(tokenFile, []byte(tokens), 0o600); err != nil {
 		t.Fatalf("write token file: %v", err)
 	}
-	e.eng = engine.New(st, engine.Config{Now: e.clock.Now, PlanReview: &planReviewOff, IssueFetch: issueFetchStub})
+	cfg := engine.Config{Now: e.clock.Now, PlanReview: &planReviewOff, IssueFetch: issueFetchStub}
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	e.eng = engine.New(st, cfg)
 	api, err := New(ctx, st, e.eng, nil, tokenFile)
 	if err != nil {
 		t.Fatalf("build api server: %v", err)

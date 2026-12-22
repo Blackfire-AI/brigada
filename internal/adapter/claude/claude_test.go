@@ -13,11 +13,14 @@ import (
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
-	"github.com/Blackfire-AI/brigada/internal/mcp"
+	"github.com/Blackfire-AI/brigada/internal/bridge"
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
-// No test in this package runs the claude binary: Command is only ever
-// built and inspected, and the stream is the fixtures in testdata/.
+// No unit test in this package runs the claude binary: Command is only
+// ever built and inspected, and the stream is the fixtures in testdata/.
+// The gated live test (live_test.go) runs the CLI only when
+// BRIGADA_TEST_CLAUDE names the binary.
 
 // stubCLI puts a fake claude executable on PATH for the cases that
 // exercise the adapter's default binary: building the command resolves
@@ -27,7 +30,7 @@ import (
 func stubCLI(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\nexit 111\n"), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(dir, "claude"), []byte("#!/bin/sh\nexit 111\n")); err != nil {
 		t.Fatalf("write the CLI stub: %v", err)
 	}
 	t.Setenv("PATH", dir)
@@ -133,9 +136,21 @@ const foremanTokenValue = "foreman-token-4b7e2d1a9c"
 // what is inside it, so the goldens only need its exact place in argv.
 func wantSettings(t *testing.T, root, statusLine string) string {
 	t.Helper()
-	s, err := foremanSettingsJSON(root, statusLine)
+	s, err := foremanSettingsWith(root, statusLine, true)
 	if err != nil {
 		t.Fatalf("render the foreman settings: %v", err)
+	}
+	return s
+}
+
+// wantAttachSettings is the settings JSON an attach's golden argv
+// carries: the headless read scope plus the group refusing the tool
+// names the CLI no longer registers.
+func wantAttachSettings(t *testing.T, root, statusLine string) string {
+	t.Helper()
+	s, err := attachSettingsWith(root, statusLine, true)
+	if err != nil {
+		t.Fatalf("render the attached session's settings: %v", err)
 	}
 	return s
 }
@@ -156,17 +171,18 @@ func wantSettings(t *testing.T, root, statusLine string) string {
 // bridge's alone.
 func TestCommandForemanScope(t *testing.T) {
 	stubCLI(t)
-	t.Setenv(mcp.EnvToken, foremanTokenValue)
+	t.Setenv(bridge.EnvToken, foremanTokenValue)
 	const prompt = "the foreman's wake prompt"
 	const config = "/runner-state/mcp/turn-x1/config.json"
 	dir := t.TempDir()
-	wantScope := []string{"--allowedTools",
-		"mcp__brigada__plan_create", "mcp__brigada__plan_amend", "mcp__brigada__plan_accept", "mcp__brigada__answer", "mcp__brigada__task_restart",
-		"mcp__brigada__task_cancel", "mcp__brigada__task_retire", "mcp__brigada__land_retry", "mcp__brigada__check_log", "mcp__brigada__ask_user",
-		"mcp__brigada__retro_mark", "mcp__brigada__retro_decline",
-		"mcp__brigada__status", "mcp__brigada__history", "mcp__brigada__issue_read", "mcp__brigada__events",
-		"mcp__brigada__capacity", "mcp__brigada__stats",
-		"--disallowedTools", "Bash", "Edit", "NotebookEdit", "NotebookRead", "Write", "WebFetch", "WebSearch"}
+	wantScope := []string{"--tools", "Read,Grep,Glob,ToolSearch",
+		"--allowedTools", strings.Join([]string{
+			"mcp__brigada__plan_create", "mcp__brigada__plan_amend", "mcp__brigada__plan_accept", "mcp__brigada__answer", "mcp__brigada__task_restart",
+			"mcp__brigada__task_cancel", "mcp__brigada__task_retire", "mcp__brigada__land_retry", "mcp__brigada__task_commit_message", "mcp__brigada__task_wait", "mcp__brigada__check_log", "mcp__brigada__result_read", "mcp__brigada__ask_user",
+			"mcp__brigada__retro_mark", "mcp__brigada__retro_decline",
+			"mcp__brigada__status", "mcp__brigada__history", "mcp__brigada__issue_read", "mcp__brigada__events",
+			"mcp__brigada__capacity", "mcp__brigada__stats"}, ","),
+		"--disallowedTools", "Bash,Edit,NotebookEdit,NotebookRead,Write,WebFetch,WebSearch"}
 	settings := wantSettings(t, dir, "")
 	cases := []struct {
 		name    string
@@ -182,11 +198,11 @@ func TestCommandForemanScope(t *testing.T) {
 				"--mcp-config", config, "--settings", settings}, wantScope...),
 		},
 		{
-			name: "a plain permission mode reaches the foreman; the scope stays brigada's",
+			name: "a permission mode does not reach the foreman; mode and scope are brigada's",
 			ad:   Adapter{},
 			perm: "bypassPermissions",
 			wantArg: append([]string{"-p", "--output-format", "stream-json", "--verbose", "--setting-sources", "user", "--strict-mcp-config",
-				"--permission-mode", "bypassPermissions",
+				"--permission-mode", "acceptEdits",
 				"--mcp-config", config, "--settings", settings}, wantScope...),
 		},
 	}
@@ -208,7 +224,7 @@ func TestCommandForemanScope(t *testing.T) {
 			}
 		}
 		for _, kv := range cmd.Env {
-			if strings.HasPrefix(kv, mcp.EnvToken+"=") || strings.Contains(kv, foremanTokenValue) {
+			if strings.HasPrefix(kv, bridge.EnvToken+"=") || strings.Contains(kv, foremanTokenValue) {
 				t.Errorf("%s: the worker's environment carries the foreman token: %s", tc.name, kv)
 			}
 		}
@@ -218,8 +234,8 @@ func TestCommandForemanScope(t *testing.T) {
 // TestAttachCommandGolden is the attached session's golden argv (§4.2
 // item 1): the CLI interactive — no -p, nothing to parse — with the
 // opening prompt as its initial prompt, the bridge, the session's
-// read-scope settings and the foreman's tool scope exactly as a
-// headless turn carries them, and the session flags that make the
+// read-scope settings and the foreman's allow and deny lists (never the
+// headless turn's closed --tools list), and the session flags that make the
 // write-back possible: a first session starts under the client's
 // --session-id alone, a resume forks the key's session onto it with
 // --fork-session. The prompt leads the argv — the tool-scope flags are
@@ -229,18 +245,18 @@ func TestCommandForemanScope(t *testing.T) {
 // brigada secret, reaches neither argv nor the environment.
 func TestAttachCommandGolden(t *testing.T) {
 	stubCLI(t)
-	t.Setenv(mcp.EnvToken, foremanTokenValue)
+	t.Setenv(bridge.EnvToken, foremanTokenValue)
 	const prompt = "the foreman's opening prompt"
 	const config = "/runner-state/mcp/turn-x1/config.json"
 	const newID = "9f1d2b34-51a6-4c8e-a2d7-0b3c4d5e6f70"
 	dir := t.TempDir()
 	wantScope := []string{"--allowedTools",
 		"mcp__brigada__plan_create", "mcp__brigada__plan_amend", "mcp__brigada__plan_accept", "mcp__brigada__answer", "mcp__brigada__task_restart",
-		"mcp__brigada__task_cancel", "mcp__brigada__task_retire", "mcp__brigada__land_retry", "mcp__brigada__check_log", "mcp__brigada__ask_user",
+		"mcp__brigada__task_cancel", "mcp__brigada__task_retire", "mcp__brigada__land_retry", "mcp__brigada__task_commit_message", "mcp__brigada__task_wait", "mcp__brigada__check_log", "mcp__brigada__result_read", "mcp__brigada__ask_user",
 		"mcp__brigada__retro_mark", "mcp__brigada__retro_decline",
 		"mcp__brigada__status", "mcp__brigada__history", "mcp__brigada__issue_read", "mcp__brigada__events",
 		"mcp__brigada__capacity", "mcp__brigada__stats",
-		"--disallowedTools", "Bash", "Edit", "NotebookEdit", "NotebookRead", "Write", "WebFetch", "WebSearch"}
+		"--disallowedTools", "Bash", "Edit", "NotebookEdit", "Write", "WebFetch", "WebSearch"}
 	cases := []struct {
 		name    string
 		ad      Adapter
@@ -253,7 +269,7 @@ func TestAttachCommandGolden(t *testing.T) {
 			ad:   Adapter{Binary: "/usr/local/bin/claude"},
 			job:  adapter.Job{Prompt: prompt, Model: "sonnet", MCPConfig: config},
 			wantArg: append([]string{prompt, "--session-id", newID, "--model", "sonnet",
-				"--mcp-config", config, "--settings", wantSettings(t, dir, "")}, wantScope...),
+				"--mcp-config", config, "--settings", wantAttachSettings(t, dir, "")}, wantScope...),
 		},
 		{
 			name:   "resume forks onto the new id",
@@ -262,14 +278,14 @@ func TestAttachCommandGolden(t *testing.T) {
 			resume: "sess-first",
 			wantArg: append([]string{prompt, "--resume", "sess-first", "--fork-session",
 				"--session-id", newID, "--model", "sonnet",
-				"--mcp-config", config, "--settings", wantSettings(t, dir, "")}, wantScope...),
+				"--mcp-config", config, "--settings", wantAttachSettings(t, dir, "")}, wantScope...),
 		},
 		{
 			name: "model and effort pass through",
 			ad:   Adapter{Binary: "/usr/local/bin/claude"},
 			job:  adapter.Job{Prompt: prompt, Model: "opus", Effort: "high", MCPConfig: config},
 			wantArg: append([]string{prompt, "--session-id", newID, "--model", "opus", "--effort", "high",
-				"--mcp-config", config, "--settings", wantSettings(t, dir, "")}, wantScope...),
+				"--mcp-config", config, "--settings", wantAttachSettings(t, dir, "")}, wantScope...),
 		},
 		{
 			// The status bar rides the same settings as the read-scope
@@ -279,14 +295,14 @@ func TestAttachCommandGolden(t *testing.T) {
 			job:  adapter.Job{Prompt: prompt, MCPConfig: config, StatusLine: "'/opt/brigada' status --line"},
 			wantArg: append([]string{prompt, "--session-id", newID,
 				"--mcp-config", config,
-				"--settings", wantSettings(t, dir, "'/opt/brigada' status --line")}, wantScope...),
+				"--settings", wantAttachSettings(t, dir, "'/opt/brigada' status --line")}, wantScope...),
 		},
 		{
 			name: "no model adds no flag",
 			ad:   Adapter{},
 			job:  adapter.Job{Prompt: prompt, MCPConfig: config},
 			wantArg: append([]string{prompt, "--session-id", newID,
-				"--mcp-config", config, "--settings", wantSettings(t, dir, "")}, wantScope...),
+				"--mcp-config", config, "--settings", wantAttachSettings(t, dir, "")}, wantScope...),
 		},
 	}
 	for _, tc := range cases {
@@ -313,7 +329,7 @@ func TestAttachCommandGolden(t *testing.T) {
 			}
 		}
 		for _, kv := range cmd.Env {
-			if strings.HasPrefix(kv, mcp.EnvToken+"=") || strings.Contains(kv, foremanTokenValue) {
+			if strings.HasPrefix(kv, bridge.EnvToken+"=") || strings.Contains(kv, foremanTokenValue) {
 				t.Errorf("%s: the attached environment carries the foreman token: %s", tc.name, kv)
 			}
 		}
@@ -428,8 +444,8 @@ func TestCommandAppendsToolGrants(t *testing.T) {
 	}
 }
 
-// TestCommandForemanPermission: the foreman takes acceptEdits when the
-// agent names no mode, a plain mode otherwise, under brigada's own scope.
+// TestCommandForemanPermission: the foreman takes acceptEdits whatever
+// mode the agent names, under brigada's own scope.
 func TestCommandForemanPermission(t *testing.T) {
 	stubCLI(t)
 	const config = "/runner-state/mcp/turn-x1/config.json"
@@ -443,8 +459,8 @@ func TestCommandForemanPermission(t *testing.T) {
 	if got := mode(""); got != "acceptEdits" {
 		t.Errorf("foreman default mode %q, want acceptEdits", got)
 	}
-	if got := mode("plan"); got != "plan" {
-		t.Errorf("foreman mode %q, want plan", got)
+	if got := mode("plan"); got != "acceptEdits" {
+		t.Errorf("foreman mode %q, want acceptEdits", got)
 	}
 }
 
@@ -457,7 +473,7 @@ func TestCommandWorkerHasNoBrigadaScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build worker command: %v", err)
 	}
-	if slices.Contains(cmd.Args, "--allowedTools") || slices.Contains(cmd.Args, "--disallowedTools") {
+	if slices.Contains(cmd.Args, "--allowedTools") || slices.Contains(cmd.Args, "--disallowedTools") || slices.Contains(cmd.Args, "--tools") {
 		t.Errorf("worker args carry a brigada tool scope: %v", cmd.Args)
 	}
 
@@ -469,46 +485,70 @@ func TestCommandWorkerHasNoBrigadaScope(t *testing.T) {
 	}
 	wantForeman := []string{"claude", "-p", "--output-format", "stream-json", "--verbose", "--setting-sources", "user", "--strict-mcp-config",
 		"--permission-mode", "acceptEdits", "--mcp-config", config, "--settings", wantSettings(t, dir, ""),
-		"--allowedTools",
-		"mcp__brigada__plan_create", "mcp__brigada__plan_amend", "mcp__brigada__plan_accept", "mcp__brigada__answer", "mcp__brigada__task_restart",
-		"mcp__brigada__task_cancel", "mcp__brigada__task_retire", "mcp__brigada__land_retry", "mcp__brigada__check_log", "mcp__brigada__ask_user",
-		"mcp__brigada__retro_mark", "mcp__brigada__retro_decline",
-		"mcp__brigada__status", "mcp__brigada__history", "mcp__brigada__issue_read", "mcp__brigada__events",
-		"mcp__brigada__capacity", "mcp__brigada__stats",
-		"--disallowedTools", "Bash", "Edit", "NotebookEdit", "NotebookRead", "Write", "WebFetch", "WebSearch"}
+		"--tools", "Read,Grep,Glob,ToolSearch",
+		"--allowedTools", strings.Join([]string{
+			"mcp__brigada__plan_create", "mcp__brigada__plan_amend", "mcp__brigada__plan_accept", "mcp__brigada__answer", "mcp__brigada__task_restart",
+			"mcp__brigada__task_cancel", "mcp__brigada__task_retire", "mcp__brigada__land_retry", "mcp__brigada__task_commit_message", "mcp__brigada__task_wait", "mcp__brigada__check_log", "mcp__brigada__result_read", "mcp__brigada__ask_user",
+			"mcp__brigada__retro_mark", "mcp__brigada__retro_decline",
+			"mcp__brigada__status", "mcp__brigada__history", "mcp__brigada__issue_read", "mcp__brigada__events",
+			"mcp__brigada__capacity", "mcp__brigada__stats"}, ","),
+		"--disallowedTools", "Bash,Edit,NotebookEdit,NotebookRead,Write,WebFetch,WebSearch"}
 	if !slices.Equal(foreman.Args, wantForeman) {
 		t.Errorf("foreman args =\n%v\nwant\n%v", foreman.Args, wantForeman)
 	}
 }
 
 // TestCommandEnvIsTheRunnersMinusBrigada covers the environment policy
-// (§5.1): the worker inherits the machine's and the CLI's own login
-// state, but not one byte of brigada's — the runner's token, the
-// engine's socket, anything BRIGADA-prefixed never reaches the worker.
+// (§5.1): every headless kind built by Command — a worker, a review and
+// a foreman turn — inherits the machine's own variables and the CLI's
+// sign-in variables, but not one byte of brigada's — the runner's token,
+// the engine's socket, anything BRIGADA-prefixed never reaches the job —
+// and runs with CLAUDE_CONFIG_DIR naming the brigada-owned directory,
+// never the user's claude home the ambient variable names. It builds for
+// linux on every host; TestDarwinHeadlessCommandKeepsTheUsersHome is the
+// macOS branch.
 func TestCommandEnvIsTheRunnersMinusBrigada(t *testing.T) {
 	stubCLI(t)
 	t.Setenv("BRIGADA_RUNNER_TOKEN", "runner-secret-9")
 	t.Setenv("BRIGADA_ENGINE_SOCKET", "/run/brigada/api.sock")
 	t.Setenv("BRIGADA_TOKEN", "engine-secret-9")
 	t.Setenv("CLAUDE_CODE_AMBIENT", "keep-me")
-
-	cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p"}, t.TempDir(), "")
-	if err != nil {
-		t.Fatalf("build command: %v", err)
+	home := brigadaHome(t)
+	ambientDir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", ambientDir)
+	config := filepath.Join(t.TempDir(), "mcp.json")
+	if err := os.WriteFile(config, []byte(`{"mcpServers":{}}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if len(cmd.Env) == 0 {
-		t.Fatal("the command has no environment")
-	}
-	for _, kv := range cmd.Env {
-		if strings.HasPrefix(kv, "BRIGADA_") {
-			t.Errorf("brigada's own variable reached the worker: %s", kv)
+	for _, tc := range []struct {
+		name string
+		job  adapter.Job
+	}{
+		{"worker", adapter.Job{Prompt: "p"}},
+		{"review", adapter.Job{Prompt: "p", Review: true}},
+		{"foreman turn", adapter.Job{Prompt: "p", Kind: adapter.JobForeman, MCPConfig: config}},
+	} {
+		cmd, err := (&Adapter{goos: "linux"}).Command(tc.job, t.TempDir(), "")
+		if err != nil {
+			t.Fatalf("%s: build command: %v", tc.name, err)
 		}
-		if strings.Contains(kv, "runner-secret-9") || strings.Contains(kv, "engine-secret-9") {
-			t.Errorf("a secret value reached the worker: %s", kv)
+		if len(cmd.Env) == 0 {
+			t.Fatalf("%s: the command has no environment", tc.name)
 		}
-	}
-	if !slices.Contains(cmd.Env, "CLAUDE_CODE_AMBIENT=keep-me") {
-		t.Error("the ambient environment did not survive the scrub")
+		for _, kv := range cmd.Env {
+			if strings.HasPrefix(kv, "BRIGADA_") {
+				t.Errorf("%s: brigada's own variable reached the job: %s", tc.name, kv)
+			}
+			if strings.Contains(kv, "runner-secret-9") || strings.Contains(kv, "engine-secret-9") {
+				t.Errorf("%s: a secret value reached the job: %s", tc.name, kv)
+			}
+		}
+		if !slices.Contains(cmd.Env, "CLAUDE_CODE_AMBIENT=keep-me") {
+			t.Errorf("%s: the ambient environment did not survive the scrub", tc.name)
+		}
+		if got := envValues(cmd.Env, "CLAUDE_CONFIG_DIR"); !slices.Equal(got, []string{home}) {
+			t.Errorf("%s: CLAUDE_CONFIG_DIR entries = %q, want the brigada directory %q exactly once (ambient %q dropped)", tc.name, got, home, ambientDir)
+		}
 	}
 }
 
@@ -555,6 +595,10 @@ func TestParseEvent(t *testing.T) {
 			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrAuth, Text: "Not logged in: please run /login"}, true},
 		{"resume result", `{"type":"result","subtype":"error_during_execution","is_error":true,"result":"No conversation found with session ID: x"}`,
 			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrResumeFailed, Text: "No conversation found with session ID: x"}, true},
+		// Made shape, not captured: Claude Code 2.1.350 prints this wording
+		// on stderr beside a stdout result whose errors array carries it.
+		{"resume result, non-UUID made shape (not captured)", `{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Error: --resume requires a valid session ID or session title when used with --print. Provided value \"ses_0123456789abcdefghijklmnop\" is not a UUID and does not match any session title."}`,
+			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrResumeFailed, Text: `Error: --resume requires a valid session ID or session title when used with --print. Provided value "ses_0123456789abcdefghijklmnop" is not a UUID and does not match any session title.`}, true},
 		// The CLI also puts failures on stderr as plain text; on stdout
 		// prose the broad table still reads them, the error result's own
 		// vocabulary.
@@ -584,7 +628,9 @@ func TestParseEvent(t *testing.T) {
 }
 
 func TestParseErrEvent(t *testing.T) {
+	fixResetClock(t, time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC))
 	a := &Adapter{}
+	pm := "2026-10-15T21:00:00+03:00" // 9pm the machine's zone, the pinned clock's day
 	cases := []struct {
 		name string
 		line string
@@ -597,8 +643,10 @@ func TestParseErrEvent(t *testing.T) {
 		// the failure itself counts there.
 		{"resume failure", `No conversation found with session ID: sess-gone`,
 			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrResumeFailed, Text: `No conversation found with session ID: sess-gone`}, true},
+		{"resume non-UUID failure", `Error: --resume requires a valid session ID or session title when used with --print. Usage: claude -p --resume <session-id|title>. Provided value "ses_0123456789abcdefghijklmnop" is not a UUID and does not match any session title.`,
+			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrResumeFailed, Text: `Error: --resume requires a valid session ID or session title when used with --print. Usage: claude -p --resume <session-id|title>. Provided value "ses_0123456789abcdefghijklmnop" is not a UUID and does not match any session title.`}, true},
 		{"limit, mixed case", `⏺ Usage LIMIT reached — resets at 9pm`,
-			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrLimit, Text: `⏺ Usage LIMIT reached — resets at 9pm`}, true},
+			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrLimit, Text: `⏺ Usage LIMIT reached — resets at 9pm`, LimitUntil: pm}, true},
 		{"auth, not logged in", `error: not logged in`,
 			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrAuth, Text: `error: not logged in`}, true},
 		{"auth, invalid key", `Invalid API key provided`,
@@ -610,7 +658,7 @@ func TestParseErrEvent(t *testing.T) {
 		{"json error naming no known failure", `{"type":"result","is_error":true,"result":"the CLI gave up"}`,
 			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrOther, Text: "the CLI gave up"}, true},
 		{"json error object", `{"type":"error","error":{"message":"Usage limit reached — resets at 9pm"}}`,
-			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrLimit,
+			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrLimit, LimitUntil: pm,
 				Text: `{"type":"error","error":{"message":"Usage limit reached — resets at 9pm"}}`}, true},
 		{"json error object naming no failure", `{"type":"error","error":{"message":"MCP server requires authentication"}}`,
 			adapter.Event{}, false},
@@ -651,7 +699,9 @@ func TestParseErrEvent(t *testing.T) {
 // the failure each names is the event it yields, however much noise
 // rides around it, and noise alone yields nothing.
 func TestStderrFixtures(t *testing.T) {
+	fixResetClock(t, time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC))
 	a := &Adapter{}
+	pm := "2026-10-15T21:00:00+03:00" // 9pm the machine's zone, the pinned clock's day
 	cases := []struct {
 		name    string
 		fixture string
@@ -669,7 +719,7 @@ func TestStderrFixtures(t *testing.T) {
 			name:    "a limit hit",
 			fixture: "stderr-limit.txt",
 			events: []adapter.Event{
-				{Kind: adapter.EvError, ErrorKind: adapter.ErrLimit,
+				{Kind: adapter.EvError, ErrorKind: adapter.ErrLimit, LimitUntil: pm,
 					Text: "⏺ Usage limit reached — resets at 9pm."},
 			},
 		},
@@ -831,27 +881,141 @@ func TestResultTextNoEvents(t *testing.T) {
 	}
 }
 
+// fixResetClock pins the wall clock and the machine's zone the reset
+// reader reads, so a note without a zone has a known answer.
+func fixResetClock(t *testing.T, at time.Time) {
+	t.Helper()
+	oldNow, oldZone := now, localZone
+	t.Cleanup(func() { now, localZone = oldNow, oldZone })
+	now = func() time.Time { return at }
+	loc, err := time.LoadLocation("Europe/Moscow")
+	if err != nil {
+		t.Fatalf("load Europe/Moscow: %v", err)
+	}
+	localZone = loc
+}
+
 // TestSessionLimit covers the CLI's session-limit message: a limit on
 // both streams, with the reset time when it parses and empty when not.
 func TestSessionLimit(t *testing.T) {
-	defer func(old func() time.Time) { now = old }(now)
-	now = func() time.Time { return time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC) }
+	fixResetClock(t, time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC))
 	a := &Adapter{}
 	live := "You've hit your session limit · resets 6:40pm (Europe/Moscow)"
+	monday := "2026-10-19T00:00:00+03:00" // the next Monday, midnight Moscow
+	cases := []struct {
+		name, line, until string
+		at                time.Time // a different clock for this case; zero keeps the pinned one
+	}{
+		{"live message", live, "2026-10-15T18:40:00+03:00", time.Time{}},
+		{"live message as error result", `{"type":"result","is_error":true,"result":"` + live + `"}`, "2026-10-15T18:40:00+03:00", time.Time{}},
+		// The CLI's 2026-11 wording, seen live on 2026-11-09: the window
+		// named by its span, not by "session".
+		{"five-hour message", "You've hit your 5-hour limit · resets 12:30am (Europe/Moscow)", "2026-10-16T00:30:00+03:00", time.Time{}},
+		// The errors page's weekly wording: the weekday with a clock,
+		// short or full, the zone optional — without one it is the
+		// machine's own.
+		{"weekly message, full weekday", "You've hit your weekly limit · resets Monday 12:00am (Europe/Moscow)", monday, time.Time{}},
+		{"weekly message, short weekday", "You've hit your weekly limit · resets Mon 12:00am (Europe/Moscow)", monday, time.Time{}},
+		{"weekly message, no zone is the machine's", "You've hit your weekly limit · resets Monday 12:00am", monday, time.Time{}},
+		{"clock message, no zone is the machine's", "You've hit your session limit · resets 6:40pm", "2026-10-15T18:40:00+03:00", time.Time{}},
+		// A printed time at or just before now is a retry soon; further
+		// past, the weekly note is next week's.
+		{"weekly just past, within the grace", "You've hit your weekly limit · resets Monday 12:00am (Europe/Moscow)", "2026-10-19T00:12:00+03:00",
+			time.Date(2026, 10, 19, 0, 10, 0, 0, time.FixedZone("MSK", 3*3600))},
+		{"weekly past the grace is next week's", "You've hit your weekly limit · resets Monday 12:00am (Europe/Moscow)", "2026-10-26T00:00:00+03:00",
+			time.Date(2026, 10, 19, 0, 20, 0, 0, time.FixedZone("MSK", 3*3600))},
+		// The errors page's dated spend-cap wording: 00:00 of the day,
+		// the next day when it is today, next year's when it is back.
+		// Both streams name it in full. A date followed by a clock, a
+		// year, or a day the calendar does not have is not this form: it
+		// gives no time, never a guess.
+		{"dated reset", "spend limit reached · resets Dec 1", "2026-12-01T00:00:00+03:00", time.Time{}},
+		{"dated reset today rolls to tomorrow", "spend limit reached · resets Oct 15", "2026-10-16T00:00:00+03:00", time.Time{}},
+		{"dated reset back is next year's", "spend limit reached · resets Oct 14", "2027-10-14T00:00:00+03:00", time.Time{}},
+		{"dated reset with a clock is no time", "spend limit reached · resets Dec 1, 4pm (Europe/Moscow)", "", time.Time{}},
+		{"dated reset with a year is no time", "spend limit reached · resets Jan 2027", "", time.Time{}},
+		{"impossible day is no time", "spend limit reached · resets Feb 30", "", time.Time{}},
+		// A printed time at or just before now is a retry soon, even
+		// across midnight: the occurrence just gone belongs to
+		// yesterday, or to the previous week for a weekday.
+		{"clock just past, across midnight", "You've hit your session limit · resets 11:55pm", "2026-10-16T00:07:00+03:00",
+			time.Date(2026, 10, 16, 0, 5, 0, 0, time.FixedZone("MSK", 3*3600))},
+		{"weekly just past, across midnight", "You've hit your weekly limit · resets Sunday 11:55pm (Europe/Moscow)", "2026-10-19T00:07:00+03:00",
+			time.Date(2026, 10, 19, 0, 5, 0, 0, time.FixedZone("MSK", 3*3600))},
+		{"time already past rolls to tomorrow", "You've hit your session limit · resets 9:00am (Europe/Moscow)", "2026-10-16T09:00:00+03:00", time.Time{}},
+		{"no time suffix", "You've hit your session limit", "", time.Time{}},
+		{"unknown zone", "You've hit your session limit · resets 6:40pm (Mars/Olympus)", "", time.Time{}},
+		{"bad hour", "You've hit your session limit · resets 13:40pm (Europe/Moscow)", "", time.Time{}},
+	}
+	parsers := map[string]func([]byte) (adapter.Event, bool){"stdout": a.ParseEvent, "stderr": a.ParseErrEvent}
+	for _, tc := range cases {
+		if !tc.at.IsZero() {
+			at := tc.at
+			now = func() time.Time { return at }
+		}
+		for name, parse := range parsers {
+			ev, ok := parse([]byte(tc.line))
+			if !ok || ev.Kind != adapter.EvError || ev.ErrorKind != adapter.ErrLimit {
+				t.Errorf("%s/%s: event = %+v, ok = %v, want a limit error", tc.name, name, ev, ok)
+				continue
+			}
+			if ev.LimitUntil != tc.until {
+				t.Errorf("%s/%s: LimitUntil = %q, want %q", tc.name, name, ev.LimitUntil, tc.until)
+			}
+		}
+		if !tc.at.IsZero() {
+			pinned := time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC)
+			now = func() time.Time { return pinned }
+		}
+	}
+}
+
+func TestModelLimitNamesOnlyTheLimitPhrase(t *testing.T) {
+	fixResetClock(t, time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC))
+	for _, tc := range []struct {
+		name, text, model string
+	}{
+		{"Opus", "You've hit your Opus limit · resets 6:40pm (Europe/Moscow)", "opus"},
+		{"Sonnet", "You've hit your Sonnet limit · resets 6:40pm (Europe/Moscow)", "sonnet"},
+		{"the hint is not the limit", "You've hit your Opus limit · resets 6:40pm (Europe/Moscow); switch to Sonnet", "opus"},
+		{"a usage limit hint does not hide Opus", "You've hit your Opus limit · resets 6:40pm (Europe/Moscow) · /upgrade to increase your usage limit", "opus"},
+		{"a rate limit hint does not hide Opus", "You've hit your Opus limit · resets 6:40pm (Europe/Moscow) · this is not a rate limit", "opus"},
+		{"a usage limit reached hint does not hide Opus", "You've hit your Opus limit · resets 6:40pm (Europe/Moscow) · usage limit reached", "opus"},
+		{"a usage limit hint does not hide Sonnet", "You've hit your Sonnet limit · resets 6:40pm (Europe/Moscow) · /upgrade to increase your usage limit", "sonnet"},
+		{"a session limit names no model", "You've hit your session limit · resets 6:40pm (Europe/Moscow); switch to Sonnet", ""},
+		{"a hint repeating a limit phrase is not the limit", "You've hit your session limit · resets 6:40pm (Europe/Moscow); later hit your Opus limit", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for name, parse := range map[string]func([]byte) (adapter.Event, bool){
+				"stdout": (&Adapter{}).ParseEvent, "stderr": (&Adapter{}).ParseErrEvent,
+			} {
+				ev, ok := parse([]byte(tc.text))
+				if !ok || ev.ErrorKind != adapter.ErrLimit || ev.LimitModel != tc.model {
+					t.Errorf("%s: event = %+v, ok = %v, want limit model %q", name, ev, ok, tc.model)
+				}
+			}
+		})
+	}
+}
+
+// TestThrottleLimit: the errors page's server-side throttle messages —
+// "Server is temporarily limiting requests" and "Request rejected
+// (429)" — are a limit held thirty minutes, unless the text names a
+// reset time of its own.
+func TestThrottleLimit(t *testing.T) {
+	fixResetClock(t, time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC))
+	a := &Adapter{}
 	cases := []struct {
 		name, line, until string
 	}{
-		{"live message", live, "2026-10-15T18:40:00+03:00"},
-		{"live message as error result", `{"type":"result","is_error":true,"result":"` + live + `"}`, "2026-10-15T18:40:00+03:00"},
-		// The CLI's 2026-11 wording, seen live on 2026-11-09: the window
-		// named by its span, not by "session".
-		{"five-hour message", "You've hit your 5-hour limit · resets 12:30am (Europe/Moscow)", "2026-10-16T00:30:00+03:00"},
-		{"weekly message names a day, not a clock", "You've hit your weekly limit · resets Monday 12:00am (Europe/Moscow)", ""},
-		{"time already past rolls to tomorrow", "You've hit your session limit · resets 9:00am (Europe/Moscow)", "2026-10-16T09:00:00+03:00"},
-		{"no time suffix", "You've hit your session limit", ""},
-		{"unknown zone", "You've hit your session limit · resets 6:40pm (Mars/Olympus)", ""},
-		{"bad hour", "You've hit your session limit · resets 13:40pm (Europe/Moscow)", ""},
+		{"throttle", `API Error: Server is temporarily limiting requests (not your usage limit)`, "2026-10-15T12:30:00Z"},
+		{"rejected 429", `API Error: Request rejected (429) · this may be a temporary capacity issue. If it persists, check https://status.claude.com.`, "2026-10-15T12:30:00Z"},
+		{"a reset time in the text wins", `API Error: Server is temporarily limiting requests (not your usage limit), resets 6:40pm (Europe/Moscow)`, "2026-10-15T18:40:00+03:00"},
+		{"stdout prose", `Server is temporarily limiting requests (not your usage limit)`, "2026-10-15T12:30:00Z"},
 	}
+	// Both tables name the throttles in full: stderr prints them once
+	// automatic retries end, and the runner still weighs stderr against
+	// a non-zero exit.
 	parsers := map[string]func([]byte) (adapter.Event, bool){"stdout": a.ParseEvent, "stderr": a.ParseErrEvent}
 	for _, tc := range cases {
 		for name, parse := range parsers {
@@ -882,7 +1046,7 @@ func TestCommandReviewHasNoReadOnlyDefault(t *testing.T) {
 			t.Errorf("missing %q: %s", want, args)
 		}
 	}
-	for _, bad := range []string{"--allowedTools", "--disallowedTools", "--permission-mode default", "auto"} {
+	for _, bad := range []string{"--allowedTools", "--disallowedTools", "--tools", "--permission-mode default", "auto"} {
 		if strings.Contains(args, bad) {
 			t.Errorf("review args carry %q: %s", bad, args)
 		}
@@ -924,7 +1088,7 @@ func TestForemanRunsInTheCheckout(t *testing.T) {
 			}
 		}
 	}
-	for _, cmd := range []*exec.Cmd{headless, attached} {
+	for name, cmd := range map[string]*exec.Cmd{"headless": headless, "attached": attached} {
 		if slices.Contains(cmd.Args, "--add-dir") {
 			t.Errorf("--add-dir survived: %v", cmd.Args)
 		}
@@ -932,9 +1096,26 @@ func TestForemanRunsInTheCheckout(t *testing.T) {
 		if i < 0 {
 			t.Fatalf("missing edit denials: %v", cmd.Args)
 		}
-		for _, denied := range []string{"Bash", "Edit", "NotebookEdit", "NotebookRead", "Write", "WebFetch", "WebSearch"} {
-			if !slices.Contains(cmd.Args[i+1:], denied) {
-				t.Errorf("%s no longer denied: %v", denied, cmd.Args)
+		deniedList := flagList(cmd.Args, "--disallowedTools")
+		wantGroups := 1
+		if name == "headless" {
+			if got := flagList(cmd.Args, "--tools"); !slices.Equal(got, []string{"Read,Grep,Glob,ToolSearch"}) {
+				t.Errorf("headless: --tools = %v, want [Read,Grep,Glob,ToolSearch]", got)
+			}
+			deniedList = csvFlag(cmd.Args, "--disallowedTools")
+		} else {
+			wantGroups = 2
+			if slices.Contains(cmd.Args, "--tools") {
+				t.Errorf("attached: unexpected --tools: %v", cmd.Args)
+			}
+		}
+		denied := []string{"Bash", "Edit", "NotebookEdit", "Write", "WebFetch", "WebSearch"}
+		if name == "headless" {
+			denied = append(denied, "NotebookRead")
+		}
+		for _, tool := range denied {
+			if !slices.Contains(deniedList, tool) {
+				t.Errorf("%s: %s no longer denied: %v", name, tool, cmd.Args)
 			}
 		}
 		if slices.Contains(cmd.Env, "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1") {
@@ -953,12 +1134,23 @@ func TestForemanRunsInTheCheckout(t *testing.T) {
 		if err := json.Unmarshal([]byte(cmd.Args[i+1]), &doc); err != nil {
 			t.Fatalf("the settings are not JSON: %v", err)
 		}
-		if doc.Hooks == nil || len(doc.Hooks.PreToolUse) != 1 || len(doc.Hooks.PreToolUse[0].Hooks) != 1 {
-			t.Fatalf("the settings carry no read-scope hook: %s", cmd.Args[i+1])
+		var groups int
+		if doc.Hooks != nil {
+			groups = len(doc.Hooks.PreToolUse)
+		}
+		if groups != wantGroups || len(doc.Hooks.PreToolUse[0].Hooks) != 1 {
+			t.Fatalf("the settings carry %d PreToolUse groups, want %d: %s", groups, wantGroups, cmd.Args[i+1])
 		}
 		want := shellQuote(checkout)
 		if got := doc.Hooks.PreToolUse[0].Hooks[0].Command; !strings.Contains(got, ReadScopeSubcommand+" --root "+want) {
 			t.Errorf("the read-scope hook's root = %q, want the checkout %q", got, checkout)
+		}
+		if name == "attached" {
+			group := doc.Hooks.PreToolUse[1]
+			if group.Matcher != unregisteredToolsMatcherPattern || len(group.Hooks) != 1 ||
+				group.Hooks[0].Command != doc.Hooks.PreToolUse[0].Hooks[0].Command {
+				t.Errorf("attached: the unregistered-tools hook = %+v, want the checkout's readscope command", group)
+			}
 		}
 	}
 }
@@ -1022,8 +1214,12 @@ func TestForemanSettings(t *testing.T) {
 		if !strings.Contains(settings, `"disableAllHooks":false`) {
 			t.Errorf("%s: the settings JSON leaves disableAllHooks unsaid: %s", name, settings)
 		}
-		if doc.Hooks == nil || len(doc.Hooks.PreToolUse) != 1 {
-			t.Fatalf("%s: no PreToolUse hook: %s", name, settings)
+		wantGroups := 1
+		if tc.statusLine != "" {
+			wantGroups = 2
+		}
+		if doc.Hooks == nil || len(doc.Hooks.PreToolUse) != wantGroups {
+			t.Fatalf("%s: got %d PreToolUse groups, want %d: %s", name, len(doc.Hooks.PreToolUse), wantGroups, settings)
 		}
 		group := doc.Hooks.PreToolUse[0]
 		if group.Matcher != "^(Read|Grep|Glob)$" {
@@ -1036,6 +1232,12 @@ func TestForemanSettings(t *testing.T) {
 		if got := group.Hooks[0].Command; got != wantCommand {
 			t.Errorf("%s: hook command = %q, want %q", name, got, wantCommand)
 		}
+		if tc.statusLine != "" {
+			extra := doc.Hooks.PreToolUse[1]
+			if extra.Matcher != "^(NotebookRead|MultiEdit)$" || len(extra.Hooks) != 1 || extra.Hooks[0].Command != wantCommand {
+				t.Errorf("%s: unregistered-tools group = %+v, want the readscope command on the checkout", name, extra)
+			}
+		}
 		if tc.statusLine == "" {
 			if doc.StatusLine != nil {
 				t.Errorf("%s: a headless turn carries a status line: %s", name, settings)
@@ -1047,6 +1249,121 @@ func TestForemanSettings(t *testing.T) {
 			t.Errorf("%s: the status line did not survive beside the hook: %s", name, settings)
 		}
 	}
+}
+
+// TestAttachOmitsUnregisteredToolsFromDenyList: an attach leaves
+// NotebookRead and MultiEdit off --disallowedTools — Claude Code 2.1.350
+// warns that each deny rule matches no tool — while keeping the shell,
+// the registered editing tools and the web tools denied, and the whole
+// bridge allowed, whatever the read-scope switch says.
+func TestAttachOmitsUnregisteredToolsFromDenyList(t *testing.T) {
+	stubCLI(t)
+	const config = "/runner-state/mcp/turn-x1/config.json"
+	for _, noReadScope := range []bool{false, true} {
+		cmd, err := (&Adapter{NoReadScope: noReadScope}).AttachCommand(adapter.Job{Prompt: "p", MCPConfig: config}, t.TempDir(), "", "sess-new")
+		if err != nil {
+			t.Fatalf("NoReadScope=%v: build attached session: %v", noReadScope, err)
+		}
+		denied := flagList(cmd.Args, "--disallowedTools")
+		for _, tool := range []string{"Bash", "Edit", "NotebookEdit", "Write", "WebFetch", "WebSearch"} {
+			if !slices.Contains(denied, tool) {
+				t.Errorf("NoReadScope=%v: %s is not denied: %v", noReadScope, tool, denied)
+			}
+		}
+		for _, tool := range []string{"NotebookRead", "MultiEdit"} {
+			if slices.Contains(denied, tool) {
+				t.Errorf("NoReadScope=%v: %s is on the deny list, where the CLI warns it matches no tool: %v", noReadScope, tool, denied)
+			}
+		}
+		if allowed, wantAllowed := flagList(cmd.Args, "--allowedTools"), func() []string {
+			a, _ := foremanToolScope()
+			return a
+		}(); !slices.Equal(allowed, wantAllowed) {
+			t.Errorf("NoReadScope=%v: allowed tools = %v, want the foreman's %v", noReadScope, allowed, wantAllowed)
+		}
+	}
+}
+
+// TestAttachSettingsRefuseUnregisteredTools: every attach carries a
+// PreToolUse group matching NotebookRead and MultiEdit with the
+// readscope command rooted at the working directory — even with
+// NoReadScope, where the file-tools group is absent.
+func TestAttachSettingsRefuseUnregisteredTools(t *testing.T) {
+	stubCLI(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	wantCommand := shellQuote(exe) + " " + ReadScopeSubcommand + " --root " + shellQuote(root)
+	for _, noReadScope := range []bool{false, true} {
+		cmd, err := (&Adapter{NoReadScope: noReadScope}).AttachCommand(
+			adapter.Job{Prompt: "p", MCPConfig: "/c.json", StatusLine: "true"}, root, "", "sess-new")
+		if err != nil {
+			t.Fatalf("NoReadScope=%v: %v", noReadScope, err)
+		}
+		doc := settingsOf(t, cmd.Args)
+		if doc.DisableAllHooks {
+			t.Errorf("NoReadScope=%v: disableAllHooks is not pinned off", noReadScope)
+		}
+		if doc.Hooks == nil {
+			t.Fatalf("NoReadScope=%v: no hooks in the attach's settings", noReadScope)
+		}
+		groups := doc.Hooks.PreToolUse
+		if len(groups) == 0 || groups[len(groups)-1].Matcher != unregisteredToolsMatcherPattern ||
+			len(groups[len(groups)-1].Hooks) != 1 || groups[len(groups)-1].Hooks[0].Command != wantCommand {
+			t.Fatalf("NoReadScope=%v: unregistered-tools group missing or wrong: %+v", noReadScope, groups)
+		}
+		if noReadScope && len(groups) != 1 {
+			t.Errorf("NoReadScope=true: got %d groups, want only the unregistered-tools group", len(groups))
+		}
+		if !noReadScope && (len(groups) != 2 || groups[0].Matcher != readScopeMatcherPattern || groups[0].Hooks[0].Command != wantCommand) {
+			t.Errorf("NoReadScope=false: got %+v, want the file-tools group then the unregistered-tools group", groups)
+		}
+	}
+}
+
+// TestAttachReadScopeStillJudgesFileTools: running the attach's hook
+// commands as the CLI does still admits Read, Grep and Glob inside the
+// working directory and refuses them outside it.
+func TestAttachReadScopeStillJudgesFileTools(t *testing.T) {
+	stubCLI(t)
+	root, outside := t.TempDir(), t.TempDir()
+	cmd, err := (&Adapter{}).AttachCommand(adapter.Job{Prompt: "p", MCPConfig: "/c.json"}, root, "", "sess-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := settingsOf(t, cmd.Args)
+	if doc.Hooks == nil || len(doc.Hooks.PreToolUse) != 2 {
+		t.Fatalf("attach settings groups = %+v, want the read-scope and unregistered-tools groups", doc.Hooks)
+	}
+	for _, group := range doc.Hooks.PreToolUse {
+		hook := group.Hooks[0].Command
+		for _, tc := range []struct {
+			tool, input string
+			want        int
+		}{
+			{"Read", readInput(filepath.Join(root, "a.md")), 0},
+			{"Grep", `{"pattern":"a","path":` + mustJSON(t, root) + `}`, 0},
+			{"Glob", `{"pattern":"*.go","path":` + mustJSON(t, root) + `}`, 0},
+			{"Read", readInput(filepath.Join(outside, "a.md")), 2},
+			{"Grep", `{"pattern":"a","path":` + mustJSON(t, outside) + `}`, 2},
+			{"Glob", `{"pattern":"*.go","path":` + mustJSON(t, outside) + `}`, 2},
+		} {
+			if got := runHook(t, hook, hookJSON(tc.tool, root, tc.input)); got != tc.want {
+				t.Errorf("matcher %s: %s: hook exit = %d, want %d", group.Matcher, tc.tool, got, tc.want)
+			}
+		}
+	}
+}
+
+func mustJSON(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 // TestScopeText pins the registration's spelling of a worker scope.

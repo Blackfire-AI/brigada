@@ -325,7 +325,7 @@ func TestSalvageComparesAgainstRemote(t *testing.T) {
 	git(t, other, "push", "-q", "origin", "HEAD")
 	before := remoteBranchCommit(t, remote, ws.branch)
 	branch := ws.branch + "-salvage-23"
-	if saved, err := ws.salvage(ctx, branch); err != nil || saved {
+	if saved, _, err := ws.salvage(ctx, branch); err != nil || saved {
 		t.Fatalf("salvage already saved work = %v, %v; want no salvage", saved, err)
 	}
 	if got := remoteBranchCommit(t, remote, branch); got != "" {
@@ -339,7 +339,7 @@ func TestSalvageComparesAgainstRemote(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws.dir, "work.txt"), []byte("leftovers\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if saved, err := ws.salvage(ctx, branch); err != nil || !saved {
+	if saved, _, err := ws.salvage(ctx, branch); err != nil || !saved {
 		t.Fatalf("salvage new edits = %v, %v; want saved", saved, err)
 	}
 	bare := strings.TrimPrefix(remote, "file://")

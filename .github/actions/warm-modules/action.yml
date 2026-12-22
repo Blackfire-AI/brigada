@@ -1,0 +1,7 @@
+name: warm modules
+description: Download the Go modules the tests need, with retries (scripts/warm-modules.sh).
+runs:
+  using: composite
+  steps:
+    - run: scripts/warm-modules.sh
+      shell: bash

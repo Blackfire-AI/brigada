@@ -135,9 +135,8 @@ func retroRoleFilesTx(tx *sql.Tx, project int64) ([]retroRoleFile, error) {
 
 // taskProjectTx reads the project of a task through its plan.
 func taskProjectTx(tx *sql.Tx, taskID int64) (int64, error) {
-	var project int64
-	if err := tx.QueryRow(`SELECT p.project_id FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE t.id = ?`, taskID).
-		Scan(&project); err != nil {
+	project, err := TaskProjectIDTx(tx, taskID)
+	if err != nil {
 		return 0, fmt.Errorf("read the project of task %d: %w", taskID, err)
 	}
 	return project, nil

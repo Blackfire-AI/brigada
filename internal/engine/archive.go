@@ -12,7 +12,7 @@ import (
 var ErrProjectArchived = errors.New("project was removed")
 
 // ErrProjectBusy means removal needs the caller's explicit cancellation choice.
-var ErrProjectBusy = errors.New("project has live jobs or active plans")
+var ErrProjectBusy = errors.New("project has live jobs, active plans or a live release")
 
 // activeProjectTx is the shared gate for work entering a project, whether the
 // caller addressed it by repository URL, project ID, or a task/plan ID.
@@ -40,7 +40,9 @@ func (e *archivedProjectError) Unwrap() error { return ErrProjectArchived }
 
 // ArchiveProject removes a repository from active service without deleting its
 // history. With cancel, live jobs and unfinished plans end through the same
-// cancellation paths used by job cancellation and plan rejection. Removal and
+// cancellation paths used by job cancellation and plan rejection, and a live
+// release with no live job settles as error, one whose after_release job is
+// cancelled as released. Removal and
 // cancellation are atomic, including ending a live attach hold.
 func (e *Engine) ArchiveProject(ctx context.Context, repoURL string, cancel bool) (Answer, error) {
 	var answer Answer
@@ -86,8 +88,29 @@ func (e *Engine) ArchiveProject(ctx context.Context, repoURL string, cancel bool
 		if err != nil {
 			return err
 		}
-		if !cancel && (len(plans) > 0 || len(jobs) > 0) {
-			return fmt.Errorf("%w: project %s has %d live jobs and %d unfinished plans; use cancel to remove it and cancel them", ErrProjectBusy, RedactRepoURL(repoURL), len(jobs), len(plans))
+		// A live release is live work also when no job of it is (§7.1): it
+		// may wait for CI or for the gate.
+		releases, err := ids("SELECT id FROM releases WHERE project_id = ? AND state <> 'settled' ORDER BY id")
+		if err != nil {
+			return err
+		}
+		if !cancel && (len(plans) > 0 || len(jobs) > 0 || len(releases) > 0) {
+			live := fmt.Sprintf("%d live jobs and %d unfinished plans", len(jobs), len(plans))
+			for _, id := range releases {
+				live += fmt.Sprintf(" and the live release %d", id)
+			}
+			return fmt.Errorf("%w: project %s has %s; use cancel to remove it and cancel them", ErrProjectBusy, RedactRepoURL(repoURL), live)
+		}
+		// The releases the removal itself ends: those with no live job now.
+		// One whose job is cancelled below is the sweep's, which settles it
+		// with that job as its reason and covers removed projects; one in
+		// after_release is pushed already: the cancel of its job settles it
+		// as released (cancelTx), never as error.
+		jobless, err := ids(`SELECT id FROM releases r WHERE project_id = ? AND state NOT IN ('settled', 'after_release')
+			AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id IN (r.candidate_job, r.push_job, r.after_release_job)
+				AND j.status IN ('queued', 'leased', 'running')) ORDER BY id`)
+		if err != nil {
+			return err
 		}
 		// Close the work gate before cancellation emits events. Background
 		// wake evaluation then leaves those events pending for registration.
@@ -95,7 +118,7 @@ func (e *Engine) ArchiveProject(ctx context.Context, repoURL string, cancel bool
 			return err
 		}
 		for _, plan := range plans {
-			if err := e.cancelPlanTx(tx, project, plan, evPlanCancelled, now); err != nil {
+			if err := e.cancelPlanTx(tx, project, plan, evPlanCancelled, eventPayload{}, now); err != nil {
 				return err
 			}
 		}
@@ -108,6 +131,11 @@ func (e *Engine) ArchiveProject(ctx context.Context, repoURL string, cancel bool
 				if _, err := e.cancelTx(tx, job, "project removed", now); err != nil {
 					return err
 				}
+			}
+		}
+		for _, id := range jobless {
+			if err := e.settleReleaseTx(tx, id, releaseSettlement{outcome: ReleaseError, reason: "the project was removed"}, now); err != nil {
+				return err
 			}
 		}
 		attaches, err := ids("SELECT id FROM attach_holds WHERE project_id = ? AND state = 'live'")

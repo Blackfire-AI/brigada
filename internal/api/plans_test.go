@@ -311,10 +311,17 @@ func TestPlanAmendRetierRoundTrip(t *testing.T) {
 func TestPlanSkillsRoundTrip(t *testing.T) {
 	e := newEnv(t)
 	const repo = "https://example.invalid/one.git"
-	if _, err := e.eng.ImportSkills(e.ctx, repo, []engine.Skill{
+	// The skills import with a project.yaml, as the import route runs
+	// them: one whole import through ImportProjectHeaders.
+	canon, err := engine.Canonicalize(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skills := []engine.Skill{
 		{Name: "cli-flag", Text: "register the flag"},
 		{Name: "docs-change", Text: "update the docs"},
-	}); err != nil {
+	}
+	if _, err := e.eng.ImportProjectHeaders(e.ctx, repo, []byte("schema: 1\nrepo: "+canon+"\n"), nil, nil, nil, &skills, true, nil); err != nil {
 		t.Fatalf("import skills: %v", err)
 	}
 	skillNamesOf := func(task int64) []string {

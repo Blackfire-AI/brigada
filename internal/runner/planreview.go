@@ -58,7 +58,7 @@ func preparePlanReviewWorkspace(ctx context.Context, cfg *Config, grant *api.Job
 		return nil, err
 	}
 	defer unlock()
-	if err := w.materializeMirror(ctx, ref); err != nil {
+	if err := w.materializeMirror(ctx, cfg, grant.JobID, ref); err != nil {
 		return nil, err
 	}
 	if err := w.fetchBranch(ctx, ref); err != nil {

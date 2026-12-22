@@ -114,9 +114,13 @@ func TestRunnerMaxParallelOneIsSequential(t *testing.T) {
 	}
 }
 
-func TestRunnerShutdownMidJobLetsTheLeaseLapse(t *testing.T) {
+// TestRunnerShutdownMidJobGivesTheLeaseBack: a runner stopped mid-job
+// gives the job's lease back (§5.1), so the job is queued again at once
+// — not a lease lifetime later, the lease here outlasting the test —
+// with no exclusion of the runner, and nothing is delivered.
+func TestRunnerShutdownMidJobGivesTheLeaseBack(t *testing.T) {
 	remote := newRemote(t)
-	e := newTestEnv(t, engine.Config{LeaseTTL: 700 * time.Millisecond})
+	e := newTestEnv(t, engine.Config{})
 	e.seedProject(remote)
 	task := e.seedTask("", "true")
 	job := e.submitWork(task, prompt.ComposeWorkerPrompt("Take your time.", "", ""))
@@ -134,15 +138,15 @@ func TestRunnerShutdownMidJobLetsTheLeaseLapse(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(markers, "finished")); err == nil {
 		t.Fatal("the worker ran to the end through the runner's shutdown")
 	}
-	// Nothing was completed: the lease lapses and the job is queued for
-	// another run, as it always was.
-	e.waitUntil("the lease to lapse", func() bool {
-		if _, err := e.eng.Sweep(e.ctx); err != nil {
-			t.Fatalf("sweep: %v", err)
-		}
-		info, err := e.eng.Job(e.ctx, job)
-		return err == nil && info != nil && info.Status == "queued"
-	})
+	// Nothing was completed: the lease was given back on the way out,
+	// and the job is queued for another run with no exclusion window.
+	info, err := e.eng.Job(e.ctx, job)
+	if err != nil || info == nil || info.Status != "queued" {
+		t.Fatalf("job after the shutdown = %+v, %v; want it queued at once", info, err)
+	}
+	if got := e.strOf("SELECT COALESCE(released_by, 0) || ' ' || COALESCE(release_note, '') FROM jobs WHERE id = ?", job); got != "0 runner shutting down" {
+		t.Errorf("release of the cut job = %q, want no excluded runner and the reason kept", got)
+	}
 	if len(e.artifacts(job)) != 0 {
 		t.Errorf("a shutdown run delivered artifacts: %v", e.artifacts(job))
 	}

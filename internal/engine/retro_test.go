@@ -164,7 +164,7 @@ func TestRetroFlags(t *testing.T) {
 		{"discoveries alone", []seedEvent{ev(evTaskDiscoveries)}, nil},
 		{"a failed landing", []seedEvent{ev(evTaskLandFailed)}, []string{flagLandFailed}},
 		{"the environment's failed landing", []seedEvent{{evTaskLandFailed, eventPayload{Cause: "fetch:origin"}}}, nil},
-		{"retries that are not the work's", []seedEvent{ev(evTaskFixRetry), ev(evTaskInfraRetry), ev(evTaskPublishRetry), ev(evTaskCheckFailed)}, nil},
+		{"retries that are not the work's", []seedEvent{ev(evTaskFixRetry), ev(evTaskFixFresh), ev(evTaskInfraRetry), ev(evTaskPublishRetry), ev(evTaskSizeRetry), ev(evTaskCheckFailed)}, nil},
 		{"a mark the foreman set", []seedEvent{{evRetroMarked, eventPayload{Reason: "the texts misled"}}}, []string{flagMarked}},
 		{"every flag, in order", []seedEvent{
 			ev(evRetroMarked), ev(evTaskLandFailed), ev(evTaskDiscoveries), ev(evTaskNeedsHelp), restart(RestartByForeman),
@@ -664,7 +664,6 @@ func TestRetroPlanCreateRefusals(t *testing.T) {
 		{"extra repositories", with(func(p *PlanTask) { p.ExtraRepos = []ExtraRepo{} }), "extra repositories"},
 		{"tool grants", with(func(p *PlanTask) { p.ToolGrants = []string{"Bash(git add:*)"} }), "tool grants"},
 		{"closes", with(func(p *PlanTask) { p.Closes = []int64{4} }), "closes"},
-		{"refs", with(func(p *PlanTask) { p.Refs = []int64{5} }), "refs"},
 	}
 	plans := e.int("SELECT COUNT(*) FROM plans")
 	for _, c := range cases {
@@ -718,7 +717,7 @@ func TestRetroOutcomesStayOutOfTheRecord(t *testing.T) {
 // TestRetroWithNoChangeIsRetiredByTheEngine: a retro whose done run
 // changed nothing is retired (§14.2, §6.2), the engine its caller and
 // retro_no_change its reason, with no review queued; an ordinary task
-// with no diff goes to its review as before.
+// with no diff gets a fix round, and no review either.
 func TestRetroWithNoChangeIsRetiredByTheEngine(t *testing.T) {
 	unchanged := Completion{Result: `{"status":"done","summary":"nothing to change","unchanged":true}`, CheckResult: passCheck}
 	for _, retro := range []bool{true, false} {
@@ -740,8 +739,9 @@ func TestRetroWithNoChangeIsRetiredByTheEngine(t *testing.T) {
 		state := e.str("SELECT state FROM tasks WHERE id = ?", task)
 		reviews := e.int("SELECT COUNT(*) FROM jobs WHERE task_id = ? AND kind = 'review'", task)
 		if !retro {
-			if state != taskReviewing || reviews != 1 {
-				t.Errorf("ordinary task: state %q, %d reviews; want reviewing with one", state, reviews)
+			fixes := e.int("SELECT COUNT(*) FROM jobs WHERE task_id = ? AND kind = 'fix' AND round = ?", task, roundFix)
+			if state != taskRunning || reviews != 0 || fixes != 1 {
+				t.Errorf("ordinary task: state %q, %d reviews, %d fix rounds; want running, none, one", state, reviews, fixes)
 			}
 			continue
 		}
@@ -968,7 +968,7 @@ func TestKeepRetroOutside(t *testing.T) {
 // retroOutsideResult is a done result carrying outside findings on the
 // offered task given and one entry the engine drops.
 func retroOutsideResult(task int64, extra string) string {
-	return fmt.Sprintf(`{"status":"done","summary":"s"%s,"outside":[{"about":"agent","tasks":[%d],"text":"the CLI drops the last line"},{"about":"weather","tasks":[%d],"text":"x"}]}`,
+	return fmt.Sprintf(`{"status":"done","summary":"s","commit_message":"retro: s"%s,"outside":[{"about":"agent","tasks":[%d],"text":"the CLI drops the last line"},{"about":"weather","tasks":[%d],"text":"x"}]}`,
 		extra, task, task)
 }
 

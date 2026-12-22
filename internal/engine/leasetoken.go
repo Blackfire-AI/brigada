@@ -51,10 +51,9 @@ func (e *Engine) mintLeaseTokenTx(tx *sql.Tx, j *jobRow, leaseID string, expires
 	return secret, nil
 }
 
-// revokeLeaseTokensTx deletes the job's lease tokens — the revocation
-// half of the lease-scoped foreman token: whatever ends the job or its
-// lease takes the tokens with it, in the same transaction as the state
-// change. A task job holds none, so for it this is a no-op.
+// revokeLeaseTokensTx deletes the job's lease tokens: whatever ends the
+// job or its lease takes the tokens with it, in the same transaction as the
+// state change. A task job holds none, so for it this is a no-op.
 func revokeLeaseTokensTx(tx *sql.Tx, jobID int64) error {
 	if _, err := tx.Exec("DELETE FROM lease_tokens WHERE job_id = ?", jobID); err != nil {
 		return fmt.Errorf("revoke the lease tokens of job %d: %w", jobID, err)
@@ -63,8 +62,8 @@ func revokeLeaseTokensTx(tx *sql.Tx, jobID int64) error {
 }
 
 // revokeAllLeaseTokensTx empties the lease-token table for a fence-epoch
-// bump (§6.4): every lease the bump fences out takes its token with it,
-// and the leases that follow mint fresh ones under the new epoch.
+// bump (§6.4): every lease the bump fences out takes its token with it, and
+// the leases that follow mint fresh ones under the new epoch.
 func revokeAllLeaseTokensTx(tx *sql.Tx) error {
 	if _, err := tx.Exec("DELETE FROM lease_tokens"); err != nil {
 		return fmt.Errorf("revoke the lease tokens: %w", err)
@@ -72,11 +71,10 @@ func revokeAllLeaseTokensTx(tx *sql.Tx) error {
 	return nil
 }
 
-// extendLeaseTokensTx moves a job's lease tokens' expiry with the
-// lease's own: a heartbeat that keeps the lease alive keeps the foreman
-// token alive the same way. A job with no tokens — a task job, or a
-// turn whose lapsed lease already lost its token to the sweep —
-// updates nothing.
+// extendLeaseTokensTx moves a job's lease token's expiry with the lease's
+// own: a heartbeat that keeps the lease alive keeps the foreman token alive
+// the same way. A job with no token — a task job, or a turn whose lapsed
+// lease already lost its token to the sweep — updates nothing.
 func extendLeaseTokensTx(tx *sql.Tx, jobID int64, expires time.Time) error {
 	if _, err := tx.Exec("UPDATE lease_tokens SET expires_at = ? WHERE job_id = ?",
 		fmtTime(expires), jobID); err != nil {

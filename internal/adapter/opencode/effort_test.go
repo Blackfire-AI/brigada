@@ -70,8 +70,8 @@ func TestNoEffortAddsNoVariant(t *testing.T) {
 }
 
 // writeConfigFile writes content into dir/name, making parent directories
-// as needed.
-func writeConfigFile(t *testing.T, dir, name, content string) {
+// as needed, and returns the file's path.
+func writeConfigFile(t *testing.T, dir, name, content string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -80,23 +80,33 @@ func writeConfigFile(t *testing.T, dir, name, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return path
 }
 
 // clearConfigEnv points the config search away from any real user config:
-// no OPENCODE_CONFIG_DIR, an empty XDG_CONFIG_HOME, and a fresh HOME.
+// no OPENCODE_CONFIG or OPENCODE_CONFIG_DIR, an empty XDG_CONFIG_HOME, and
+// a HOME of the test's own (ownHome).
 func clearConfigEnv(t *testing.T) {
 	t.Helper()
+	t.Setenv("OPENCODE_CONFIG", "")
 	t.Setenv("OPENCODE_CONFIG_DIR", "")
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("HOME", t.TempDir())
+	ownHome(t)
 }
 
+// TestEffortResolvesDefaultModel: an effort needs a model to ride on. The
+// attach, the user's own session, finds that model where the CLI finds its
+// default — a config directory's opencode.json or opencode.jsonc, comments
+// and a trailing comma accepted, a variant in the config replaced by the
+// effort — and names it with the effort; with no config anywhere it drops
+// the variant. A headless job reads none of the user's config, so whatever
+// the files name, it names no model and carries no variant.
 func TestEffortResolvesDefaultModel(t *testing.T) {
 	stubCLI(t)
 	tests := []struct {
 		name    string
 		prepare func(t *testing.T) // writes fixture configs and sets env
-		wantM   string             // the -m argument; "" means no -m
+		wantM   string             // the attach's -m argument; "" means no -m
 	}{
 		{
 			name: "OPENCODE_CONFIG_DIR opencode.json names the default",
@@ -150,23 +160,38 @@ func TestEffortResolvesDefaultModel(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			clearOpencodeEnv(t)
 			tc.prepare(t)
-			cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p", Effort: "high"}, t.TempDir(), "")
+			ad := &Adapter{systemConfigDir: t.TempDir()}
+			chat, err := ad.AttachCommand(adapter.Job{Prompt: "p", Effort: "high", MCPConfig: writeTurnConfig(t)}, t.TempDir(), "", "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.wantM == "" {
-				for _, arg := range cmd.Args {
-					if arg == "-m" || strings.Contains(arg, "#") {
-						t.Errorf("no model is nameable, yet args carry one: %q", cmd.Args)
-					}
-				}
-				return
+			assertModelArgument(t, chat.Args, tc.wantM)
+			// The headless job: the user's config names none of its models.
+			cmd, err := ad.Command(adapter.Job{Prompt: "p", Effort: "high"}, t.TempDir(), "")
+			if err != nil {
+				t.Fatal(err)
 			}
-			if !slices.Contains(cmd.Args, "-m") || !slices.Contains(cmd.Args, tc.wantM) {
-				t.Errorf("args = %q, want -m %s", cmd.Args, tc.wantM)
-			}
+			assertModelArgument(t, cmd.Args, "")
 		})
+	}
+}
+
+// assertModelArgument fails the test unless args carry -m want, or, want
+// empty, neither -m nor a #variant.
+func assertModelArgument(t *testing.T, args []string, want string) {
+	t.Helper()
+	if want == "" {
+		for _, arg := range args {
+			if arg == "-m" || strings.Contains(arg, "#") {
+				t.Errorf("no model is nameable, yet args carry one: %q", args)
+			}
+		}
+		return
+	}
+	if !slices.Contains(args, "-m") || !slices.Contains(args, want) {
+		t.Errorf("args = %q, want -m %s", args, want)
 	}
 }
 

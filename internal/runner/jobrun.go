@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/Blackfire-AI/brigada/internal/adapter"
 	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/engine"
+	"github.com/Blackfire-AI/brigada/internal/runnerstate"
 )
 
 // jobRun is one leased job in the runner's hands (§5.1): the workspace,
@@ -83,6 +85,9 @@ type jobRun struct {
 	extraCommits  map[string]string
 	extraReadDirs []string
 	extraPrompt   string
+	// turnReadDirs are the read dirs a session turn adds beside the
+	// extra checkouts. Set once, before the worker starts.
+	turnReadDirs []string
 
 	// transcriptCap bounds the transcript bytes kept in memory and
 	// uploaded; 0 keeps the 64 MiB default — the engine's upload cap's
@@ -98,18 +103,44 @@ type jobRun struct {
 	killWorker func()
 
 	// mcpConfig is the harness's MCP config for the run (§12.2), set
-	// once — on the foreman path, by foremanMCPConfig — before the
-	// worker starts, and cleared by cleanupMCPConfig once the worker is
-	// dead, so that cleanup is idempotent however often it runs. Every
-	// task job keeps the field empty. Read by runWorker alone, between
-	// the two, like killWorker.
+	// once — on the session turn's path, by sessionMCPConfig — before
+	// the worker starts, and cleared by cleanupMCPConfig once the worker
+	// is dead, so that cleanup is idempotent however often it runs.
+	// Every task job keeps the field empty. Read by runWorker alone,
+	// between the two, like killWorker.
 	mcpConfig string
 	// noResume starts the session fresh whatever the grant says: the
-	// foreman turn sets it when the CLI rejected the resume as unknown.
+	// session turn sets it when the CLI rejected the resume as unknown.
 	noResume bool
 	// noEffort runs the worker at its model's default effort, whatever
 	// the grant asks: the CLI refused the asked effort on this model.
 	noEffort bool
+	// commandNote is the last built worker command's non-fatal note from
+	// an adapter.CommandNoter, appended to the result's summary. Guarded
+	// by mu.
+	commandNote string
+
+	// The delivery clock (§12.3), what the completion retries are
+	// bounded by: confirmedUntil is the lease expiry the engine last
+	// confirmed — the grant's at the run's start, a heartbeat answer's
+	// from then on — and leaseTTL the lease lifetime measured from it.
+	// delivering marks a complete retry loop in flight; while one runs,
+	// the engine's first answer since the first try — a 5xx to the
+	// completion or a heartbeat's — opens the window (windowOpen through
+	// windowEnds), one lease lifetime wide, and a later answer never
+	// moves an open window, so answered heartbeats cannot hold a
+	// delivery retrying past it. beatSilent remembers the heartbeat
+	// channel's last attempt hearing nothing: silence on both channels
+	// lifts the window until the engine's next answer.
+	delivering     bool
+	windowOpen     bool
+	windowEnds     time.Time
+	beatSilent     bool
+	confirmedUntil time.Time
+	leaseTTL       time.Duration
+	// firstTriedAt is when the completion's first try went out: a
+	// draining restart caps the tries one lease lifetime past it.
+	firstTriedAt time.Time
 }
 
 // execute runs the job end to end. Every failure is delivered to the
@@ -157,6 +188,12 @@ func (r *jobRun) execute(ctx context.Context) {
 	// branch.
 	if isSyncJob(r.grant) {
 		r.runSyncJob(ctx)
+		return
+	}
+
+	// A release's phase (§7.1) is git alone too, in a clone of its own.
+	if isReleaseJob(r.grant) {
+		r.runReleaseJob(ctx)
 		return
 	}
 
@@ -214,8 +251,10 @@ func (r *jobRun) execute(ctx context.Context) {
 func (r *jobRun) runJob(ctx context.Context, ws *workspace, kill <-chan struct{}) {
 	// A conflict round's clean merge (§7.1) runs no worker: the runner
 	// committed the two-parent merge before the worker would start, and
-	// the job goes straight to its check.
-	if ws.conflictClean {
+	// the job goes straight to its check. An answer job is the exception:
+	// the foreman's answer must reach its worker even when the merge turned
+	// clean between the question and the answer.
+	if ws.conflictClean && !r.grant.IsAnswer {
 		r.finishCleanMerge(ctx, ws)
 		return
 	}
@@ -266,9 +305,8 @@ func (r *jobRun) runJob(ctx context.Context, ws *workspace, kill <-chan struct{}
 	}
 	if ctx.Err() != nil {
 		// The runner is shutting down: no push, check or completion on a
-		// dead context — the lease lapses and the job runs again.
-		r.cfg.Log.WarnContext(context.WithoutCancel(ctx), "runner shutting down mid-job; the lease will lapse",
-			"job_id", r.grant.JobID)
+		// dead context — the lease is given back and the job runs again.
+		r.releaseCut(ctx, "job")
 		return
 	}
 	if why := r.takeStopped(); why != nil {
@@ -282,12 +320,38 @@ func (r *jobRun) runJob(ctx context.Context, ws *workspace, kill <-chan struct{}
 	r.finish(ctx, ad, ws, exitErr)
 }
 
+// releaseCutWait bounds the give-back of a cut job's lease: the runner
+// is on its way out, and `brigada stop` waits only so long for it.
+const releaseCutWait = 5 * time.Second
+
+// releaseCut gives back the lease of a job the runner's own shutdown
+// cut (§5.1), so it is queued again at once, with no exclusion window,
+// for the runner that starts next — rather than held until the lease
+// lapses, a whole lease lifetime later. It runs on a context of its
+// own, ctx being dead by now; an engine that is gone or does not answer
+// leaves the lease to lapse, as a crash does. what names the job's sort
+// for the log.
+func (r *jobRun) releaseCut(ctx context.Context, what string) {
+	log := context.WithoutCancel(ctx)
+	rctx, cancel := context.WithTimeout(log, releaseCutWait)
+	defer cancel()
+	ans, err := r.client.ReleaseCut(rctx, r.grant.JobID, r.grant.LeaseID, "runner shutting down")
+	if err != nil {
+		r.cfg.Log.WarnContext(log, "runner shutting down mid-"+what+"; the lease will lapse",
+			"job_id", r.grant.JobID, "err", err)
+		return
+	}
+	r.cfg.Log.WarnContext(log, "runner shutting down mid-"+what+"; lease given back",
+		"job_id", r.grant.JobID, "answer", ans)
+}
+
 // runWorker starts the worker CLI in workdir and reads it to the end:
 // the event stream is parsed and recorded, and the process group is
 // killed the moment the run is aborted — the engine's answer turned
 // bad, the runner's own ctx ending, or a stall — while a clean exit is
-// waited out. It returns the command's wait error; what became of the
-// run is in the jobRun's fields.
+// waited out and what it left in its group terminated after. It
+// returns the command's wait error; what became of the run is in the
+// jobRun's fields.
 func (r *jobRun) runWorker(ctx context.Context, ad adapter.Adapter, model, workdir string, kill <-chan struct{}) error {
 	resume := ""
 	if r.grant.Mode == string(engine.ModeSession) && !r.noResume {
@@ -298,19 +362,34 @@ func (r *jobRun) runWorker(ctx context.Context, ad adapter.Adapter, model, workd
 	// read-only dirs to the adapter, whatever its CLI offers for one.
 	// The grant's resolved permission value goes to the adapter as it is,
 	// for a review as for a worker: brigada sets no scope of its own.
-	cmd, err := ad.Command(adapter.Job{
+	job := adapter.Job{
 		Prompt:     r.grant.Prompt + r.extraPromptOf(),
 		Model:      model,
 		Review:     isReviewJob(r.grant),
 		Effort:     r.effort(),
 		MCPConfig:  r.mcpConfig,
-		ReadDirs:   r.extraDirs(),
+		ReadDirs:   r.readDirs(),
 		Permission: r.grant.Permission,
 		ToolGrants: r.grant.ToolGrants,
-	}, workdir, resume)
+		Env:        r.cfg.HarnessEnv[r.grant.Agent],
+	}
+	// A foreman turn keeps its adapter kind; task jobs use the zero JobTask.
+	if isForemanTurn(r.grant) {
+		job.Kind = adapter.JobForeman
+	}
+	// An adapter whose model choice depends on configured variables sees
+	// them here; MergeHarnessEnv still applies them to the finished command.
+	cmd, err := ad.Command(job, workdir, resume)
 	if err != nil {
 		return &noWorkerError{err}
 	}
+	commandNote := ""
+	if noter, ok := ad.(adapter.CommandNoter); ok {
+		commandNote = noter.CommandNote(cmd, job)
+	}
+	r.mu.Lock()
+	r.commandNote = commandNote
+	r.mu.Unlock()
 	// The worker never sees the runner's own git credentials (§5.1) or
 	// the user's ambient ones (§5.8): whatever variables GitEnv names and
 	// the credential set of scrubWorkerEnv names are stripped from the
@@ -330,9 +409,28 @@ func (r *jobRun) runWorker(ctx context.Context, ad adapter.Adapter, model, workd
 	// The extra checkouts' paths (§5.8) ride along, after the scrub.
 	cmd.Env = withEnv(cmd.Env, r.extraEnvVars())
 	// The harness's own configured variables (§5.1) ride last, over any
-	// ambient value; another harness's job never gets them.
-	cmd.Env = withEnv(cmd.Env, r.cfg.HarnessEnv[r.grant.Agent])
+	// ambient value; another harness's job never gets them. An adapter
+	// whose own env a configured variable must merge into, not replace,
+	// sets them itself.
+	if m, ok := ad.(adapter.HarnessEnvMerger); ok {
+		if cmd.Env, err = m.MergeHarnessEnv(job, cmd.Env, r.cfg.HarnessEnv[r.grant.Agent]); err != nil {
+			return &noWorkerError{err}
+		}
+	} else {
+		cmd.Env = withEnv(cmd.Env, r.cfg.HarnessEnv[r.grant.Agent])
+	}
+	// The job guard's mark (§5.8) comes last, so no configured variable
+	// replaces it.
+	cmd.Env = r.cfg.withJobMark(cmd.Env)
 	cmd.SysProcAttr = processGroup()
+	// The command is finished: one the system would refuse for an
+	// argument's size is not started at all (§5.2).
+	if err := CheckArgs(cmd.Args); err != nil {
+		return &noWorkerError{err}
+	}
+	if r.sessionLost(ctx, ad, cmd, resume) {
+		return nil
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return &noWorkerError{err}
@@ -341,8 +439,11 @@ func (r *jobRun) runWorker(ctx context.Context, ad adapter.Adapter, model, workd
 	if err != nil {
 		return &noWorkerError{err}
 	}
+	// Wall-clock time, not the run's clock: it is compared with the
+	// times the CLI writes in its own files.
+	started := time.Now()
 	if err := cmd.Start(); err != nil {
-		return &noWorkerError{err}
+		return &noWorkerError{StartError(cmd, err)}
 	}
 
 	// The activity clock starts at the worker's start — before the
@@ -354,8 +455,10 @@ func (r *jobRun) runWorker(ctx context.Context, ad adapter.Adapter, model, workd
 	defer r.setWorkerUp(false)
 	// The killer turns an abort, a stall or a cap into the worker's
 	// death: the CLI is not context-aware, so the group is signalled
-	// directly — a term first, the kill on its own schedule (§5.6). It
-	// stands down when the command is waited out cleanly.
+	// directly — a term first, the kill on its own schedule (§5.6). A
+	// worker that exits on its own has its group terminated the same
+	// way: what it left running in the background (a test run, a
+	// server, a watcher) ends with the run instead of outliving it.
 	workerDone := make(chan struct{})
 	killerDone := make(chan struct{})
 	go func() {
@@ -364,7 +467,6 @@ func (r *jobRun) runWorker(ctx context.Context, ad adapter.Adapter, model, workd
 		case <-ctx.Done():
 		case <-kill:
 		case <-workerDone:
-			return
 		}
 		terminateGroup(cmd, r.cfg.KillGrace)
 	}()
@@ -405,7 +507,59 @@ func (r *jobRun) runWorker(ctx context.Context, ad adapter.Adapter, model, workd
 	waitErr := cmd.Wait()
 	close(workerDone)
 	<-killerDone
+	r.explainFailure(ctx, ad, adapter.FailedRun{WorkDir: cmd.Dir, ResumeSessionID: resume, Started: started, Env: cmd.Env})
 	return waitErr
+}
+
+// sessionLost asks a CLI that would open an empty session under an unknown
+// id (adapter.SessionChecker) whether it still has resume, before a
+// foreman turn starts; other jobs carry their whole spec. A lost one is
+// recorded as a refused resume is, so resumeRejected takes it on.
+func (r *jobRun) sessionLost(ctx context.Context, ad adapter.Adapter, cmd *exec.Cmd, resume string) bool {
+	c, ok := ad.(adapter.SessionChecker)
+	if !ok || resume == "" || !isForemanTurn(r.grant) || !c.SessionGone(ctx, cmd, resume) {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ev := adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrResumeFailed, Time: r.now(),
+		Text: "the " + ad.Name() + " CLI does not know session " + resume}
+	r.events = append(r.events, ev)
+	r.cliError = &ev
+	return true
+}
+
+// explainFailure lets an adapter that can (adapter.FailureExplainer) sort
+// the run's errors better, from stdout and stderr alike, before anything
+// judges them. A run the runner itself stopped or dropped is not asked
+// about.
+func (r *jobRun) explainFailure(ctx context.Context, ad adapter.Adapter, run adapter.FailedRun) {
+	x, ok := ad.(adapter.FailureExplainer)
+	if !ok || ctx.Err() != nil {
+		return
+	}
+	r.mu.Lock()
+	var errs []*adapter.Event
+	if !r.dropped && r.stopped == nil {
+		for _, e := range []*adapter.Event{r.cliError, r.stderrError} {
+			if e != nil {
+				errs = append(errs, e)
+			}
+		}
+	}
+	r.mu.Unlock()
+	// The files are read unlocked; the worker is dead, so nothing else
+	// writes these events.
+	for _, e := range errs {
+		ev, err := x.ExplainFailure(run, *e)
+		if err != nil {
+			r.cfg.Log.WarnContext(ctx, "the CLI's failure could not be read from its own files",
+				"job_id", r.grant.JobID, "err", err)
+		}
+		r.mu.Lock()
+		*e = ev
+		r.mu.Unlock()
+	}
 }
 
 // heartbeats reports the runner's hold on the job for as long as the
@@ -421,7 +575,9 @@ func (r *jobRun) runWorker(ctx context.Context, ad adapter.Adapter, model, workd
 // killed and whatever the run produced is dropped, never completed
 // (§12.3). A transport failure is not an answer: the beat is logged
 // and the next one tried, and if the lease lapses in the meantime a
-// later beat answers lost.
+// later beat answers lost. Every answer and every transport failure
+// also feeds the delivery window the completion's retries are bounded
+// by (see complete).
 func (r *jobRun) heartbeats(ctx context.Context, abort context.CancelFunc, done chan<- struct{}) {
 	defer close(done)
 	ticker := r.cfg.Clock.NewTicker(r.cfg.HeartbeatEvery)
@@ -442,13 +598,15 @@ func (r *jobRun) heartbeats(ctx context.Context, abort context.CancelFunc, done 
 					r.killWorker()
 				}
 			}
-			ans, _, err := r.client.Heartbeat(ctx, r.grant.JobID, r.grant.LeaseID, r.progress())
+			ans, expires, err := r.client.Heartbeat(ctx, r.grant.JobID, r.grant.LeaseID, r.progress())
 			if err != nil {
+				r.noteBeatSilence()
 				if ctx.Err() == nil {
 					r.cfg.Log.WarnContext(ctx, "heartbeat failed", "job_id", r.grant.JobID, "err", err)
 				}
 				continue
 			}
+			r.noteBeatAnswer(ans, expires)
 			switch ans {
 			case engine.AnsOK:
 			case engine.AnsStopRunning:
@@ -479,7 +637,7 @@ func (r *jobRun) heartbeats(ctx context.Context, abort context.CancelFunc, done 
 // stallPolicy is the run's watch (§5.6): the configured silence window,
 // and the caps of the class the job's kind belongs to.
 func (r *jobRun) stallPolicy() stallPolicy {
-	caps := r.cfg.ClassCaps[r.grant.Kind]
+	caps := r.cfg.ClassCaps[stallClass(r.cfg.ClassCaps, r.grant.Kind)]
 	timeCap := caps.TimeCap
 	// The grant's cap is the engine's authoritative value (§5.6); a grant
 	// that names none keeps the runner's own class cap.
@@ -797,16 +955,14 @@ func (r *jobRun) finish(ctx context.Context, ad adapter.Adapter, ws *workspace, 
 		return
 	}
 	if nw := (&noWorkerError{}); errors.As(exitErr, &nw) {
-		// The CLI never started — a command that could not be built or
-		// spawned is the environment's failure, not the agent's (issue
-		// #39): the infra kind, retried and charged to no health.
-		r.finishWithInfraError(ctx, "start the worker: "+nw.err.Error())
+		r.finishNotStarted(ctx, "start the worker", nw.err, "")
 		return
 	}
 
 	result := parseResult(ad.ResultText(r.snapshotEvents()))
 	r.mu.Lock()
 	cut := r.outputLimit
+	commandNote := r.commandNote
 	r.mu.Unlock()
 	if cut != nil && result.Reason == reasonNoResult {
 		text := outputLimitText(cut)
@@ -815,6 +971,20 @@ func (r *jobRun) finish(ctx context.Context, ad adapter.Adapter, ws *workspace, 
 	}
 	if result.Reason == reasonNoResult && exitErr != nil {
 		result.Summary = fmt.Sprintf("worker exited with %v; %s", exitErr, result.Summary)
+	}
+	if result.Reason == reasonNoResult {
+		if note := r.lastRetryNote(false); note != "" {
+			if result.Summary != "" {
+				result.Summary += "; "
+			}
+			result.Summary += note
+		}
+	}
+	if commandNote != "" {
+		if result.Summary != "" {
+			result.Summary += "; "
+		}
+		result.Summary += commandNote
 	}
 
 	comp := api.Completion{SessionID: r.sessionIDOf()}
@@ -825,12 +995,27 @@ func (r *jobRun) finish(ctx context.Context, ad adapter.Adapter, ws *workspace, 
 	result.Head = "" // the runner's to say, as the extra repositories' commits are
 	result.ChangedPaths = nil
 	result.Unchanged = false
+	result.SalvageBranch = ""
+	result.SalvageGuardRefused = false
+	result.SalvageFailed = false
+	result.MergeAborted = false
 	if result.Status == statusDone {
 		if !r.finishDone(ctx, ws, &result, &comp) {
 			return
 		}
 	} else if result.Status == statusFailed {
 		note, gone := r.salvageRun(ctx, ws, false)
+		if gone {
+			return
+		}
+		if note != "" {
+			if result.Summary != "" {
+				result.Summary += "; "
+			}
+			result.Summary += note
+		}
+	} else if result.Status == statusNeedsHelp {
+		note, gone := r.salvageQuestion(ctx, ws, &result)
 		if gone {
 			return
 		}
@@ -928,8 +1113,16 @@ func (r *jobRun) finishDone(ctx context.Context, ws *workspace, result *WorkerRe
 		if r.gone(ctx, "running the setup before the check") {
 			return false
 		}
-		timeout := r.checkTimeout()
-		check := noteTimeout(runCheckIn(ctx, ws.dir, r.grant.CheckCmd, timeout, r.cfg.commandEnv(r.extraEnvVars()...)), timeout)
+		// The check waits here for one of the project's check slots
+		// (check_max_parallel), after the setup and under the run's
+		// context: its bound starts only once the slot is held.
+		check, ran := r.checkInSlot(ctx, ws.dir)
+		if !ran {
+			// The wait for a slot ended because the run did: no check
+			// ran, so there is no check result to report.
+			r.gone(ctx, "waiting for one of the project's check slots")
+			return false
+		}
 		if r.gone(ctx, "running the check") {
 			// The check was cut short by the run ending, not by the
 			// check: a killed check's exit code says nothing.
@@ -1055,9 +1248,28 @@ func (r *jobRun) finishWithError(ctx context.Context, msg string) {
 	r.deliverError(ctx, api.Completion{Error: msg, SessionID: r.sessionIDOf()})
 }
 
+// lastRetryNote words the last Reconnecting... n/m note in the run's
+// record; with trailing, only a note with no later message, tool call
+// or usage counts.
+func (r *jobRun) lastRetryNote(trailing bool) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := len(r.events) - 1; i >= 0; i-- {
+		ev := r.events[i]
+		if ev.RetryNote {
+			return "last retry note: " + ev.Text
+		}
+		if trailing && (ev.Kind == adapter.EvMessage || ev.Kind == adapter.EvToolStart ||
+			ev.Kind == adapter.EvToolEnd || ev.Kind == adapter.EvUsage) {
+			return ""
+		}
+	}
+	return ""
+}
+
 // finishWithCLIError is finishWithError for a failure the CLI itself
 // reported: the error's kind rides with the completion, and a limit's
-// reset time when the adapter found one (§4.4).
+// reset time and named model line when the adapter found them (§4.4).
 func (r *jobRun) finishWithCLIError(ctx context.Context, msg string, cliErr *adapter.Event) {
 	kind := cliErr.ErrorKind
 	if kind == adapter.ErrInfra && r.producedOutput() {
@@ -1075,6 +1287,7 @@ func (r *jobRun) finishWithCLIError(ctx context.Context, msg string, cliErr *ada
 		SessionID:  r.sessionIDOf(),
 		ErrorKind:  string(kind),
 		LimitUntil: cliErr.LimitUntil,
+		LimitModel: cliErr.LimitModel,
 	})
 }
 
@@ -1146,6 +1359,33 @@ func (r *jobRun) guardBranch(ctx context.Context, ws *workspace) error {
 	return ws.guardBranch(ctx, len(r.grant.ToolGrants) > 0)
 }
 
+// salvageQuestion saves a needs_help run's work for its answer. The branch
+// guard runs first: its refusal never discards the work, but the structured
+// outcome keeps the answer from starting from it. Saving and guard failures
+// stay beside the question rather than replacing it with a job error.
+func (r *jobRun) salvageQuestion(ctx context.Context, ws *workspace, result *WorkerResult) (string, bool) {
+	if err := r.guardBranch(ctx, ws); err != nil {
+		result.SalvageGuardRefused = true
+	}
+	branch := engine.SalvageBranch(ws.branch, r.grant.JobID)
+	saved, aborted, err := ws.salvage(ctx, branch)
+	result.MergeAborted = aborted
+	if r.gone(ctx, "saving the question's edits") {
+		return "", true
+	}
+	if err != nil {
+		result.SalvageFailed = true
+		r.cfg.Log.WarnContext(ctx, "salvage the question's edits",
+			"job_id", r.grant.JobID, "branch", branch, "err", err)
+		return "edits could not be saved on branch " + branch + ": " + err.Error() + "; the edits were not saved", false
+	}
+	if saved {
+		result.SalvageBranch = branch
+		return engine.SalvagedText(branch), false
+	}
+	return "", false
+}
+
 // salvageRun saves the run's work — the edits it left and the commits
 // HEAD holds — on the job's salvage branch, <branch>-salvage-<job>,
 // leaving the task's remote branch alone, and words what happened for
@@ -1156,7 +1396,7 @@ func (r *jobRun) guardBranch(ctx context.Context, ws *workspace) error {
 // meanwhile, and then nothing is to be delivered.
 func (r *jobRun) salvageRun(ctx context.Context, ws *workspace, measure bool) (note string, gone bool) {
 	branch := engine.SalvageBranch(ws.branch, r.grant.JobID)
-	saved, err := ws.salvage(ctx, branch)
+	saved, _, err := ws.salvage(ctx, branch)
 	if r.gone(ctx, "saving the run's edits") {
 		return "", true
 	}
@@ -1259,29 +1499,55 @@ func (r *jobRun) deliver(ctx context.Context, comp api.Completion) {
 // between attempts, so the lease is not ours to speak about anymore.
 var errDropped = errors.New("run dropped during delivery")
 
-// complete delivers the completion, retrying transport failures a few
-// times: a result that was earned should not die with one dropped
-// connection, but after the retries the lease's lapse and fencing take
-// over — that is their job. Between attempts the heartbeats are still
-// listening: a bad answer there ends the retries at once, because the
-// engine would refuse the completion anyway.
+// completeRetryPause is the short pause between delivery tries (§12.3):
+// a few seconds at most, so a result that was earned reaches an engine
+// that is slow or restarting, without hammering a silent one.
+const completeRetryPause = time.Second
+
+// complete delivers the completion, retrying transport failures (§12.3):
+// a result that was earned should not die with one dropped connection.
+// While the engine is silent on the completion and the heartbeats alike
+// — no answer at all, connection refused or timed out — the tries know
+// no lease-based limit: the engine takes a late result while nobody has
+// leased the job again, so the retries run until the engine answers, a
+// heartbeat ends the hold, or the runner stops. From the engine's first
+// answer since the first try — a 5xx to the completion or a heartbeat's
+// — the tries end at the latest one lease lifetime after that answer,
+// the window the delivery clock opens; if the engine goes silent again
+// the window lifts until its next answer. An answer ends the tries as
+// ever — ok, already, lost, gone, cancelled, stale_epoch — and so does a
+// heartbeat that ends the hold (the errDropped path). A refusal a retry
+// cannot change (a 4xx) is not repeated, a stop or `--now` ends the
+// tries at once, and a draining restart caps them at one lease lifetime
+// from the first try, so a drain is never held past it. Giving up
+// returns the last error; the run then stops heartbeating, so the lease
+// runs out and the sweep requeues the job.
 func (r *jobRun) complete(ctx context.Context, comp api.Completion) (engine.Answer, error) {
 	comp.Usage = sumUsage(r.snapshotEvents())
 	if !r.startedAt.IsZero() {
 		seconds := r.now().Sub(r.startedAt).Seconds()
 		comp.WallSeconds = &seconds
 	}
+	r.beginDelivery()
+	defer r.endDelivery()
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			if r.takeDropped() {
-				return "", errDropped
-			}
-			select {
-			case <-ctx.Done():
+	for attempt := 1; ; attempt++ {
+		if r.takeDropped() {
+			return "", errDropped
+		}
+		if err := ctx.Err(); err != nil {
+			if lastErr != nil {
 				return "", lastErr
-			case <-time.After(time.Second):
 			}
+			return "", err
+		}
+		if mode, draining := runnerstate.RestartRequested(r.cfg.StateDir); draining && mode == runnerstate.RestartDrain {
+			r.noteDrainingRestart()
+		}
+		if r.windowDone() {
+			r.cfg.Log.WarnContext(ctx, "complete: giving up after a lease lifetime without a usable answer; the lease will run out",
+				"job_id", r.grant.JobID, "attempts", attempt-1)
+			return "", lastErr
 		}
 		ans, err := r.client.Complete(ctx, r.grant.JobID, r.grant.LeaseID, comp)
 		if err == nil {
@@ -1291,9 +1557,161 @@ func (r *jobRun) complete(ctx context.Context, comp api.Completion) (engine.Answ
 			return "", err
 		}
 		lastErr = err
-		r.cfg.Log.WarnContext(ctx, "complete failed; retrying", "job_id", r.grant.JobID, "attempt", attempt+1, "err", err)
+		if callerMistake(err) != nil {
+			// A 4xx names a mistake in the call itself; no retry
+			// changes it.
+			return "", err
+		}
+		var se *api.StatusError
+		if errors.As(err, &se) {
+			// The engine answered (a 5xx): the one-lease-lifetime
+			// window applies from here.
+			r.noteEngineAnswer()
+		} else {
+			// The completion heard nothing. Silence on the heartbeats
+			// too lifts the window until the engine's next answer.
+			r.noteCompleteSilence()
+		}
+		r.cfg.Log.WarnContext(ctx, "complete failed; retrying", "job_id", r.grant.JobID, "attempt", attempt, "err", err)
+		if !r.waitRetryPause(ctx) {
+			return "", lastErr
+		}
 	}
-	return "", lastErr
+}
+
+// waitRetryPause waits the short pause between delivery tries on the
+// run's clock (§12.3): real seconds in production, a manual clock's
+// advance in a test. False means the context ended the wait.
+func (r *jobRun) waitRetryPause(ctx context.Context) bool {
+	tk := r.cfg.Clock.NewTicker(completeRetryPause)
+	defer tk.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-tk.Chan():
+		return true
+	}
+}
+
+// beginDelivery starts a completion's retry loop: the delivery clock is
+// seeded from the grant — the lease expiry it confirmed, and the lease
+// lifetime it implies — and the window state is reset.
+func (r *jobRun) beginDelivery() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cfg.Clock.fill()
+	r.delivering = true
+	r.windowOpen = false
+	r.windowEnds = time.Time{}
+	r.beatSilent = false
+	r.firstTriedAt = r.now()
+	if r.confirmedUntil.IsZero() && !r.grant.LeaseExpiresAt.IsZero() {
+		r.confirmedUntil = r.grant.LeaseExpiresAt
+		if ttl := r.grant.LeaseExpiresAt.Sub(r.startedAt); ttl > 0 {
+			r.leaseTTL = ttl
+		}
+	}
+}
+
+func (r *jobRun) endDelivery() {
+	r.mu.Lock()
+	r.delivering = false
+	r.mu.Unlock()
+}
+
+// openWindowLocked opens the one-lease-lifetime window at an engine
+// answer, when it is not open already: an open window is never moved,
+// so heartbeat answers that keep the lease alive cannot extend the
+// retries past the first answer's lifetime.
+func (r *jobRun) openWindowLocked(now time.Time) {
+	if r.windowOpen {
+		return
+	}
+	ends := now.Add(r.leaseTTL)
+	if r.leaseTTL <= 0 {
+		ends = r.confirmedUntil
+	}
+	if ends.IsZero() {
+		return // no lease time known at all: the retries stay unbounded
+	}
+	r.windowOpen = true
+	r.windowEnds = ends
+}
+
+// noteEngineAnswer records that the engine answered the completion
+// (a 5xx is an answer; only a refusal the call itself caused is not):
+// the one-lease-lifetime window applies from the answer.
+func (r *jobRun) noteEngineAnswer() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.openWindowLocked(r.now())
+}
+
+// noteCompleteSilence records that the completion heard nothing: with
+// the heartbeat channel silent too, the engine is away outright and the
+// window lifts — the retries know no lease-based limit until its next
+// answer.
+func (r *jobRun) noteCompleteSilence() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.beatSilent {
+		r.windowOpen = false
+	}
+}
+
+// noteBeatAnswer records a heartbeat's answer: it confirms the lease
+// until expires, re-measuring the lease lifetime, and — while a
+// completion retries — opens the window when it is closed, exactly as
+// the completion's own answers do.
+func (r *jobRun) noteBeatAnswer(ans engine.Answer, expires time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.beatSilent = false
+	now := r.now()
+	if (ans == engine.AnsOK || ans == engine.AnsStopRunning) && !expires.IsZero() {
+		r.confirmedUntil = expires
+		if ttl := expires.Sub(now); ttl > 0 {
+			r.leaseTTL = ttl
+		}
+	}
+	if r.delivering {
+		r.openWindowLocked(now)
+	}
+}
+
+// noteBeatSilence records that the heartbeat channel's last attempt
+// heard nothing, so a silent completion lifts the window.
+func (r *jobRun) noteBeatSilence() {
+	r.mu.Lock()
+	r.beatSilent = true
+	r.mu.Unlock()
+}
+
+// noteDrainingRestart caps a drain restart's retries at one lease
+// lifetime from the first try, even while the engine is silent: a drain
+// must never wait out more than that. A window an engine answer opened
+// ends no later than this bound already, so only an earlier one is
+// kept... an answer never comes before the first try.
+func (r *jobRun) noteDrainingRestart() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.leaseTTL <= 0 {
+		return
+	}
+	ends := r.firstTriedAt.Add(r.leaseTTL)
+	if r.windowOpen && r.windowEnds.Before(ends) {
+		return
+	}
+	r.windowOpen = true
+	r.windowEnds = ends
+}
+
+// windowDone reports whether the one-lease-lifetime window the engine's
+// first answer opened has run out.
+func (r *jobRun) windowDone() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.windowOpen && !r.windowEnds.IsZero() && !r.now().Before(r.windowEnds)
 }
 
 // saveTranscript uploads the run's whole event stream — stdout's events
@@ -1351,6 +1769,8 @@ func (r *jobRun) saveRecord(ctx context.Context, kind, name string, data []byte)
 type noWorkerError struct{ err error }
 
 func (e *noWorkerError) Error() string { return e.err.Error() }
+
+func (e *noWorkerError) Unwrap() error { return e.err }
 
 func sumUsage(events []adapter.Event) *adapter.Usage {
 	var total *adapter.Usage

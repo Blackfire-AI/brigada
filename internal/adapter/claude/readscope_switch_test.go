@@ -23,7 +23,7 @@ func TestForemanSettingsReadScopeSwitch(t *testing.T) {
 	if strings.Contains(off, ReadScopeSubcommand) || !strings.Contains(off, `"disableAllHooks":false`) || !strings.Contains(off, "status") {
 		t.Errorf("switch off: settings %s", off)
 	}
-	if def, _ := foremanSettingsJSON(root, ""); def != on {
+	if def, _ := foremanSettingsWith(root, "", true); def != on {
 		t.Errorf("default settings differ from the switch on:\n%s\n%s", def, on)
 	}
 	if !(&Adapter{}).readScopeOn() || (&Adapter{NoReadScope: true}).readScopeOn() {

@@ -77,13 +77,13 @@ func TestAmendRespecHoldsTrippingEdit(t *testing.T) {
 	ship := res.Tasks[1]
 
 	am := e.amend(res.PlanID, PlanAmendment{Respec: []PlanRespec{{Task: "ship", Spec: "edit go.mod", Mode: RespecAppend}}})
-	if am.State != "active" || len(am.Held) != 1 || am.Held[0].TaskID != ship.TaskID || !strings.Contains(am.Held[0].Reason, "touches go.mod") {
+	if am.State != "active" || len(am.Held) != 1 || am.Held[0].TaskID != ship.TaskID || !strings.Contains(am.Held[0].Reason, "protected paths: go.mod") {
 		t.Fatalf("amendment = %+v, want ship held for go.mod", am)
 	}
 	if got := e.taskState(ship.TaskID); got != taskNeedsForeman {
 		t.Errorf("ship state = %q, want needs_foreman", got)
 	}
-	if p, ok := e.eventPayloadOf(evTaskPlanHeld); !ok || !strings.Contains(p.Reason, "touches go.mod") {
+	if p, ok := e.eventPayloadOf(evTaskPlanHeld); !ok || !strings.Contains(p.Reason, "protected paths: go.mod") {
 		t.Errorf("task_plan_held event = %+v, want the rule named", p)
 	}
 }

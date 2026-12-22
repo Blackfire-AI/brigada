@@ -136,11 +136,11 @@ func TestBalanceCoolsTheAccountToTheCap(t *testing.T) {
 	a2 := e.addAgent(e.runner1, "claude", "opus", "work")
 	soon := e.clock.Now().Add(30 * time.Minute)
 	e.runPinned(e.runner1, "claude", Completion{
-		Error: "worker CLI failed (balance): Insufficient Balance", ErrorKind: "balance", LimitUntil: soon.Format(time.RFC3339)})
+		Error: "worker CLI failed (balance): Insufficient Balance", ErrorKind: "balance", LimitUntil: soon.Format(time.RFC3339), LimitModel: "opus"})
 	want := fmtTime(e.clock.Now().Add(8 * 24 * time.Hour))
 	for _, id := range []int64{a1, a2} {
-		if h, _, cool := e.agentState(id); h != "ready" || cool != want {
-			t.Errorf("account agent %d: health %q cooling %q, want ready, cooling until %s", id, h, cool, want)
+		if h, _, cool := e.agentState(id); h != "ready" || cool != want || coolingModelOf(e, id) != "" {
+			t.Errorf("account agent %d: health %q cooling %q model %q, want ready, whole-scope cooling until %s", id, h, cool, coolingModelOf(e, id), want)
 		}
 	}
 	if got := e.countEvents(evAgentCooling); got != 1 {
@@ -582,7 +582,7 @@ func TestResetClearsBrokenAndCooling(t *testing.T) {
 	other := e.addAgent(e.runner1, "kimi", "k2", "home")
 	until := fmtTime(e.clock.Now().Add(time.Hour))
 	e.exec("UPDATE agents SET health = 'broken', health_reason = 'auth' WHERE id = ?", a1)
-	e.exec("UPDATE agents SET cooling_until = ? WHERE id IN (?, ?)", until, a2, other)
+	e.exec("UPDATE agents SET cooling_until = ?, cooling_model = 'opus' WHERE id IN (?, ?)", until, a2, other)
 
 	n, err := e.eng.ResetAgents(e.ctx, "claude", "sonnet")
 	if err != nil {
@@ -592,8 +592,8 @@ func TestResetClearsBrokenAndCooling(t *testing.T) {
 		t.Errorf("matched = %d, want 2", n)
 	}
 	for _, id := range []int64{a1, a2} {
-		if h, why, cool := e.agentState(id); h != "ready" || why != "" || cool != "" {
-			t.Errorf("agent %d after reset: %q %q %q, want clean", id, h, why, cool)
+		if h, why, cool := e.agentState(id); h != "ready" || why != "" || cool != "" || coolingModelOf(e, id) != "" {
+			t.Errorf("agent %d after reset: %q %q %q model %q, want clean", id, h, why, cool, coolingModelOf(e, id))
 		}
 	}
 	if _, _, cool := e.agentState(other); cool != until {

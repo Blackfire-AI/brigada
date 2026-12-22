@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"github.com/Blackfire-AI/brigada/internal/api"
+	"github.com/Blackfire-AI/brigada/internal/bridge"
 	"github.com/Blackfire-AI/brigada/internal/version"
 )
 
@@ -18,9 +19,10 @@ import (
 const protocolVersion = "2025-06-18"
 
 // ServerName is the bridge's name as the harness's config offers it
-// (§12.2) and initialize reports it: the one MCP server a foreman turn
-// carries, `brigada`.
-const ServerName = "brigada"
+// (§12.2) and initialize reports it: bridge.ServerName, `brigada`, kept
+// in the leaf internal/bridge so an adapter can name the bridge's tools
+// without the engine.
+const ServerName = bridge.ServerName
 
 // The JSON-RPC 2.0 error codes the bridge answers with (§12.2): a line
 // that is not the protocol's JSON, a method the server has not, and

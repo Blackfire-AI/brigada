@@ -124,10 +124,14 @@ type landTask struct {
 	id     int64
 	info   engine.TaskInfo
 	land   engine.TaskLandInfo
-	base   string // private ref of its fetched base
+	base   string // private ref of its fetched base; empty when pruned
 	branch string // private ref of its fetched result branch
 	head   string // the fetched head sha
 	done   bool   // already on the target, by its trailer
+
+	basePruned   bool
+	baseTask     int64
+	unlandedBase bool
 }
 
 // landTasks does the whole of land in dir; the exit code is the
@@ -228,7 +232,8 @@ func landTasks(ctx context.Context, client landClient, dir string, opts landOpti
 		if err != nil {
 			return fail(stderr, err)
 		}
-		tasks[id] = &landTask{id: id, info: info, land: li}
+		baseTask, _, _ := engine.ParseTaskBranchRef(info.BaseRef)
+		tasks[id] = &landTask{id: id, info: info, land: li, baseTask: baseTask}
 	}
 	// A dirty tree or a wrong branch makes the rest moot, but the tasks
 	// are still named so one run says everything.
@@ -251,10 +256,20 @@ func landTasks(ctx context.Context, client landClient, dir string, opts landOpti
 		switch {
 		case t.land.Class != "implement":
 			refuse("task %d: class %q has no review and no branch worth squashing; only implement tasks land", id, t.land.Class)
+		case t.info.State == "needs_foreman" && !landing.HasSubject(t.land.CommitMessage):
+			refuse("task %d: its commit message is missing (state %s): no work or fix run returned a commit_message; restart the task", id, t.info.State)
+		case len(t.land.MissingLines) > 0 && (t.info.State == "needs_foreman" || t.info.State == "done" && t.land.Approved):
+			lines := make([]string, len(t.land.MissingLines))
+			for i, l := range t.land.MissingLines {
+				lines[i] = strconv.Quote(l)
+			}
+			refuse("task %d: its commit message lacks a line the task requires (state %s): missing %s; restart the task", id, t.info.State, strings.Join(lines, ", "))
 		case t.info.State != "done" || !t.land.Approved:
 			refuse("task %d: not approved (state %s); an implement task needs an approve verdict on its last review", id, t.info.State)
 		case t.info.Branch == "":
 			refuse("task %d: no result branch", id)
+		case !landing.HasSubject(t.land.CommitMessage):
+			refuse("task %d: its commit message is missing: no work or fix run returned a commit_message; restart the task", id)
 		}
 		if !sameCanonicalRepo(here, t.info.RepoURL) {
 			refuse("task %d belongs to %s, but this directory is %s; run land inside that repository (--repo says which URL it stands for)", id, t.info.RepoURL, here)
@@ -275,6 +290,12 @@ func landTasks(ctx context.Context, client landClient, dir string, opts landOpti
 				return fail(stderr, err)
 			}
 			if !on {
+				if dep == t.baseTask {
+					// The fetch distinguishes a base that is still available from
+					// one pruned after its task landed, and words the latter.
+					t.unlandedBase = true
+					continue
+				}
 				refuse("task %d depends on task %d, which is neither landed nor in this call; land %d first (or say --landed %d)", id, dep, dep, dep)
 			}
 		}
@@ -322,9 +343,41 @@ func landTasks(ctx context.Context, client landClient, dir string, opts landOpti
 		}
 		t.base = fmt.Sprintf("%s/%d/base", privRefs, id)
 		t.branch = fmt.Sprintf("%s/%d/branch", privRefs, id)
-		if err := runGit(ctx, dir, nil, stderr, "fetch", "--quiet", "--no-tags", remote,
-			"+"+t.info.BaseRef+":"+t.base, "+"+t.info.Branch+":"+t.branch); err != nil {
+		fetchErr := func(err error) {
 			refuse("task %d: fetch %s and %s from %s: %v", id, t.info.BaseRef, t.info.Branch, remote, err)
+		}
+		if t.baseTask != 0 && t.info.BaseRef != target && t.info.BaseRef != t.info.Branch {
+			out, err := gitText(ctx, dir, "ls-remote", "--heads", remote, "refs/heads/"+t.info.BaseRef)
+			if err != nil {
+				fetchErr(err)
+				continue
+			}
+			t.basePruned = strings.TrimSpace(out) == ""
+		}
+		if t.basePruned {
+			landed, err := landing.Landed(ctx, dir, t.baseTask)
+			if err != nil {
+				return fail(stderr, err)
+			}
+			if !landed {
+				if landedByHand[t.baseTask] {
+					refuse("task %d: base branch %s is gone from the remote, but no commit carries its landing trailer; without the trailer the point to diff from isn't known", id, t.info.BaseRef)
+				} else {
+					refuse("task %d: base branch %s is gone from the remote, and its task %d has not landed here", id, t.info.BaseRef, t.baseTask)
+				}
+				continue
+			}
+		} else if t.unlandedBase {
+			refuse("task %d depends on task %d, which is neither landed nor in this call; land %d first (or say --landed %d)", id, t.baseTask, t.baseTask, t.baseTask)
+			continue
+		}
+		refs := []string{"+" + t.info.Branch + ":" + t.branch}
+		if !t.basePruned {
+			refs = append([]string{"+" + t.info.BaseRef + ":" + t.base}, refs...)
+		}
+		args := append([]string{"fetch", "--quiet", "--no-tags", remote}, refs...)
+		if err := runGit(ctx, dir, nil, stderr, args...); err != nil {
+			fetchErr(err)
 			continue
 		}
 		head, err := gitText(ctx, dir, "rev-parse", t.branch)
@@ -373,7 +426,25 @@ func landTasks(ctx context.Context, client landClient, dir string, opts landOpti
 		if noAddr != "" {
 			unaddressed = append(unaddressed, noAddr)
 		}
-		patch, err := landing.Diff(ctx, dir, t.base, t.branch, stderr)
+		diffBase, treePatched, err := landing.ChooseDiffBase(ctx, dir, landing.DiffBaseSpec{
+			Onto:       "HEAD",
+			Target:     target,
+			BranchName: t.info.Branch,
+			BranchRef:  t.branch,
+			BaseName:   t.info.BaseRef,
+			BaseRef:    t.base,
+			BaseTask:   t.baseTask,
+			BasePruned: t.basePruned,
+		})
+		if err != nil {
+			return landStopped(stdout, stderr, start, commits, t, "", err)
+		}
+		var patch []byte
+		if treePatched {
+			patch, err = landing.TreeDiff(ctx, dir, "HEAD", t.branch, stderr)
+		} else {
+			patch, err = landing.Diff(ctx, dir, diffBase, t.branch, stderr)
+		}
 		if err != nil {
 			return landStopped(stdout, stderr, start, commits, t, "", fmt.Errorf("diff %s...%s: %w", t.info.BaseRef, t.info.Branch, err))
 		}
@@ -507,8 +578,8 @@ func landLeft(w io.Writer, start string, commits []string, t *landTask, msgPath 
 }
 
 // landMessage builds the commit message from API data alone (§7.1),
-// through internal/landing. The worker's own commit_message (§5.4), when
-// the task's last job carries one, takes the message's subject and body.
+// through internal/landing. The task's commit_message (§5.4) takes the
+// message's subject and body.
 // The second result names a known family whose address brigada lacks.
 func landMessage(t *landTask) (string, string) {
 	return landing.Message(landing.Task{
@@ -521,6 +592,7 @@ func landMessage(t *landTask) (string, string) {
 		CommitMessage: t.land.CommitMessage,
 		Closes:        landing.IssueNumbers(t.info.Closes),
 		Refs:          landing.IssueNumbers(t.info.Refs),
+		CommitLines:   t.info.CommitLines,
 		Family:        t.land.Family,
 		Model:         t.land.Model,
 	})

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -320,7 +321,7 @@ func TestSyncNeverTrailerClearsWait(t *testing.T) {
 	}
 	// The user pushes by hand; the runner's scan reads the merge's
 	// Brigada-Sync trailer and reports it, clearing the wait.
-	if err := e.eng.RecordSync(e.ctx, envRepo, "main", []SyncCommit{
+	if err := e.eng.RecordSync(e.ctx, envRepo, syncTargetA, []SyncCommit{
 		{Commit: "m1", Default: "main", Head: "def-head"},
 	}); err != nil {
 		t.Fatal(err)
@@ -336,6 +337,52 @@ func TestSyncNeverTrailerClearsWait(t *testing.T) {
 	}
 	if items := e.syncNeedsYou(); len(items) != 0 {
 		t.Errorf("sync needs-you after the trailer read = %+v, want none", items)
+	}
+}
+
+// TestSyncTrailerOfOtherBranchLeavesWait: a scan settles a waiting sync
+// merge only on the scanned branch that is the record's target (§7.1). A
+// scan of another branch carrying the matching Brigada-Sync trailer leaves
+// the waiting record, the live sync and the needs-you line standing; the
+// same scan of the target settles it.
+func TestSyncTrailerOfOtherBranchLeavesWait(t *testing.T) {
+	e := syncTargetEnv(t)
+	e.set(map[string]string{SettingGatePush: GateNever})
+	const localMerge = `{"outcome":"merged","behind":2,"merge_commit":"m1","pushed":"local","push_cmd":"git push","default_head":"def-head"}`
+	e.completeSync(e.leaseSync(), Completion{Result: localMerge})
+	if items := e.syncNeedsYou(); len(items) != 1 || !strings.Contains(items[0].Reason, "push by hand: git push") {
+		t.Fatalf("sync needs-you = %+v, want the hand push", items)
+	}
+	live := e.int("SELECT id FROM jobs WHERE kind = 'sync' AND status = 'queued'")
+	before := e.str("SELECT status FROM jobs WHERE id = ?", live)
+	commit := SyncCommit{Commit: "m1", Default: "main", Head: "def-head"}
+	if err := e.eng.RecordSync(e.ctx, envRepo, "main", []SyncCommit{commit}); err != nil {
+		t.Fatalf("RecordSync of another branch: %v", err)
+	}
+	if got, want := e.syncRec(), "waiting|"+syncTargetA+"|main|m1"; got != want {
+		t.Errorf("sync record after the other-branch trailer = %q, want %q", got, want)
+	}
+	if got := e.str("SELECT status FROM jobs WHERE id = ?", live); got != before {
+		t.Errorf("live sync status = %q, want %q after the other-branch trailer", got, before)
+	}
+	if p, ok := e.eventPayloadOf(evSyncPushed); ok {
+		t.Errorf("sync_pushed event after the other-branch trailer = %+v, want none", p)
+	}
+	if items := e.syncNeedsYou(); len(items) != 1 || !strings.Contains(items[0].Reason, "push by hand: git push") {
+		t.Errorf("sync needs-you after the other-branch trailer = %+v, want the hand push standing", items)
+	}
+
+	if err := e.eng.RecordSync(e.ctx, envRepo, syncTargetA, []SyncCommit{commit}); err != nil {
+		t.Fatalf("RecordSync of the target branch: %v", err)
+	}
+	if got, want := e.syncRec(), "current|"+syncTargetA+"|main|m1"; got != want {
+		t.Errorf("sync record after the target-branch trailer = %q, want %q", got, want)
+	}
+	if got := e.str("SELECT status FROM jobs WHERE id = ?", live); got != statusCancelled {
+		t.Errorf("live sync status = %q, want cancelled after the target-branch trailer", got)
+	}
+	if items := e.syncNeedsYou(); len(items) != 0 {
+		t.Errorf("sync needs-you after the target-branch trailer = %+v, want none", items)
 	}
 }
 
@@ -447,7 +494,7 @@ func TestSyncPushedMergeNotHeld(t *testing.T) {
 	var held bool
 	if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
 		var err error
-		held, err = syncHeldPushTx(tx, e.project)
+		held, err = syncHeldPushTx(tx, e.project, "brigada/landed")
 		return err
 	}); err != nil {
 		t.Fatalf("read the held push: %v", err)
@@ -519,7 +566,7 @@ func TestSyncStaleRefDropForgetsWaitingMerge(t *testing.T) {
 	// The engine marks the target's waiting ref stale (a restart forgot
 	// the landings on it); the next sync attempt carries the drop mark.
 	if err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
-		return e.eng.markStaleLandRefTx(tx, e.project, "brigada/landed", e.clock.Now())
+		return e.eng.markStaleLandRefTx(tx, e.project, "brigada/landed", "", e.clock.Now())
 	}); err != nil {
 		t.Fatalf("mark the ref stale: %v", err)
 	}
@@ -601,5 +648,242 @@ func TestSyncLagStatusAndPrompt(t *testing.T) {
 	e.set(map[string]string{SettingLandTarget: ""})
 	if l := lags(); len(l) != 0 {
 		t.Errorf("status lag with no land target = %+v, want none", l)
+	}
+}
+
+// TestSyncLagOtherBranchesRecord: a sync record of another target or
+// default branch than the project's present ones counts nowhere (§7.1) —
+// status, text and JSON alike, shows no lag line and the foreman's prompt
+// names the present branches with no head and no count, as for a project
+// with no record yet. The record is left standing and counts again once
+// land_target names its target again.
+func TestSyncLagOtherBranchesRecord(t *testing.T) {
+	e := landTargetEnv(t)
+	e.set(map[string]string{SettingGatePush: GateAsk})
+	if _, err := e.eng.CreatePlan(e.ctx, e.project, "lag", []PlanTask{{Name: "root", Spec: "the work", Class: "answer"}}); err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+	lags := func() []StatusLandSync {
+		info, err := e.eng.Status(e.ctx, 0)
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		return info.LandSyncs
+	}
+	prompt := func() string {
+		var p string
+		if err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+			var err error
+			p, err = foremanPromptTx(tx, "", e.project, ForemanInbox{}, e.clock.Now())
+			return err
+		}); err != nil {
+			t.Fatalf("foreman prompt: %v", err)
+		}
+		return p
+	}
+	headsAndCount := func(p string) {
+		t.Helper()
+		for _, want := range []string{`"main" at def-head`, `"brigada/landed" at tgt-head`, "2 commits behind"} {
+			if !strings.Contains(p, want) {
+				t.Errorf("foreman prompt lacks %q", want)
+			}
+		}
+	}
+	noHeadsNoCount := func(p, def, target string) {
+		t.Helper()
+		for _, want := range []string{fmt.Sprintf("%q (no head recorded yet)", def), fmt.Sprintf("%q (no head recorded yet)", target)} {
+			if !strings.Contains(p, want) {
+				t.Errorf("foreman prompt lacks %q", want)
+			}
+		}
+		for _, unwanted := range []string{"at def-head", "at tgt-head"} {
+			if strings.Contains(p, unwanted) {
+				t.Errorf("foreman prompt names the stale head %q", unwanted)
+			}
+		}
+	}
+	s1 := e.leaseGit(e.runner1)
+	if s1 == nil || s1.Kind != KindSync {
+		t.Fatalf("sync grant = %+v", s1)
+	}
+	if ans := e.complete(s1, Completion{Result: `{"outcome":"merged","behind":2,"merge_commit":"m1","pushed":"waiting","default_head":"def-head","target_head":"tgt-head"}`}); ans != AnsOK {
+		t.Fatalf("complete the waiting merge: %s", ans)
+	}
+
+	// (d) Nothing changed: status and the prompt carry the record's count
+	// and heads, as they do today.
+	if l := lags(); len(l) != 1 || l[0].Behind != 2 || l[0].DefaultBranch != "main" || l[0].TargetBranch != "brigada/landed" {
+		t.Errorf("status lag = %+v, want 2 behind main on brigada/landed", l)
+	}
+	if line := LandSyncLine(lags()[0]); !strings.Contains(line, "land target is 2 commits behind main") {
+		t.Errorf("lag line = %q, want the count", line)
+	}
+	headsAndCount(prompt())
+
+	// (a) A new land target: the old record's count and heads are not
+	// shown under the new name — status shows no lag, the prompt names the
+	// present branches with no head and no count.
+	e.set(map[string]string{SettingLandTarget: "brigada/staged"})
+	if l := lags(); len(l) != 0 {
+		t.Errorf("status lag after a change of land_target = %+v, want none", l)
+	}
+	p := prompt()
+	noHeadsNoCount(p, "main", "brigada/staged")
+	if strings.Contains(p, "commits behind") {
+		t.Errorf("foreman prompt after a change of land_target still counts: %q", p)
+	}
+
+	// (c) The old target again: the record counts again — line and heads
+	// are back, the record itself was never touched.
+	e.set(map[string]string{SettingLandTarget: "brigada/landed"})
+	if got := e.str("SELECT target_branch FROM land_syncs WHERE project_id = ?", e.project); got != "brigada/landed" {
+		t.Fatalf("record target after the change and back = %q, want brigada/landed", got)
+	}
+	if l := lags(); len(l) != 1 || l[0].Behind != 2 {
+		t.Errorf("status lag with the old target again = %+v, want the record's 2", l)
+	}
+	headsAndCount(prompt())
+
+	// (b) A changed default branch, the record still in the store: the same
+	// rule, for the default branch too. A normal correction would delete
+	// the record (dropSyncForCorrectionTx), so the state is set in the
+	// store directly.
+	e.exec("UPDATE projects SET default_branch = 'trunk' WHERE id = ?", e.project)
+	if l := lags(); len(l) != 0 {
+		t.Errorf("status lag after a change of the default branch = %+v, want none", l)
+	}
+	noHeadsNoCount(prompt(), "trunk", "brigada/landed")
+}
+
+// TestSyncFastForwardWaitsAndPushes: a fast-forward the ask gate holds is
+// recorded as a waiting merge is (§7.1) — the sync re-queues, the needs-you
+// line says fast-forward, push approve queues the push phase, and the
+// phase's fast_forwarded completion settles the record.
+func TestSyncFastForwardWaitsAndPushes(t *testing.T) {
+	e := landTargetEnv(t)
+	e.set(map[string]string{SettingGatePush: GateAsk})
+	if _, err := e.eng.CreatePlan(e.ctx, e.project, "waiting ff", []PlanTask{
+		{Name: "root", Spec: "the work", Class: "answer"},
+	}); err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+	s1 := e.leaseGit(e.runner1)
+	if s1 == nil || s1.Kind != KindSync {
+		t.Fatalf("sync grant = %+v", s1)
+	}
+	if ans := e.complete(s1, Completion{Result: `{"outcome":"fast_forwarded","behind":3,"merge_commit":"d1","default_head":"d1","pushed":"waiting"}`}); ans != AnsOK {
+		t.Fatalf("complete the waiting fast-forward: %s", ans)
+	}
+	if state := e.str("SELECT state FROM land_syncs WHERE project_id = ?", e.project); state != syncStateWaiting {
+		t.Errorf("sync state = %q, want waiting", state)
+	}
+	if e.queuedSyncNotBefore() == "" {
+		t.Error("the waiting fast-forward did not re-queue on the not-before backoff")
+	}
+	items := e.syncNeedsYou()
+	if len(items) != 1 || !strings.Contains(items[0].Reason, "waits to push: fast-forward main into brigada/landed at d1") {
+		t.Fatalf("sync needs-you = %+v, want the waiting fast-forward", items)
+	}
+	if p, ok := e.eventPayloadOf(evSyncLanded); !ok || p.Outcome != syncOutcomeFastForwarded {
+		t.Errorf("sync_landed event = %+v (%t), want the fast_forwarded outcome", p, ok)
+	}
+	if _, err := e.eng.PushApprove(e.ctx, envRepo); err != nil {
+		t.Fatalf("push approve: %v", err)
+	}
+	s2 := e.leaseGit(e.runner1)
+	if s2 == nil || s2.Kind != KindSync || !s2.Push || s2.LandCommit != "d1" {
+		t.Fatalf("sync push grant = %+v, want the push phase carrying d1", s2)
+	}
+	if ans := e.complete(s2, Completion{Result: `{"outcome":"fast_forwarded","merge_commit":"d1","pushed":"pushed"}`}); ans != AnsOK {
+		t.Fatalf("complete the sync push: %s", ans)
+	}
+	if state := e.str("SELECT state FROM land_syncs WHERE project_id = ?", e.project); state != syncStateCurrent {
+		t.Errorf("sync state after the push = %q, want current", state)
+	}
+	if items := e.syncNeedsYou(); len(items) != 0 {
+		t.Errorf("sync needs-you after the push = %+v, want none", items)
+	}
+}
+
+// TestSyncFastForwardPushedIsCurrent: under auto a pushed fast-forward
+// leaves the target current, the gate open, and settles the streaks.
+func TestSyncFastForwardPushedIsCurrent(t *testing.T) {
+	e := landTargetEnv(t)
+	if _, err := e.eng.CreatePlan(e.ctx, e.project, "pushed ff", []PlanTask{
+		{Name: "root", Spec: "the work", Class: "answer"},
+	}); err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+	s1 := e.leaseGit(e.runner1)
+	if s1 == nil || s1.Kind != KindSync {
+		t.Fatalf("sync grant = %+v", s1)
+	}
+	if ans := e.complete(s1, Completion{Result: `{"outcome":"fast_forwarded","merge_commit":"d1","default_head":"d1","pushed":"pushed"}`}); ans != AnsOK {
+		t.Fatalf("complete the pushed fast-forward: %s", ans)
+	}
+	if state := e.str("SELECT state FROM land_syncs WHERE project_id = ?", e.project); state != syncStateCurrent {
+		t.Errorf("sync state = %q, want current", state)
+	}
+	if !syncSettled(syncRecord{Outcome: syncOutcomeFastForwarded, Pushed: "pushed"}) || syncRequeues(syncRecord{Outcome: syncOutcomeFastForwarded, Pushed: "pushed"}) {
+		t.Error("a pushed fast-forward must settle and not re-queue")
+	}
+	if !syncRequeues(syncRecord{Outcome: syncOutcomeFastForwarded, Pushed: "local"}) {
+		t.Error("a local fast-forward must re-queue")
+	}
+}
+
+// TestSyncFastForwardNeverSettlesByRequeue: a fast-forward has no
+// Brigada-Sync trailer, so RecordSync cannot see the user's hand push; the
+// re-queued sync finds the target current, clears the waiting record and
+// the needs-you line, and a sync made later is not held at ask anew.
+func TestSyncFastForwardNeverSettlesByRequeue(t *testing.T) {
+	e := landTargetEnv(t)
+	e.set(map[string]string{SettingGatePush: GateNever})
+	if _, err := e.eng.CreatePlan(e.ctx, e.project, "never ff", []PlanTask{
+		{Name: "root", Spec: "the work", Class: "answer"},
+	}); err != nil {
+		t.Fatalf("create plan: %v", err)
+	}
+	s1 := e.leaseGit(e.runner1)
+	if s1 == nil || s1.Kind != KindSync {
+		t.Fatalf("sync grant = %+v", s1)
+	}
+	if ans := e.complete(s1, Completion{Result: `{"outcome":"fast_forwarded","behind":2,"merge_commit":"d1","default_head":"d1","pushed":"local","push_cmd":"git push"}`}); ans != AnsOK {
+		t.Fatalf("complete the local fast-forward: %s", ans)
+	}
+	if items := e.syncNeedsYou(); len(items) != 1 || !strings.Contains(items[0].Reason, "push by hand: git push") {
+		t.Fatalf("sync needs-you = %+v, want the hand push", items)
+	}
+	// The user pushes by hand. No trailer names it, so the scan reads nothing.
+	if err := e.eng.RecordSync(e.ctx, envRepo, "main", nil); err != nil {
+		t.Fatal(err)
+	}
+	if state := e.str("SELECT state FROM land_syncs WHERE project_id = ?", e.project); state != syncStateWaiting {
+		t.Fatalf("sync state after the hand push = %q, want waiting until the re-queued sync runs", state)
+	}
+	e.clock.Advance(time.Hour)
+	s2 := e.leaseGit(e.runner1)
+	if s2 == nil || s2.Kind != KindSync || s2.Push {
+		t.Fatalf("re-queued sync grant = %+v", s2)
+	}
+	if ans := e.complete(s2, Completion{Result: `{"outcome":"current","default_head":"d1","target_head":"d1"}`}); ans != AnsOK {
+		t.Fatalf("complete the re-queued sync: %s", ans)
+	}
+	if state := e.str("SELECT state FROM land_syncs WHERE project_id = ?", e.project); state != syncStateCurrent {
+		t.Errorf("sync state = %q, want current", state)
+	}
+	if items := e.syncNeedsYou(); len(items) != 0 {
+		t.Errorf("sync needs-you = %+v, want none", items)
+	}
+	var held bool
+	if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+		var err error
+		held, err = syncHeldPushTx(tx, e.project, "brigada/landed")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if held {
+		t.Error("a settled fast-forward is still held at ask")
 	}
 }

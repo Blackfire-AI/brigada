@@ -1,9 +1,12 @@
-// Package dsh drives DeepSeek Harness (npm @deepseek-ai/dsh, verified on
-// 0.2.1-rc.2) headless: one `dsh --profile headless --json` per worker job,
-// the prompt on stdin, resumed by session id. The adapter is experimental,
-// as the CLI is a developer preview. Credentials remain the CLI's own: the
-// ambient DEEPSEEK_API_KEY or dsh's credential store; the adapter supplies
-// none.
+// Package dsh is the adapter for DeepSeek Harness (npm @deepseek-ai/dsh,
+// verified on 0.2.1-rc.2), experimental as the CLI is a developer preview.
+// It refuses every job: brigada cannot isolate the dsh CLI from the user's
+// own dsh configuration, and an unisolated job never runs, so until a
+// verified isolation mechanism exists no headless `dsh` starts from
+// brigada. The command a job would run stays built, in buildCommand, on
+// the CLI's own credentials — the ambient DEEPSEEK_API_KEY or dsh's
+// credential store, none of the adapter's — and ProbeCommand still
+// answers, so init and `brigada agents` find and list dsh.
 package dsh
 
 import (
@@ -20,7 +23,8 @@ import (
 	"github.com/Blackfire-AI/brigada/internal/adapter"
 )
 
-// Adapter drives the dsh CLI. Its zero value resolves dsh on PATH.
+// Adapter is brigada's dsh adapter: it refuses every job (Command) and
+// still probes the CLI. Its zero value resolves dsh on PATH.
 type Adapter struct {
 	Binary string // empty means "dsh"
 }
@@ -44,7 +48,27 @@ func (a *Adapter) ProbeCommand(ctx context.Context) *exec.Cmd {
 	return exec.CommandContext(ctx, binary, "--version")
 }
 
-// Command runs `dsh --profile headless --patch <file> --json [--session-id
+// Command implements adapter.Adapter by refusing every job — a worker, a
+// review, a resume, a foreman turn, a job carrying an effort, a
+// permission or an MCP config alike — before any process starts or any
+// file is written, with adapter.SettingError{Var: "harness=dsh"}. Its
+// text is the way back first, another harness, then what is wrong.
+// buildCommand holds the command a job would run, for the day a mechanism
+// is verified on a host that has the CLI: then this refusal goes and
+// nothing else is rewritten.
+func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*exec.Cmd, error) {
+	return nil, &adapter.SettingError{
+		Var: "harness=dsh",
+		Text: "run this agent on another harness (claude, codex, kimi, opencode or qwen-code); brigada refuses every dsh job until a verified " +
+			"isolation mechanism exists, because it cannot isolate the dsh CLI from the user's own dsh configuration and an unisolated job never runs",
+	}
+}
+
+// buildCommand is the headless command a dsh job would run, kept whole
+// for the day a verified isolation mechanism exists on a host that has
+// the CLI. No production code calls it; the tests do.
+//
+// It runs `dsh --profile headless --patch <file> --json [--session-id
 // <id>] -` with the prompt on stdin. Env, set on top of the ambient
 // environment (DEEPSEEK_API_KEY included; BRIGADA_* dropped):
 //
@@ -67,7 +91,7 @@ func (a *Adapter) ProbeCommand(ctx context.Context) *exec.Cmd {
 // temporary directory outside the worktree. The Adapter interface has no
 // hook for the end of the command's process, so the file is left in the OS
 // temp directory; it holds no secret.
-func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*exec.Cmd, error) {
+func (a *Adapter) buildCommand(job adapter.Job, workdir, resumeSessionID string) (*exec.Cmd, error) {
 	if job.MCPConfig != "" {
 		return nil, errors.New("dsh: no MCP-config flag is known for the headless profile; a job carrying an MCP config cannot run on it")
 	}
@@ -150,9 +174,11 @@ func writePatch(model, effort string) (string, error) {
 	return path, nil
 }
 
-// workerEnv keeps the CLI's ambient login state, DEEPSEEK_API_KEY among it,
-// but never the runner's secrets (§5.1), and pins the two DSH_ variables
-// the policy sets, replacing any ambient value.
+// workerEnv is the environment buildCommand gives its command, the one no
+// job runs on while Command refuses. It keeps the CLI's ambient login
+// state, DEEPSEEK_API_KEY among it, but never the runner's secrets (§5.1),
+// and pins the two DSH_ variables the policy sets, replacing any ambient
+// value.
 func workerEnv(env []string, mode string) []string {
 	readOnly := mode == "read-only"
 	out := make([]string, 0, len(env)+4)
@@ -284,7 +310,9 @@ func (a *Adapter) ParseErrEvent(line []byte) (adapter.Event, bool) {
 // DeepSeek answers a rate limit with HTTP 429 and a spent balance with
 // 402, and the wording matches. A spent balance is not a spent window —
 // no clock resolves it but a top-up — so it is a kind of its own, which
-// the engine cools like a limit's long face (§8).
+// the engine cools like a limit's long face (§8). The code and the status
+// are read before the text: they are the provider's own verdict, and the
+// text's words cannot outvote them.
 func errorKind(e errorJSON) adapter.ErrorKind {
 	if e.Code == "MISSING_CREDENTIAL" || e.Code == "AUTH" || e.Status == 401 {
 		return adapter.ErrAuth
@@ -295,36 +323,33 @@ func errorKind(e errorJSON) adapter.ErrorKind {
 	if e.Status == 429 {
 		return adapter.ErrLimit
 	}
-	if adapter.IsModelRejectedText(e.Message) {
-		return adapter.ErrModel
-	}
-	lower := strings.ToLower(e.Message)
-	for _, phrase := range limitPhrases {
-		if strings.Contains(lower, phrase) {
-			return adapter.ErrLimit
+	kind := adapter.PhraseKind(errorPhrases, e.Message)
+	// The harness's own codes for a vendor not answering, retried as infra
+	// (https://github.com/deepseek-ai/deepseek-harness, read 2026-12-16:
+	// packages/llm/llm-deepseek/src/transport.ts gives SERVER to a 5xx,
+	// api_error and overloaded_error, its adapter.ts TIMEOUT to an idle
+	// stream and TRANSPORT to a failed request). None says the service as a
+	// whole is overloaded, so none cools the account.
+	if kind == adapter.ErrOther {
+		switch e.Code {
+		case "SERVER", "TIMEOUT", "TRANSPORT":
+			return adapter.ErrInfra
 		}
 	}
-	for _, phrase := range balancePhrases {
-		if strings.Contains(lower, phrase) {
-			return adapter.ErrBalance
-		}
-	}
-	if adapter.IsInfraText(e.Message) {
-		return adapter.ErrInfra
-	}
-	return adapter.ErrOther
+	return kind
 }
 
-var limitPhrases = []string{
-	"rate limit",
-	"rate-limit",
-	"ratelimit",
-	"too many requests",
-}
-
-// balancePhrases name an account out of money, not out of window.
-var balancePhrases = []string{
-	"insufficient balance",
+// errorPhrases sorts an error whose code and status name nothing. The
+// limit rows stand before the balance one, where the other adapters sort
+// a balance first: text that names both is a limit here. No row names a
+// login: dsh gives a login failure its own code.
+var errorPhrases = []adapter.ErrorPhrase{
+	{Kind: adapter.ErrLimit, Phrase: "rate limit"},
+	{Kind: adapter.ErrLimit, Phrase: "rate-limit"},
+	{Kind: adapter.ErrLimit, Phrase: "ratelimit"},
+	{Kind: adapter.ErrLimit, Phrase: "too many requests"},
+	// An account out of money, not out of window.
+	{Kind: adapter.ErrBalance, Phrase: "insufficient balance"},
 }
 
 // ResultText is the final event's text; a run that printed none falls back

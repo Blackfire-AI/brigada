@@ -186,3 +186,9 @@ func scrubCause(err error) error {
 	}
 	return err
 }
+
+// IsLoopbackHost reports whether host names this machine: localhost or
+// a loopback IP literal.
+func IsLoopbackHost(host string) bool {
+	return isLoopbackHost(host)
+}

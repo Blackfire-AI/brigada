@@ -80,14 +80,22 @@ func readableText(it Item) string {
 		return it.Content
 	}
 	text := summaryOf(it, false)
+	if it.Type == TypeEvent && text == "" {
+		if line, _, ok := roleEventText(it.Kind, it.Payload); ok {
+			text = line
+		}
+	}
 	var p struct {
-		Question string `json:"question"`
-		Findings string `json:"findings"`
+		Question       string `json:"question"`
+		Findings       string `json:"findings"`
+		WaitsOn        int64  `json:"waits_on"`
+		WaitsOnRefused string `json:"waits_on_refused"`
+		Ended          string `json:"ended"`
 	}
 	if json.Unmarshal(it.Payload, &p) != nil {
 		return text
 	}
-	for _, f := range [][2]string{{"question", p.Question}, {"findings", p.Findings}} {
+	for _, f := range [][2]string{{"question", p.Question}, {"findings", p.Findings}, {"waits_on_refused", p.WaitsOnRefused}} {
 		if f[1] == "" {
 			continue
 		}
@@ -96,7 +104,57 @@ func readableText(it Item) string {
 		}
 		text += f[0] + "=" + f[1]
 	}
+	// A park's link (§6.1), on the parking event and on task_wait, which
+	// also records the link's clearing; a wait_over says how the awaited
+	// task ended.
+	link := waitingWords(it.Kind, p.WaitsOn)
+	if it.Kind == "wait_over" {
+		link = WaitOverText(it.TaskID, p.WaitsOn, p.Ended)
+	}
+	if link != "" {
+		if text != "" {
+			text += " "
+		}
+		text += link
+	}
 	return text
+}
+
+// waitingWords words a park's link (§6.1) as status shows it: "waiting
+// for task N to land"; a task_wait with no task says the link was
+// cleared. "" for any other event with no link.
+func waitingWords(kind string, waitsOn int64) string {
+	switch {
+	case waitsOn != 0:
+		return WaitingText(waitsOn)
+	case kind == "task_wait":
+		return "waiting for no task"
+	}
+	return ""
+}
+
+// WaitingText words a park's link (§6.1): "waiting for task N to land".
+// Status, history and the foreman's tools say it alike.
+func WaitingText(task int64) string {
+	return "waiting for task " + strconv.FormatInt(task, 10) + " to land"
+}
+
+// WaitOverText words a wait_over (§6.1): the parked task, the task it
+// waited for and how that one ended.
+func WaitOverText(task, awaited int64, ended string) string {
+	return "task " + strconv.FormatInt(task, 10) + " waited for task " + strconv.FormatInt(awaited, 10) + ", which " + EndedWords(ended)
+}
+
+// EndedWords is how an awaited task ended, as a wait_over says it:
+// landed, was cancelled, failed or was retired.
+func EndedWords(ended string) string {
+	switch ended {
+	case "cancelled", "retired":
+		return "was " + ended
+	case "":
+		return "ended"
+	}
+	return ended
 }
 
 // workerResultText is a worker_result message's content as its fields, one

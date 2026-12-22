@@ -243,21 +243,25 @@ func (g *budgetGate) over() bool { return g != nil && g.heldReason != "" }
 
 // parkTx holds one task the spend passed the budget for: it parks at the
 // plan gate with a needs-you line naming the rule and the spend, and no
-// job is queued. It reports whether it parked.
-func (g *budgetGate) parkTx(tx *sql.Tx, project, task int64, now time.Time) (bool, error) {
+// job is queued. Its event records the budget kind alone (§6.3), so a
+// re-hold after another plan hold supersedes that hold's record. It
+// reports whether it parked.
+func (g *budgetGate) parkTx(e *Engine, tx *sql.Tx, project, task int64, now time.Time) (bool, error) {
 	if !g.over() {
 		return false, nil
 	}
-	if _, err := tx.Exec(`UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?`,
-		taskNeedsForeman, fmtTime(now), task); err != nil {
+	held := eventPayload{Status: taskNeedsForeman, Reason: g.heldReason, HoldKinds: []string{holdBudget}}
+	if err := e.parkTaskTx(tx, task, keepLandCause, evTaskPlanHeld, held, now); err != nil {
 		return false, fmt.Errorf("hold task %d over the plan budget: %w", task, err)
 	}
-	if _, err := appendEventTx(tx, evTaskPlanHeld, project, task, 0,
-		eventPayload{Status: taskNeedsForeman, Reason: g.heldReason}, now); err != nil {
+	if _, err := appendEventTx(tx, evTaskPlanHeld, project, task, 0, held, now); err != nil {
 		return false, err
 	}
 	return true, nil
 }
+
+// budgetHoldPrefix opens every budgetHoldReason and no other hold's.
+const budgetHoldPrefix = "plan spend "
 
 // budgetHoldReason names the approval_budget rule the plan's spend
 // passed, "" when it passed none.
@@ -279,5 +283,5 @@ func budgetHoldReason(b *planBudget, tokens int64, usd float64) string {
 		spend = "$" + budgetUSD(usd)
 		limit = "$" + budgetUSD(b.usd)
 	}
-	return fmt.Sprintf("plan spend %s, over the approval_budget of %s", spend, limit)
+	return fmt.Sprintf("%s%s, over the approval_budget of %s", budgetHoldPrefix, spend, limit)
 }

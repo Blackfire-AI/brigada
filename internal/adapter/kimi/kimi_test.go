@@ -9,10 +9,12 @@ import (
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
-// No test in this package runs the kimi binary: Command is only ever
-// built and inspected, and the stream is the fixtures in testdata/.
+// No test in this package runs the kimi binary unless BRIGADA_TEST_KIMI
+// names one (live_test.go): Command is otherwise only built and
+// inspected, and the stream is the fixtures in testdata/.
 
 // stubCLI puts a fake kimi executable on PATH for the cases that
 // exercise the adapter's default binary: building the command resolves
@@ -22,7 +24,7 @@ import (
 func stubCLI(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "kimi"), []byte("#!/bin/sh\nexit 111\n"), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(dir, "kimi"), []byte("#!/bin/sh\nexit 111\n")); err != nil {
 		t.Fatalf("write the CLI stub: %v", err)
 	}
 	t.Setenv("PATH", dir)
@@ -159,11 +161,19 @@ func TestCommandMCPConfigRefused(t *testing.T) {
 // (§5.1): the worker inherits the machine's and the CLI's own login
 // state, but not one byte of brigada's — the runner's token, the
 // engine's socket, anything BRIGADA-prefixed never reaches the worker.
+// What reaches it of the sign-in is the key variables of the ambient
+// environment, not the CLI's configuration: the KIMI_CODE_HOME a host's
+// environment may carry, naming the user's own home, reaches the command
+// naming the home of brigada's own instead — once, and never the user's.
 func TestCommandEnvIsTheRunnersMinusBrigada(t *testing.T) {
 	stubCLI(t)
+	home := ownCache(t)
 	t.Setenv("BRIGADA_RUNNER_TOKEN", "runner-secret-9")
 	t.Setenv("BRIGADA_ENGINE_SOCKET", "/run/brigada/api.sock")
 	t.Setenv("KIMI_CODE_AMBIENT", "keep-me")
+	// The user's kimi home, as a host's environment may carry it.
+	user := t.TempDir()
+	t.Setenv("KIMI_CODE_HOME", user)
 
 	cmd, err := (&Adapter{}).Command(adapter.Job{Prompt: "p"}, t.TempDir(), "")
 	if err != nil {
@@ -182,6 +192,9 @@ func TestCommandEnvIsTheRunnersMinusBrigada(t *testing.T) {
 	}
 	if !slices.Contains(cmd.Env, "KIMI_CODE_AMBIENT=keep-me") {
 		t.Error("the ambient environment did not survive the scrub")
+	}
+	if got, n := envValue(cmd.Env, homeVar), countEnv(cmd.Env, homeVar); got != home || n != 1 || got == user {
+		t.Errorf("%s reaches the command %d times as %s, want once as the home of brigada's own %s, never the user's %s", homeVar, n, got, home, user)
 	}
 }
 
@@ -263,6 +276,7 @@ func TestParseEvent(t *testing.T) {
 // line exactly as stdout does — the same failures become error events,
 // and the same noise stays nothing.
 func TestParseErrEvent(t *testing.T) {
+	fixNow(t, runStart)
 	a := &Adapter{}
 	cases := []struct {
 		name string
@@ -278,7 +292,8 @@ func TestParseErrEvent(t *testing.T) {
 				Text: "error: failed to run prompt: The provided authorization grant is invalid"}, true},
 		{"limit failure, unverified phrasing", `Error: failed to run prompt: rate limit exceeded, retry at 10:00`,
 			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrLimit,
-				Text: "Error: failed to run prompt: rate limit exceeded, retry at 10:00"}, true},
+				Text:       "Error: failed to run prompt: rate limit exceeded, retry at 10:00",
+				LimitUntil: runStart.Add(30 * time.Minute).Format(time.RFC3339)}, true},
 		{"failure naming no known kind", `error: failed to run prompt: the model endpoint vanished`,
 			adapter.Event{Kind: adapter.EvError, ErrorKind: adapter.ErrOther,
 				Text: "error: failed to run prompt: the model endpoint vanished"}, true},

@@ -52,7 +52,7 @@ type ArtifactInfo struct {
 
 // artifactColumns reads an artifact whole with its job's project, for
 // the scoping a foreman token answers to.
-const artifactColumns = `a.id, a.job_id, j.project_id, a.kind, a.path, a.size, a.sha256, a.created_at`
+const artifactColumns = `a.id, a.job_id, COALESCE(j.project_id, 0), a.kind, a.path, a.size, a.sha256, a.created_at`
 
 func scanArtifact(row interface{ Scan(dest ...any) error }) (*ArtifactInfo, error) {
 	a := &ArtifactInfo{}

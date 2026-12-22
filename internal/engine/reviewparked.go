@@ -18,13 +18,15 @@ const (
 // because its review retry is spent or impossible: the engine's own
 // sentences say the task is parked and waits for the foreman, one line
 // per review of the cycle names the agent and what it gave, and the
-// options close it. outcome is the unusable review being judged (it is
-// not yet stored); why, when set, is the engine-written cause that
+// options close it. The agents the prompt was too big for gave nothing:
+// one line of their own names them, the size and the limit. outcome is
+// the unusable review being judged (it is not yet stored); why, when set, is the engine-written cause that
 // replaces "its review retry is spent", e.g. that no agent can take a
 // retry. Only the error text of a failed review is worker-produced, and
-// the whole text travels bounded like every event's words.
-func reviewParkedText(tx *sql.Tx, job *jobRow, outcome, why string) (string, error) {
-	lines, err := reviewCycleLinesTx(tx, job, outcome)
+// the whole text travels bounded like every event's words, the refusals'
+// line on top of that bound so it pushes no option out.
+func reviewParkedText(tx *sql.Tx, job *jobRow, outcome, why string, refusals sizeRefusals) (string, error) {
+	lines, err := reviewCycleLinesTx(tx, job, outcome, refusals.judged)
 	if err != nil {
 		return "", err
 	}
@@ -39,6 +41,11 @@ func reviewParkedText(tx *sql.Tx, job *jobRow, outcome, why string) (string, err
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "task %d is parked (needs_foreman): %s", job.TaskID, why)
+	bound := noteBound
+	if text := refusals.text(); text != "" {
+		b.WriteString("\n" + text)
+		bound += 1 + len(text)
+	}
 	for _, l := range lines {
 		b.WriteString("\n" + l)
 	}
@@ -53,19 +60,21 @@ func reviewParkedText(tx *sql.Tx, job *jobRow, outcome, why string) (string, err
 	// change review.family. task_restart is never offered: that is new
 	// implementation work, which the completed head does not need.
 	b.WriteString("\noptions: retry the review alone (" + review + ") and land it; raise the review tier with plan_amend and review again; or change the review policy (add a reviewer, or review.family)")
-	return boundNote(b.String()), nil
+	return cutRune(b.String(), bound), nil
 }
 
 // reviewCycleLinesTx lists the reviews of the task's current cycle, the
 // ones reviewRetrySpentTx counts, oldest first, then the review being
-// judged: "<harness>/<model>: no verdict | thin approve | <error>".
-func reviewCycleLinesTx(tx *sql.Tx, job *jobRow, outcome string) ([]string, error) {
+// judged unless it was refused for its size:
+// "<harness>/<model>: no verdict | thin approve | <error>".
+func reviewCycleLinesTx(tx *sql.Tx, job *jobRow, outcome string, refused bool) ([]string, error) {
 	rows, err := tx.Query(`SELECT j.result, j.error_kind, COALESCE(a.harness, j.harness), COALESCE(a.model, j.model)
 		FROM jobs j LEFT JOIN agents a ON a.id = j.agent_id
 		WHERE j.task_id = ? AND j.kind = 'review' AND j.restart = 0 AND j.id <> ?
-		AND j.error_kind NOT IN ('limit', 'auth', 'model', ?, ?)
+		AND j.error_kind NOT IN ('limit', 'auth', 'model', 'setting', ?, ?)
+		AND NOT (j.error_kind = ? AND j.agent_id IS NOT NULL)
 		AND j.id > COALESCE((SELECT MAX(id) FROM jobs WHERE task_id = ? AND kind IN ('work', 'fix')), 0)
-		ORDER BY j.id`, job.TaskID, job.ID, ErrorKindSetup, ErrorKindInfra, job.TaskID)
+		ORDER BY j.id`, job.TaskID, job.ID, ErrorKindSetup, ErrorKindInfra, ErrorKindPromptTooBig, job.TaskID)
 	if err != nil {
 		return nil, fmt.Errorf("read the reviews of task %d: %w", job.TaskID, err)
 	}
@@ -97,6 +106,9 @@ func reviewCycleLinesTx(tx *sql.Tx, job *jobRow, outcome string) ([]string, erro
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read the reviews of task %d: %w", job.TaskID, err)
+	}
+	if refused {
+		return lines, nil
 	}
 	var harness, model string
 	if job.AgentID != 0 {

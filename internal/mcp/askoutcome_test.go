@@ -35,15 +35,30 @@ func TestAskOutcomeLine(t *testing.T) {
 	}
 }
 
-// TestAskOutcomeLineNamesTheLimitReset: a limited foreman's line carries
-// the reset time when the engine has one, and says it is unknown otherwise.
+// TestAskOutcomeLineNamesTheLimitReset: a limited foreman's line offers the
+// wait when the engine knows the reset time, and otherwise says that the
+// work does not resume by itself and names the command that frees it.
 func TestAskOutcomeLineNamesTheLimitReset(t *testing.T) {
 	known := AskOutcomeLine(engine.AskResult{EventID: 1, ProjectID: 4, Outcome: engine.WakeLimited, LimitedUntil: "14:00 UTC"})
-	if !strings.Contains(known, "the foreman is limited until 14:00 UTC") {
-		t.Fatalf("known reset line = %q", known)
+	if want := " queued for the foreman of project 4: the foreman is limited until 14:00 UTC; wait, or switch it with `brigada project foreman`"; !strings.HasSuffix(known, want) {
+		t.Errorf("known reset line = %q, want it to end with %q", known, want)
 	}
 	unknown := AskOutcomeLine(engine.AskResult{EventID: 1, ProjectID: 4, Outcome: engine.WakeLimited})
-	if !strings.Contains(unknown, "the foreman is limited, reset time unknown") {
-		t.Fatalf("unknown reset line = %q", unknown)
+	for _, want := range []string{"the foreman is limited, reset time unknown", "does not resume by itself", "`brigada project foreman`"} {
+		if !strings.Contains(unknown, want) {
+			t.Errorf("unknown reset line = %q, want %q in it", unknown, want)
+		}
+	}
+	if strings.Contains(unknown, "wait,") {
+		t.Errorf("unknown reset line = %q offers a wait that never ends", unknown)
+	}
+}
+
+// TestAskOutcomeLineNamesThePromptHold: a foreman held for its prompt's
+// size says so and why, and the line promises no answer.
+func TestAskOutcomeLineNamesThePromptHold(t *testing.T) {
+	got := AskOutcomeLine(engine.AskResult{EventID: 1, ProjectID: 4, Outcome: engine.WakePromptTooBig, Held: "the prompt is too big; switch it"})
+	if want := " queued for the foreman of project 4: the foreman is held, and the message does not resume by itself: the prompt is too big; switch it"; !strings.HasSuffix(got, want) {
+		t.Errorf("held line = %q, want it to end with %q", got, want)
 	}
 }

@@ -64,6 +64,29 @@ global   -       8     3    0`
 // agent's own layer, an uncapped agent under a capped global, a global
 // cap of 0, no global layer at all, and a plan layer left out of the
 // fold.
+func TestCapacityCoolingNamesModel(t *testing.T) {
+	now := time.Date(2026, 10, 20, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, model, want string
+	}{
+		{"whole scope", "", "cooling until 12:30"},
+		{"one model", "opus", "cooling opus until 12:30"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := quotaCell(engine.CapacityAgent{Quota: "cooling", CoolingModel: tc.model,
+				CoolingUntil: "2026-10-20T12:30:00.000000000Z"}, now, term.New(logo.Caps{}))
+			if got.text != tc.want {
+				t.Errorf("quota cell = %q, want %q", got.text, tc.want)
+			}
+			pin := pinStateCell(engine.CapacityPin{State: engine.PinCooling, CoolingModel: tc.model,
+				CoolingUntil: "2026-10-20T12:30:00.000000000Z"}, now, term.New(logo.Caps{}))
+			if pin.text != tc.want {
+				t.Errorf("pin cell = %q, want %q", pin.text, tc.want)
+			}
+		})
+	}
+}
+
 func TestRunningCapFoldsGlobal(t *testing.T) {
 	two := 2
 	four := 4

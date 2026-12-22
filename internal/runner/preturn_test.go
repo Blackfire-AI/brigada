@@ -15,8 +15,10 @@ func feedCodex(r *jobRun, ad adapter.Adapter, lines ...string) {
 
 // TestCodexNoticeBeforeTurn: a codex error before turn.started is a
 // warning on its job's own record, so a clean run keeps no CLI error and
-// a failed one is named by turn.failed; an error after turn.started is
-// the run's error. Jobs sharing one adapter keep their own turns.
+// a failed one is named by turn.failed; a Reconnecting... n/m note and an
+// error item are warnings even after turn.started, while another error
+// event after turn.started is the run's error. Jobs sharing one adapter
+// keep their own turns.
 func TestCodexNoticeBeforeTurn(t *testing.T) {
 	const notice = `{"type":"error","message":"Reconnecting... 1/5"}`
 	const started = `{"type":"turn.started"}`
@@ -42,10 +44,16 @@ func TestCodexNoticeBeforeTurn(t *testing.T) {
 		t.Errorf("late run: cliError = %+v, want the turn.failed text", late.cliError)
 	}
 
+	item := newRun()
+	feedCodex(item, ad, started, `{"type":"item.completed","item":{"type":"error","message":"something odd"}}`)
+	if item.cliError != nil {
+		t.Errorf("error item after turn.started: cliError = %+v, want none (codex treats it as non-fatal)", item.cliError)
+	}
+
 	after := newRun()
-	feedCodex(after, ad, started, `{"type":"item.completed","item":{"type":"error","message":"something odd"}}`)
+	feedCodex(after, ad, started, notice, `{"type":"error","message":"something odd"}`)
 	if after.cliError == nil || after.cliError.Text != "something odd" {
-		t.Errorf("after turn.started: cliError = %+v, want the error", after.cliError)
+		t.Errorf("error event after turn.started: cliError = %+v, want the error", after.cliError)
 	}
 
 	// Another job's turn.started leaves this one's notice a warning.

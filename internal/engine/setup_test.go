@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"database/sql"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -213,6 +214,9 @@ func TestSetupRetrySpendsNoRestart(t *testing.T) {
 	if n := e.int("SELECT COUNT(*) FROM jobs WHERE task_id = ? AND restart = 1 AND retry = 1", e.task); n != 1 {
 		t.Fatalf("setup retry jobs = %d, want 1 marked retry", n)
 	}
+	if p, ok := e.eventPayloadOf(evTaskRestarted); !ok || p.RestartClass != restartSetupRetry {
+		t.Errorf("restart event = %+v (%t), want the setup retry's class", p, ok)
+	}
 	e.clock.Advance(retryDelayFor(1))
 	g = e.leaseAny(author)
 	if g == nil {
@@ -275,5 +279,71 @@ func TestGrantsCarryTheCheckTimeout(t *testing.T) {
 				t.Fatalf("land grant = %+v, want check timeout %d", l, tc.want)
 			}
 		})
+	}
+}
+
+// TestGrantsCarryTheCheckMaxParallel: the work grant and the land grant
+// carry the project's check_max_parallel, and 0 — no cap of the project's
+// own — when the project sets none.
+func TestGrantsCarryTheCheckMaxParallel(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  bool
+		want int
+	}{{"project value", true, 2}, {"unset", false, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			author := e.agented("author", "anthropic", "implement")
+			reviewer := e.agented("reviewer", "google", "implement", "review")
+			if tc.set {
+				e.set(map[string]string{SettingCheckMaxParallel: "2"})
+			}
+			e.submit(e.work())
+			g := e.leaseAny(author)
+			if g == nil || g.CheckMaxParallel != tc.want {
+				t.Fatalf("work grant = %+v, want check max parallel %d", g, tc.want)
+			}
+			if ans := e.complete(g, doneOn("task/1-1", passCheck)); ans != AnsOK {
+				t.Fatal(ans)
+			}
+			e.runReview(reviewer, `{"verdict":"approve","findings":"`+substantiveFindings+`"}`)
+			l := e.leaseGit(author)
+			if l == nil || l.Kind != KindLand || l.CheckMaxParallel != tc.want {
+				t.Fatalf("land grant = %+v, want check max parallel %d", l, tc.want)
+			}
+		})
+	}
+}
+
+// projectCheckMaxParallelTx reads the row as the view shows it: the
+// positive integer the project sets, 0 for unset or any other value.
+func TestProjectCheckMaxParallelTx(t *testing.T) {
+	e := newEnv(t)
+	read := func() int {
+		t.Helper()
+		var n int
+		if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+			var err error
+			if n, err = projectCheckMaxParallelTx(tx, e.project); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := read(); n != 0 {
+		t.Errorf("unset = %d, want 0: no cap of the project's own", n)
+	}
+	e.set(map[string]string{SettingCheckMaxParallel: "12"})
+	if n := read(); n != 12 {
+		t.Errorf("set 12 = %d, want 12", n)
+	}
+	for _, row := range []string{`{"check_max_parallel":0}`, `{"check_max_parallel":-2}`, `{"check_max_parallel":"2"}`, `{"check_max_parallel":1.5}`} {
+		e.exec(`UPDATE projects SET settings = ? WHERE id = ?`, row, e.project)
+		if n := read(); n != 0 {
+			t.Errorf("row %s = %d, want 0: no cap of the project's own", row, n)
+		}
 	}
 }

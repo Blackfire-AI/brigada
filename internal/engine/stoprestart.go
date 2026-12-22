@@ -81,12 +81,16 @@ func (e *Engine) restartStopRunningTx(tx *sql.Tx, project, taskID int64, note, c
 	if live.Status == statusQueued && live.LeaseID == "" {
 		// No runner holds the job — never leased, or released: the plain
 		// restart's submit cancels it and queues the fresh attempt now.
-		r, err := e.queueTaskRestartTx(tx, project, taskID, note, 0, false, time.Time{}, now)
+		r, err := e.queueTaskRestartTx(tx, project, taskID, note, caller, 0, nil, false, time.Time{}, now)
+		if err != nil {
+			return RestartResult{}, err
+		}
+		cleared, err := clearCommitMessageTx(tx, taskID)
 		if err != nil {
 			return RestartResult{}, err
 		}
 		if _, err := appendEventTx(tx, evTaskRestarted, project, taskID, r.JobID,
-			eventPayload{Run: int64(r.Run), Reason: boundNote(note), Caller: caller}, now); err != nil {
+			eventPayload{Run: int64(r.Run), Reason: boundNote(note), Caller: caller, CommitMessageCleared: cleared}, now); err != nil {
 			return RestartResult{}, err
 		}
 		return r, nil
@@ -107,8 +111,7 @@ func (e *Engine) restartStopRunningTx(tx *sql.Tx, project, taskID int64, note, c
 // ownedTaskTx validates a task the stop-running restart acts on: a task
 // of project, in an active project. Its state is the live job's to judge.
 func ownedTaskTx(tx *sql.Tx, project, taskID int64) error {
-	var owner int64
-	err := tx.QueryRow(`SELECT p.project_id FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE t.id = ?`, taskID).Scan(&owner)
+	owner, err := TaskProjectIDTx(tx, taskID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("no such task %d", taskID)
 	}
@@ -223,12 +226,16 @@ func (e *Engine) consumeStopPendingTx(tx *sql.Tx, project, taskID int64, seed st
 	if err != nil {
 		return false, err
 	}
-	r, err := e.queueSeededRestartTx(tx, project, taskID, note, 0, false, time.Time{}, seed, now)
+	r, err := e.queueSeededRestartTx(tx, project, taskID, note, caller, 0, nil, false, time.Time{}, seed, now)
+	if err != nil {
+		return false, err
+	}
+	cleared, err := clearCommitMessageTx(tx, taskID)
 	if err != nil {
 		return false, err
 	}
 	if _, err := appendEventTx(tx, evTaskRestarted, project, taskID, r.JobID,
-		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: boundNote(note), Branch: seed, Caller: caller}, now); err != nil {
+		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: boundNote(note), Branch: seed, Caller: caller, CommitMessageCleared: cleared}, now); err != nil {
 		return false, err
 	}
 	return true, nil

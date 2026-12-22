@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 
@@ -493,5 +494,27 @@ func TestStatusConvertRecordedHeader(t *testing.T) {
 	imp(nil)
 	if convert()[RoleForeman] {
 		t.Error("a re-import without the header kept Convert")
+	}
+}
+
+// TestStatusSkillUseCounts covers the skills' use counts (§5.10): one
+// per task naming the skill, a task naming it twice counted once, and a
+// skill no task names at zero.
+func TestStatusSkillUseCounts(t *testing.T) {
+	e := newEnv(t)
+	e.importSkills(Skill{Name: "bugfix", Text: "test it"}, Skill{Name: "docs-change", Text: "docs"}, Skill{Name: "refactor", Text: "keep behaviour"})
+	second := e.addTask("")
+	e.exec("UPDATE tasks SET skills = ? WHERE id = ?", `[{"name":"bugfix"},{"name":"bugfix"},{"name":"refactor"}]`, e.task)
+	e.exec("UPDATE tasks SET skills = ? WHERE id = ?", `[{"name":"bugfix"}]`, second)
+	st, err := e.eng.Status(e.ctx, e.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	for _, s := range st.Skills {
+		got[s.Name] = s.TimesUsed
+	}
+	if want := map[string]int{"bugfix": 2, "docs-change": 0, "refactor": 1}; !maps.Equal(got, want) {
+		t.Errorf("use counts = %v, want %v", got, want)
 	}
 }

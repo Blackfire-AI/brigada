@@ -24,6 +24,14 @@ const checkTailBytes = 4 << 10
 // straggler holds one open anyway.
 const checkKillGrace = 3 * time.Second
 
+// stragglerNoteLine is appended to a run's captured output when its
+// command ended 0 but something it started still held the output pipes
+// (§5.5): the run is a pass, and the line says so — without claiming
+// the straggler was ended, for terminateGroup reaches only the command's
+// group and a process that left it (setsid) lives on. What a straggler
+// writes after the line is lost, as the rest of its output already was.
+var stragglerNoteLine = "the command ended with exit 0, but something it started still held its output; brigada stopped waiting for that output after " + compactDuration(checkKillGrace) + "\n"
+
 // defaultCheckTimeout bounds one check run when neither the runner's
 // config nor the grant's check_timeout_minutes says otherwise; it keeps
 // a hung check from holding the lease forever.
@@ -75,6 +83,9 @@ type CheckResult struct {
 	// Log is the whole captured output, for the check log artifact (§9);
 	// the tail above is what the result carries.
 	Log string `json:"-"`
+	// notStarted says that no process ran at all: the shell could not be
+	// started. ExitCode is -1 then, as for a command a signal ended.
+	notStarted bool
 }
 
 // Failed reports whether the check failed: a non-zero exit or a
@@ -95,22 +106,24 @@ func (c CheckResult) JSON() string {
 	return string(b)
 }
 
-// runCheck runs the task's check command in dir (§5.5): the runner, not
-// the worker, runs it, so the outcome record stays honest. The command
-// runs through sh in its own process group; on timeout the whole group
-// is killed — killing only sh would leave the check's grandchildren
-// (a build, a test binary) holding the output pipe and the run hanging
-// — and the last checkTailBytes of its combined output are kept.
+// runCheckIn runs a check command in dir (§5.5) with the command's
+// complete environment given: the runner, not the worker, runs it, so
+// the outcome record stays honest. The command runs through sh in its own
+// process group; on timeout the whole group is killed — killing only sh
+// would leave the check's grandchildren (a build, a test binary) holding
+// the output pipe and the run hanging — and the last checkTailBytes of
+// its combined output are kept.
 //
-// The command inherits the runner's whole environment, with env added;
-// a task's check goes through runCheckIn with the scrubbed one.
-func runCheck(ctx context.Context, dir, command string, timeout time.Duration, env ...string) CheckResult {
-	return runCheckIn(ctx, dir, command, timeout, withEnv(nil, env))
-}
-
-// runCheckIn is runCheck with the command's complete environment given:
-// the credential-scrubbed one a repository's own check runs under
-// (Config.commandEnv, §5.8).
+// env is the credential-scrubbed environment a check runs under (§5.8):
+// the process's without the runner's git credentials, the ambient
+// credentials and the brigada-prefixed variables, then the job's own.
+// land_ready, after_land and after_release keep that, Config.commandEnv's,
+// sign-ins included. A setup command, the worker check and the land check
+// get the environment Config.markedCommandEnv builds instead: commandEnv's
+// without the sign-in variable families and with the job guard's marks. A
+// nil env would hand the command the runner's whole environment,
+// credentials included, so every caller passes what one of the two
+// builds.
 func runCheckIn(ctx context.Context, dir, command string, timeout time.Duration, env []string) CheckResult {
 	if command == "" {
 		return CheckResult{}
@@ -130,10 +143,23 @@ func runCheckIn(ctx context.Context, dir, command string, timeout time.Duration,
 	cmd.Cancel = func() error { return killGroup(cmd) }
 	cmd.WaitDelay = checkKillGrace
 	out, err := cmd.CombinedOutput()
+	// A command that ended 0 with something it started still holding a
+	// pipe is a pass: the grace closed the pipes, not the command's
+	// answer (a real timeout keeps its deadline above). Name it on the
+	// output; the note claims nothing about ending the straggler.
+	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() != context.DeadlineExceeded {
+		out = append(out, stragglerNoteLine...)
+		err = nil
+	}
+	// A check that passed or failed on its own leaves nothing behind
+	// either: whatever it started in the background is terminated.
+	terminateGroup(cmd, checkKillGrace)
 	res := CheckResult{
 		ExitCode: exitCode(err),
 		Output:   tailOf(string(out), checkTailBytes),
 		Log:      string(out),
+
+		notStarted: cmd.Process == nil,
 	}
 	if ctx.Err() == context.DeadlineExceeded {
 		res.TimedOut = true

@@ -58,7 +58,7 @@ func (s *Server) handleSettingsSet(w http.ResponseWriter, r *http.Request, _ ide
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	got, err := s.eng.SetProjectSettings(r.Context(), req.RepoURL, req.Values)
+	got, err := s.eng.SetProjectSettings(engine.WithDefaultBranch(r.Context(), req.DefaultBranch), req.RepoURL, req.Values)
 	if err != nil {
 		if errors.Is(err, engine.ErrInvalidSetting) {
 			writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
@@ -75,12 +75,15 @@ func (s *Server) handleSettingsSet(w http.ResponseWriter, r *http.Request, _ ide
 type settingsSetRequest struct {
 	RepoURL string            `json:"repo_url"`
 	Values  map[string]string `json:"values"`
+	// DefaultBranch is the branch a project this call creates records; the
+	// engine ignores it for a project that exists. Empty means main.
+	DefaultBranch string `json:"default_branch,omitempty"`
 }
 
 // SetProjectSettings applies key=value pairs to the repo's project.
 func (c *Client) SetProjectSettings(ctx context.Context, repoURL string, values map[string]string) (engine.ProjectSettings, error) {
 	var out engine.ProjectSettings
-	if err := c.call(ctx, http.MethodPut, "/v1/projects/settings", settingsSetRequest{RepoURL: repoURL, Values: values}, &out); err != nil {
+	if err := c.call(ctx, http.MethodPut, "/v1/projects/settings", settingsSetRequest{RepoURL: repoURL, Values: values, DefaultBranch: c.defaultBranch}, &out); err != nil {
 		return engine.ProjectSettings{}, err
 	}
 	return out, nil
@@ -100,7 +103,7 @@ func (s *Server) handleProjectImport(w http.ResponseWriter, r *http.Request, _ i
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	got, err := s.eng.ImportProjectHeaders(r.Context(), req.RepoURL, req.Content, req.Instructions, req.Roles, req.RoleHeaders, req.Skills, req.Accept, req.RetroAncestors)
+	got, err := s.eng.ImportProjectHeaders(engine.WithDefaultBranch(r.Context(), req.DefaultBranch), req.RepoURL, req.Content, req.Instructions, req.Roles, req.RoleHeaders, req.Skills, req.Accept, req.RetroAncestors)
 	if err != nil {
 		if errors.Is(err, engine.ErrInvalidSetting) || errors.Is(err, engine.ErrInvalidRepoURL) {
 			writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
@@ -117,6 +120,9 @@ func (s *Server) handleProjectImport(w http.ResponseWriter, r *http.Request, _ i
 type roleInstructionsRequest struct {
 	RepoURL string            `json:"repo_url"`
 	Roles   map[string]string `json:"roles"`
+	// DefaultBranch is the branch a project this call creates records; the
+	// engine ignores it for a project that exists. Empty means main.
+	DefaultBranch string `json:"default_branch,omitempty"`
 }
 
 // handleRoleInstructionsSet sets role instruction texts as local overrides
@@ -141,7 +147,7 @@ func (s *Server) handleRoleInstructionsSet(w http.ResponseWriter, r *http.Reques
 		if !ok {
 			continue
 		}
-		if _, err := s.eng.SetRoleInstruction(r.Context(), req.RepoURL, role, text); err != nil {
+		if _, err := s.eng.SetRoleInstruction(engine.WithDefaultBranch(r.Context(), req.DefaultBranch), req.RepoURL, role, text); err != nil {
 			if errors.Is(err, engine.ErrInvalidSetting) {
 				writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
 				return
@@ -155,7 +161,7 @@ func (s *Server) handleRoleInstructionsSet(w http.ResponseWriter, r *http.Reques
 
 // SetRoleInstructions sets the roles' instruction texts as local overrides.
 func (c *Client) SetRoleInstructions(ctx context.Context, repoURL string, roles map[string]string) error {
-	return c.call(ctx, http.MethodPut, "/v1/projects/role-instructions", roleInstructionsRequest{RepoURL: repoURL, Roles: roles}, nil)
+	return c.call(ctx, http.MethodPut, "/v1/projects/role-instructions", roleInstructionsRequest{RepoURL: repoURL, Roles: roles, DefaultBranch: c.defaultBranch}, nil)
 }
 
 // importRequest is the PUT body's shape: the repo's origin, the file's
@@ -185,6 +191,9 @@ type importRequest struct {
 	// the working copy's HEAD has it among its ancestors (§14.4); a
 	// commit it leaves out counts as absent.
 	RetroAncestors engine.RetroAncestors `json:"retro_ancestors,omitempty"`
+	// DefaultBranch is the branch a project this call creates records; the
+	// engine ignores it for a project that exists. Empty means main.
+	DefaultBranch string `json:"default_branch,omitempty"`
 }
 
 // ImportProjectConfig sends a project.yaml's content for import. With
@@ -229,7 +238,7 @@ func (c *Client) ImportProjectConfigRetro(ctx context.Context, repoURL string, c
 // the worker's included): the import records each on its role's row.
 func (c *Client) ImportProjectConfigHeaders(ctx context.Context, repoURL string, content []byte, instructions *string, roles map[string]string, headers map[string]engine.RoleHeader, skills *[]engine.Skill, accept bool, ancestors engine.RetroAncestors) (engine.ImportResult, error) {
 	var out engine.ImportResult
-	req := importRequest{RepoURL: repoURL, Content: content, Accept: accept, Instructions: instructions, Roles: roles, RoleHeaders: headers, Skills: skills, RetroAncestors: ancestors}
+	req := importRequest{RepoURL: repoURL, Content: content, Accept: accept, Instructions: instructions, Roles: roles, RoleHeaders: headers, Skills: skills, RetroAncestors: ancestors, DefaultBranch: c.defaultBranch}
 	if err := c.call(ctx, http.MethodPut, "/v1/projects/import", req, &out); err != nil {
 		return engine.ImportResult{}, err
 	}

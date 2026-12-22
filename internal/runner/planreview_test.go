@@ -1,12 +1,16 @@
 package runner
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/adapter/fake"
+	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 )
 
@@ -193,4 +197,75 @@ func TestRunnerPlanReviewNoVerdict(t *testing.T) {
 		t.Errorf("a review with no verdict recorded %q", v)
 	}
 	f.assertReviewerSaw(t)
+}
+
+// TestRunnerPlanReviewTooBigForOneReviewerRunsOnTheNext: a plan whose
+// review prompt is over the limit on one argument is refused on the
+// reviewer that takes it as an argument, and approved by the one that
+// reads stdin, with no wait between and neither reviewer charged.
+func TestRunnerPlanReviewTooBigForOneReviewerRunsOnTheNext(t *testing.T) {
+	onlyWithArgLimit(t)
+	on := true
+	e := newTestEnv(t, engine.Config{PlanReview: &on})
+	e.seedProject(newRemote(t))
+	e.setProjectSettings(`{"default_check": "go test ./..."}`)
+	e.setForeman("fake", "fake-1")
+	markerDir(t)
+	p := e.startRunner(writeWorkerScript(t, strings.ReplaceAll(planReviewWorker, "@RESULT@", reviewApproveResult)),
+		100*time.Millisecond, func(cfg *Config) {
+			stdin := cfg.Adapters[0].(*fake.Adapter)
+			arg := *stdin
+			arg.PromptArg = true
+			last := *stdin
+			first := cfg.Agents[0]
+			byArg, byStdin := first, first
+			first.Classes = []string{"answer"}
+			byArg.Model, byArg.Family, byArg.Account, byArg.Classes = "by-arg", "argfam", "acct-arg", []string{"review"}
+			byStdin.Model, byStdin.Family, byStdin.Account, byStdin.Classes = "by-stdin", "stdinfam", "acct-stdin", []string{"review"}
+			cfg.Agents = []api.Agent{first, byArg, byStdin}
+			cfg.Adapters = []adapter.Adapter{stdin, &arg, &last}
+		})
+	defer p.stop(t)
+	e.waitUntil("the agents to register", func() bool { return e.int64Of("SELECT COUNT(*) FROM agents") == 3 })
+	cool := func(until any) {
+		t.Helper()
+		if err := e.update(func(tx *sql.Tx) error {
+			_, err := tx.Exec("UPDATE agents SET cooling_until = ? WHERE model = 'by-stdin'", until)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The reviewer that reads stdin cools until the other has refused, so
+	// the order is fixed.
+	cool(time.Now().UTC().Add(time.Hour).Format(engine.TimeLayout))
+	res, err := e.eng.CreatePlan(e.ctx, e.project, "a big plan", []engine.PlanTask{
+		{Title: "a", Name: "a", Spec: strings.Repeat("the spec ", 16000), Check: "go test ./..."},
+		{Title: "b", Name: "b", Spec: "the spec of task b", Deps: []string{"a"}},
+	})
+	if err != nil {
+		t.Fatalf("create the plan: %v", err)
+	}
+	e.waitUntil("the refusal for size", func() bool {
+		return e.int64Of("SELECT COUNT(*) FROM jobs WHERE kind = 'plan_review' AND status = 'failed' AND error_kind = 'prompt_too_big'") == 1
+	})
+	if n := e.int64Of("SELECT COUNT(*) FROM jobs WHERE kind = 'plan_review' AND status = 'queued' AND not_before IS NULL"); n != 1 {
+		t.Errorf("reviews queued with no wait = %d, want the one retry", n)
+	}
+	cool(nil)
+	e.waitUntil("the plan to activate", func() bool {
+		return e.strOf("SELECT state FROM plans WHERE id = ?", res.PlanID) == "active"
+	})
+	if got := e.strOf("SELECT group_concat(a.model || ' ' || j.status, ', ') FROM (SELECT * FROM jobs WHERE kind = 'plan_review' ORDER BY id) j JOIN agents a ON a.id = j.agent_id"); got != "by-arg failed, by-stdin done" {
+		t.Errorf("the plan's reviews = %q, want the refusal and then the other reviewer's verdict", got)
+	}
+	if got := e.strOf("SELECT health FROM agents WHERE model = 'by-arg'"); got != "ready" {
+		t.Errorf("health of the refused reviewer = %q, want ready", got)
+	}
+	if n := e.int64Of("SELECT COUNT(*) FROM outcomes o JOIN agents a ON a.id = o.agent_id WHERE a.model = 'by-arg'"); n != 0 {
+		t.Errorf("outcome rows of the refused reviewer = %d, want none", n)
+	}
+	if n := e.int64Of("SELECT COUNT(*) FROM events WHERE payload LIKE '%outage%' OR payload LIKE '%infra%'"); n != 0 {
+		t.Errorf("events that speak of an outage = %d, want none", n)
+	}
 }

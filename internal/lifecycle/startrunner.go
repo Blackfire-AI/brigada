@@ -234,8 +234,11 @@ func handoffRunner(ctx context.Context, dir, mode string) error {
 		if !running {
 			return nil
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			if mode == runnerstate.RestartDrain {
+				return drainGiveUp(err)
+			}
+			return err
 		}
 		if mode == runnerstate.RestartNow && !signalled && !time.Now().Before(deadline) {
 			// The runner did not make way in time: the request could be
@@ -249,15 +252,53 @@ func handoffRunner(ctx context.Context, dir, mode string) error {
 		}
 		if time.Now().After(deadline) {
 			if mode == runnerstate.RestartDrain {
-				return fmt.Errorf("the runner (pid %d) still holds running jobs after %s; no restart was forced; rerun with --now to cut them",
-					rec.PID, wait)
+				return drainGiveUp(fmt.Errorf("the runner (pid %d) still holds running jobs after %s; no restart was forced; rerun with --now to cut them",
+					rec.PID, wait))
 			}
 			return fmt.Errorf("the runner (pid %d) still runs %s after SIGTERM", rec.PID, 10*time.Second)
 		}
 		select {
 		case <-ctx.Done():
+			if mode == runnerstate.RestartDrain {
+				return drainGiveUp(ctx.Err())
+			}
 			return ctx.Err()
 		case <-time.After(startPoll):
 		}
+	}
+}
+
+// drainGiveUp wraps the error a drain's caller ends its wait on — its
+// ctx's cancellation or the hour — with what happens anyway: the
+// request stands, the runner finishes its running jobs and exits, and
+// `brigada start`, which waits out a pending request, starts the next
+// one. A `--now` caller gets the bare error, its semantics unchanged.
+func drainGiveUp(err error) error {
+	return fmt.Errorf("%w; the runner finishes its running jobs and exits, and `brigada start` starts the next one", err)
+}
+
+// WaitRunnerExit blocks until the runner observed before the wait has
+// exited, honouring ctx: it returns once no runner holds dir's lock, or
+// once a runner that is not one of stale — the pids the dir held when
+// the wait began — has taken over. It is the waiting half of a
+// `brigada start` that finds a restart request a previous starter left
+// pending when it gave up (Ctrl-C, its hour): the old runner still
+// honours the request — it takes no new job, finishes its running jobs
+// and exits — and the waiting start then launches the next one (§5.1).
+// Waiting for "no runner" instead would deadlock against a second
+// waiting starter, which can start the next runner first.
+func WaitRunnerExit(ctx context.Context, dir string, stale []int) error {
+	for {
+		rec, running, err := runnerstate.Running(dir)
+		if err != nil {
+			return err
+		}
+		if !running || !slices.Contains(stale, rec.PID) {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		time.Sleep(startPoll)
 	}
 }

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -16,18 +17,63 @@ func (e *env) setRole(role, text string) *RoleInstruction {
 	return mustSetRole(e.t, e, role, text)
 }
 
+// importRoleStep runs the import's role-file step (importRoleFileTx) for
+// the repo in the same kind of write transaction production uses, with
+// the canonical repo and the branch the import takes from ctx.
+func (e *env) importRoleStep(ctx context.Context, repoURL, role, text string) (*RoleInstruction, error) {
+	e.t.Helper()
+	canon, err := Canonicalize(repoURL)
+	if err != nil {
+		return nil, err
+	}
+	branch, err := createBranch(ctx, ErrInvalidSetting)
+	if err != nil {
+		return nil, err
+	}
+	var out *RoleInstruction
+	err = e.st.Update(ctx, func(tx *sql.Tx) error {
+		var err error
+		out, err = e.eng.importRoleFileTx(tx, repoURL, canon, branch, role, text)
+		return err
+	})
+	return out, err
+}
+
 // importRole imports one role file's text, as a project.yaml import of
 // the nested instructions map does.
 func (e *env) importRole(role, text string) (*RoleInstruction, error) {
 	e.t.Helper()
-	return e.eng.ImportRoleFile(e.ctx, envRepo, role, text)
+	return e.importRoleStep(e.ctx, envRepo, role, text)
+}
+
+// importSkillsStep runs the import's skills step (importSkillsTx) for the
+// repo in the same kind of write transaction production uses, on the
+// skills validated as the import validates them and with the branch the
+// import takes from ctx.
+func (e *env) importSkillsStep(ctx context.Context, repoURL string, skills []Skill) error {
+	e.t.Helper()
+	in, names, err := validateSkills(skills)
+	if err != nil {
+		return err
+	}
+	branch, err := createBranch(ctx, ErrInvalidSetting)
+	if err != nil {
+		return err
+	}
+	return e.st.Update(ctx, func(tx *sql.Tx) error {
+		_, _, err := e.eng.importSkillsTx(tx, repoURL, branch, in, names, nil)
+		return err
+	})
 }
 
 // importSkills imports the project's skills, failing the test on a
-// refusal.
+// refusal, and lists what the store holds, as Skills reads it.
 func (e *env) importSkills(skills ...Skill) []Skill {
 	e.t.Helper()
-	got, err := e.eng.ImportSkills(e.ctx, envRepo, skills)
+	if err := e.importSkillsStep(e.ctx, envRepo, skills); err != nil {
+		e.t.Fatalf("import skills: %v", err)
+	}
+	got, err := e.eng.Skills(e.ctx, envRepo)
 	if err != nil {
 		e.t.Fatalf("import skills: %v", err)
 	}
@@ -68,12 +114,14 @@ func skillNames(s []TaskSkill) []string {
 	return out
 }
 
-// TestImportSkillsBoundAndReplace: an import stores each skill's text,
-// description, audience, digest and tree digest; a skill over 4096 bytes,
-// not UTF-8, with a NUL, a bad name, a wrong digest or a name given twice
-// refuses the import whole, naming the skill (and the size and limit for
-// the bound), and the previous skills stay; a re-import replaces the set.
-func TestImportSkillsBoundAndReplace(t *testing.T) {
+// TestImportSkillsTxBoundAndReplace: an import's skills step stores each
+// skill's text, description, audience, digest and tree digest; a skill
+// over 4096 bytes, not UTF-8, with a NUL, a bad name, a wrong digest or
+// a name given twice refuses the import whole — ImportProject validates
+// the skills before its transaction — naming the skill (and the size and
+// limit for the bound), and the previous skills stay; a re-import
+// replaces the set.
+func TestImportSkillsTxBoundAndReplace(t *testing.T) {
 	e := newEnv(t)
 	atLimit := strings.Repeat("a", MaxSkillBytes)
 	got := e.importSkills(
@@ -103,7 +151,7 @@ func TestImportSkillsBoundAndReplace(t *testing.T) {
 		"twice":          {[]Skill{{Name: "x", Text: "x"}, {Name: "x", Text: "y"}}, []string{"x", "twice"}},
 		"empty":          {[]Skill{{Name: "x"}}, []string{"x", "no text"}},
 	} {
-		_, err := e.eng.ImportSkills(e.ctx, envRepo, tc.skills)
+		_, err := e.eng.ImportProject(e.ctx, envRepo, cfgFile(""), nil, nil, &tc.skills, true)
 		if !errors.Is(err, ErrInvalidSetting) {
 			t.Errorf("%s: err = %v, want ErrInvalidSetting", name, err)
 			continue

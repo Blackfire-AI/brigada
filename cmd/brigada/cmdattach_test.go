@@ -48,7 +48,13 @@ type attachEnv struct {
 // store handle the test reads and seeds through.
 func newAttachEnv(t *testing.T, repo, harness, model string) *attachEnv {
 	t.Helper()
-	state := testsupport.ShortStateDir(t)
+	return newAttachEnvIn(t, testsupport.ShortStateDir(t), repo, harness, model)
+}
+
+// newAttachEnvIn is newAttachEnv on the state directory the test chose,
+// so a relative path can name it from the test's working directory.
+func newAttachEnvIn(t *testing.T, state, repo, harness, model string) *attachEnv {
+	t.Helper()
 	seedMigratedStore(t, lifecycle.PathsOf(state).Store)
 	st, err := store.Open(context.Background(), lifecycle.PathsOf(state).Store)
 	if err != nil {
@@ -215,7 +221,7 @@ mv env.tmp env.txt
 mv prompt.tmp prompt.txt
 ` + testsupport.AwaitRelease + `
 `
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(script, []byte(body)); err != nil {
 		t.Fatalf("write the attach script: %v", err)
 	}
 	return script
@@ -253,10 +259,22 @@ func cloneRemote(t *testing.T, remote string) {
 // returns its buffers and exit-code channel, readable while it runs.
 func (e *attachEnv) runAttachCmd(t *testing.T, args ...string) (*syncBuffer, *syncBuffer, chan int) {
 	t.Helper()
+	return e.runAttachCmdOn(t, e.stateDir, args...)
+}
+
+// runAttachCmdOn is runAttachCmd with the --state-dir value the test
+// chooses; "" leaves the flag out, for a config file's state_dir.
+func (e *attachEnv) runAttachCmdOn(t *testing.T, stateDir string, args ...string) (*syncBuffer, *syncBuffer, chan int) {
+	t.Helper()
 	out, errOut := &syncBuffer{}, &syncBuffer{}
-	args = append([]string{"attach", "--state-dir", e.stateDir, "--no-start"}, args...)
+	full := []string{"attach"}
+	if stateDir != "" {
+		full = append(full, "--state-dir", stateDir)
+	}
+	full = append(full, "--no-start")
+	full = append(full, args...)
 	done := make(chan int, 1)
-	go func() { done <- run(context.Background(), args, out, errOut) }()
+	go func() { done <- run(context.Background(), full, out, errOut) }()
 	return out, errOut, done
 }
 
@@ -421,46 +439,81 @@ var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-
 
 // TestAttachReleasesWhateverTheExit is the detach rule's other half
 // (§4.2 item 1): a harness that dies badly is still a detach — the hold
-// is released with the new session id whatever the exit status was,
-// and the client answers with the harness's own exit code.
+// is released whatever the exit status was, and the client answers with
+// the harness's own exit code. The new session id is written back when a
+// call with the hold's token showed that the foreman's model worked;
+// without one, a chat that failed at once leaves the session as it was.
 func TestAttachReleasesWhateverTheExit(t *testing.T) {
-	remote := testsupport.NewGitRemote(t)
-	cloneRemote(t, remote)
-	markerDir(t)
-	e := newAttachEnv(t, remote, "fake", "fake-1")
-	script := filepath.Join(t.TempDir(), "attach-fails.sh")
-	body := "#!/bin/sh\nenv > env.tmp\nmv env.tmp env.txt\nexit 7\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatalf("write the attach script: %v", err)
-	}
-	offerFakeAdapter(t, script)
+	for _, tc := range []struct {
+		name string
+		used bool
+	}{{"with the sign", true}, {"without the sign", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote := testsupport.NewGitRemote(t)
+			cloneRemote(t, remote)
+			markerDir(t)
+			e := newAttachEnv(t, remote, "fake", "fake-1")
+			key := fmt.Sprintf("foreman:%d", e.project)
+			if err := e.st.Update(context.Background(), func(tx *sql.Tx) error {
+				_, err := tx.Exec("INSERT INTO sessions (key, harness_session_id, state, created_at) VALUES (?, 'before', 'active', ?)",
+					key, time.Now().UTC().Format(engine.TimeLayout))
+				return err
+			}); err != nil {
+				t.Fatalf("seed the session: %v", err)
+			}
+			script := filepath.Join(t.TempDir(), "attach-fails.sh")
+			body := "#!/bin/sh\nenv > env.tmp\nmv env.tmp env.txt\n" + testsupport.AwaitRelease + "\nexit 7\n"
+			if err := testsupport.WriteExecutable(script, []byte(body)); err != nil {
+				t.Fatalf("write the attach script: %v", err)
+			}
+			offerFakeAdapter(t, script)
 
-	_, _, done := e.runAttachCmd(t)
-	select {
-	case code := <-done:
-		if code != 7 {
-			t.Errorf("attach exit = %d, want the harness's 7", code)
-		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("the attached session did not end")
-	}
-	// The session ended on its generated id all the same: written back,
-	// the hold released, the config gone.
-	env := e.scratchFile(t, "env.txt")
-	var newID string
-	for _, kv := range strings.Split(env, "\n") {
-		if v, ok := strings.CutPrefix(kv, "BRIGADA_FAKE_SESSION="); ok {
-			newID = v
-		}
-	}
-	if !uuidRe.MatchString(newID) {
-		t.Fatalf("the new session id = %q, want a UUID the client generated", newID)
-	}
-	if written := e.queryRow1(t, "SELECT COALESCE(harness_session_id, '') FROM sessions WHERE key = ?", fmt.Sprintf("foreman:%d", e.project)); written != newID {
-		t.Errorf("the key's session id = %q, want the generated %q written back", written, newID)
-	}
-	if state := e.latestHoldState(t); state != "released" {
-		t.Errorf("the hold's state = %q, want released", state)
+			_, errOut, done := e.runAttachCmd(t)
+			var newID, config string
+			for _, kv := range strings.Split(e.scratchFile(t, "env.txt"), "\n") {
+				if v, ok := strings.CutPrefix(kv, "BRIGADA_FAKE_SESSION="); ok {
+					newID = v
+				}
+				if v, ok := strings.CutPrefix(kv, "BRIGADA_FAKE_MCP_CONFIG="); ok {
+					config = v
+				}
+			}
+			if !uuidRe.MatchString(newID) {
+				t.Fatalf("the new session id = %q, want a UUID the client generated", newID)
+			}
+			if tc.used {
+				data, err := os.ReadFile(config)
+				if err != nil {
+					t.Fatalf("read the MCP config: %v", err)
+				}
+				token := regexp.MustCompile(`[0-9a-f]{64}`).FindString(string(data))
+				if _, err := api.NewClient(e.socket, token).Status(context.Background()); err != nil {
+					t.Fatalf("call with the hold's token: %v", err)
+				}
+			}
+			releaseMarker(t)
+			select {
+			case code := <-done:
+				if code != 7 {
+					t.Errorf("attach exit = %d, want the harness's 7", code)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("the attached session did not end")
+			}
+			want := "before"
+			if tc.used {
+				want = newID
+			}
+			if written := e.queryRow1(t, "SELECT harness_session_id FROM sessions WHERE key = ?", key); written != want {
+				t.Errorf("the key's session id = %q, want %q", written, want)
+			}
+			if kept := strings.Contains(errOut.String(), "its session stays as it was"); kept == tc.used {
+				t.Errorf("stderr = %q, want the kept session said only without the sign", errOut.String())
+			}
+			if state := e.latestHoldState(t); state != "released" {
+				t.Errorf("the hold's state = %q, want released", state)
+			}
+		})
 	}
 }
 
@@ -491,7 +544,7 @@ env > env.tmp
 mv env.tmp env.txt
 ` + testsupport.AwaitRelease + `
 `
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(script, []byte(body)); err != nil {
 		t.Fatalf("write the attach script: %v", err)
 	}
 	offerFakeAdapter(t, script)
@@ -846,7 +899,7 @@ func TestStatusLineCommandAbsolutePaths(t *testing.T) {
 func runClaudeAttach(t *testing.T, e *attachEnv, args ...string) []string {
 	t.Helper()
 	script := filepath.Join(t.TempDir(), "claude")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\0' \"$@\" > argv.txt\npwd > where.txt\n"), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(script, []byte("#!/bin/sh\nprintf '%s\\0' \"$@\" > argv.txt\npwd > where.txt\n")); err != nil {
 		t.Fatal(err)
 	}
 	orig := adapterForAttach
@@ -915,7 +968,7 @@ func TestAttachQwenCodeWritesBackTheMintedID(t *testing.T) {
 	cloneRemote(t, remote)
 	e := newAttachEnv(t, remote, "qwen-code", "qwen3.8-max")
 	script := filepath.Join(t.TempDir(), "qwen")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\0' \"$@\" > argv.txt\n"), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(script, []byte("#!/bin/sh\nprintf '%s\\0' \"$@\" > argv.txt\n")); err != nil {
 		t.Fatal(err)
 	}
 	orig := adapterForAttach
@@ -1004,7 +1057,7 @@ if [ -n "$BRIGADA_FAKE_RESUME" ]; then
 fi
 printf '%s' "$BRIGADA_FAKE_SESSION" > fresh.txt
 `
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+	if err := testsupport.WriteExecutable(script, []byte(body)); err != nil {
 		t.Fatal(err)
 	}
 	offerFakeAdapter(t, script)

@@ -13,7 +13,7 @@ import (
 // and the head it pushed.
 func headResult(branch, summary, head string) Completion {
 	return Completion{
-		Result:      `{"status":"done","summary":"` + summary + `","branch":"` + branch + `","head":"` + head + `"}`,
+		Result:      `{"status":"done","summary":"` + summary + `","branch":"` + branch + `","head":"` + head + `","commit_message":"feat: add the thing"}`,
 		CheckResult: passCheck,
 	}
 }
@@ -239,7 +239,7 @@ func TestReReviewIsFreshAfterARestart(t *testing.T) {
 	f := changesRound(t, nil)
 	e := f.e
 	err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
-		_, err := e.eng.queueTaskRestartTx(tx, e.project, e.task, "start over", 0, false, time.Time{}, e.clock.Now())
+		_, err := e.eng.queueTaskRestartTx(tx, e.project, e.task, "start over", "foreman", 0, nil, false, time.Time{}, e.clock.Now())
 		return err
 	})
 	if err != nil {

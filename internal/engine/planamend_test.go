@@ -3,7 +3,12 @@ package engine
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
+	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -395,7 +400,7 @@ func TestAmendHoldsTrippingAddedTask(t *testing.T) {
 		t.Fatalf("amendment = %+v, want active with one held task", am)
 	}
 	held := am.Held[0]
-	if held.Name != "touch" || !strings.Contains(held.Reason, "touches go.mod") {
+	if held.Name != "touch" || !strings.Contains(held.Reason, "protected paths: go.mod") {
 		t.Errorf("held = %+v, want the touch task with the protected-path reason", held)
 	}
 	if got := e.taskState(held.TaskID); got != taskNeedsForeman {
@@ -412,7 +417,7 @@ func TestAmendHoldsTrippingAddedTask(t *testing.T) {
 	if got := e.str("SELECT state FROM plans WHERE id = ?", res.PlanID); got != "active" {
 		t.Errorf("plan state = %q, want active", got)
 	}
-	if p, ok := e.eventPayloadOf(evTaskPlanHeld); !ok || !strings.Contains(p.Reason, "touches go.mod") {
+	if p, ok := e.eventPayloadOf(evTaskPlanHeld); !ok || !strings.Contains(p.Reason, "protected paths: go.mod") {
 		t.Errorf("task_plan_held event = %+v, want the rule named", p)
 	}
 
@@ -425,7 +430,7 @@ func TestAmendHoldsTrippingAddedTask(t *testing.T) {
 	for _, it := range st.NeedsYou {
 		if it.Kind == "task" && it.ID == held.TaskID {
 			found = true
-			if it.State != taskNeedsForeman || !strings.Contains(it.Reason, "touches go.mod") {
+			if it.State != taskNeedsForeman || !strings.Contains(it.Reason, "protected paths: go.mod") {
 				t.Errorf("needs-you entry = %+v, want needs_foreman naming the rule", it)
 			}
 		}
@@ -438,12 +443,12 @@ func TestAmendHoldsTrippingAddedTask(t *testing.T) {
 	e2 := newEnv(t)
 	e2.setSettings(`{"approval_classes": ["implement"]}`)
 	res2 := e2.createPlan([]PlanTask{{Name: "a", Spec: "a", Class: "implement"}})
-	am2 := e2.amend(res2.PlanID, PlanAmendment{Add: []PlanTask{{Name: "deploy", Spec: "deploy it", Class: "deploy"}}})
-	if am2.State != "active" || len(am2.Held) != 1 || !strings.Contains(am2.Held[0].Reason, "class deploy outside") {
-		t.Fatalf("amendment = %+v, want active with the deploy task held for its class", am2)
+	am2 := e2.amend(res2.PlanID, PlanAmendment{Add: []PlanTask{{Name: "deploy", Spec: "deploy it", Class: "answer"}}})
+	if am2.State != "active" || len(am2.Held) != 1 || !strings.Contains(am2.Held[0].Reason, "class answer outside") {
+		t.Fatalf("amendment = %+v, want active with the answer task held for its class", am2)
 	}
 	if got := e2.taskState(am2.Held[0].TaskID); got != taskNeedsForeman {
-		t.Errorf("deploy task state = %q, want needs_foreman", got)
+		t.Errorf("answer task state = %q, want needs_foreman", got)
 	}
 }
 
@@ -887,5 +892,658 @@ func TestDoneReportUnknownUsageStaysUnknown(t *testing.T) {
 	}
 	if strings.Contains(p.Reason, "$0") || strings.Contains(p.Reason, "0s wall") {
 		t.Errorf("plan_done report = %q, want unknown dollars and wall time left out, never zero", p.Reason)
+	}
+}
+
+// TestAmendLegacyActivePlanBaselinesBeforeGrowth (§6.3): the first
+// plan_amend of an active plan that has no approved-shape baseline — of
+// any kind, a note-only one too — stores the shape the plan had before
+// the amendment, and no later amendment rewrites it. With the plan review
+// on, the verdict on that amendment does not either. The three estimate
+// highs are left out when no cohort stands behind the plan's classes, and
+// stored when a cohort of five stands behind each of them.
+func TestAmendLegacyActivePlanBaselinesBeforeGrowth(t *testing.T) {
+	const want = `{"tasks":2,"verification_runs":1}`
+	// With a ladder cohort of five behind the implement and the review
+	// class at the standard tier, each task's p85 is 500 tokens, 1.25
+	// dollars and 300 wall seconds.
+	const known = `{"tasks":2,"verification_runs":1,"est_tokens_high":1000,"est_usd_high":2.5,"est_wall_seconds_high":600}`
+	withHistory := func(e *env) {
+		e.t.Helper()
+		f := newCohortFixture(e)
+		f.cohort(classImplement, "standard", 5, theLadder)
+		f.cohort(classReview, "standard", 5, theLadder)
+	}
+	legacy := func(e *env) int64 {
+		e.t.Helper()
+		res := e.createPlan([]PlanTask{{Name: "a", Spec: "a", Class: classReview}})
+		e.exec(`INSERT INTO tasks (plan_id, name, title, spec, class, state, base_ref, created_at, updated_at)
+			VALUES (?, 'b', 'b', 'b', 'implement', 'pending', 'main', ?, ?)`, res.PlanID, seedTS, seedTS)
+		e.exec("UPDATE plans SET approved_shape_json = NULL WHERE id = ?", res.PlanID)
+		return res.PlanID
+	}
+	add := PlanAmendment{Add: []PlanTask{{Name: "c", Spec: "c", Class: classReview}}}
+
+	t.Run("an added task", func(t *testing.T) {
+		e := newEnv(t)
+		plan := legacy(e)
+		e.amend(plan, add)
+		e.wantBaseline(plan, "after the first amendment", want)
+		if got := e.int("SELECT COUNT(*) FROM tasks WHERE plan_id = ?", plan); got != 3 {
+			t.Errorf("tasks = %d, want the added one too", got)
+		}
+		e.amend(plan, PlanAmendment{Add: []PlanTask{{Name: "d", Spec: "d"}}})
+		e.wantBaseline(plan, "after a second amendment", want)
+	})
+
+	t.Run("an added task, the estimates known", func(t *testing.T) {
+		e := newEnv(t)
+		withHistory(e)
+		plan := legacy(e)
+		e.amend(plan, add)
+		e.wantBaseline(plan, "after the first amendment", known)
+		e.amend(plan, PlanAmendment{Add: []PlanTask{{Name: "d", Spec: "d"}}})
+		e.wantBaseline(plan, "after a second amendment", known)
+	})
+
+	t.Run("a note only", func(t *testing.T) {
+		e := newEnv(t)
+		plan := legacy(e)
+		note := PlanAmendment{Note: []PlanNote{{Task: "b", Note: "look twice"}}}
+		e.amend(plan, note)
+		e.wantBaseline(plan, "after the note", want)
+		e.amend(plan, add)
+		e.amend(plan, note)
+		e.wantBaseline(plan, "after a later addition and note", want)
+	})
+
+	t.Run("a note only, the estimates known", func(t *testing.T) {
+		e := newEnv(t)
+		withHistory(e)
+		plan := legacy(e)
+		e.amend(plan, PlanAmendment{Note: []PlanNote{{Task: "b", Note: "look twice"}}})
+		e.wantBaseline(plan, "after the note", known)
+	})
+
+	t.Run("a refused amendment stores nothing", func(t *testing.T) {
+		e := newEnv(t)
+		plan := legacy(e)
+		if _, err := e.eng.AmendPlan(e.ctx, e.project, plan, PlanAmendment{Cancel: cancels("ghost")}); err == nil {
+			t.Fatal("an amendment naming an unknown task was accepted")
+		}
+		e.wantBaseline(plan, "after a refused amendment", "")
+	})
+
+	t.Run("under the plan review", func(t *testing.T) {
+		e := newPlanReviewEnv(t)
+		e.offerForeman(e.runner1)
+		e.offerReviewer()
+		plan := legacy(e)
+		// Only the amendment's review is left to lease.
+		e.exec("UPDATE jobs SET status = 'cancelled' WHERE kind = 'work'")
+		if am := e.amend(plan, add); am.State != planReviewing {
+			t.Fatalf("amended plan = %s, want %s", am.State, planReviewing)
+		}
+		e.wantBaseline(plan, "under review", want)
+		e.reviewVerdict(e.lease(e.runner2, nil, nil), verdictApprove, theFindings)
+		if got := e.str("SELECT state FROM plans WHERE id = ?", plan); got != "active" {
+			t.Fatalf("plan state = %q, want active", got)
+		}
+		e.wantBaseline(plan, "after the verdict", want)
+	})
+}
+
+// namedAnswers is one answer-class task per name, its spec its name.
+func namedAnswers(names ...string) []PlanTask {
+	out := make([]PlanTask, len(names))
+	for i, n := range names {
+		out[i] = PlanTask{Name: n, Spec: n, Class: classAnswer}
+	}
+	return out
+}
+
+// growthPlan is an active plan of n answer tasks, t1 to tn and all ready,
+// under amendment_growth_max_pct pct: its baseline is n tasks and no
+// verification run, which it also returns.
+func growthPlan(e *env, pct, n int) (CreatePlanResult, string) {
+	e.t.Helper()
+	e.setSettings(fmt.Sprintf(`{"amendment_growth_max_pct": %d}`, pct))
+	names := make([]string, n)
+	for i := range names {
+		names[i] = fmt.Sprintf("t%d", i+1)
+	}
+	res := e.createPlan(namedAnswers(names...))
+	baseline := fmt.Sprintf(`{"tasks":%d,"verification_runs":0}`, n)
+	e.wantBaseline(res.PlanID, "at creation", baseline)
+	return res, baseline
+}
+
+// heldKindsOf reads what the latest settling event of a task persisted:
+// the hold kinds, and whether a plan rule holds it.
+func (e *env) heldKindsOf(task int64) ([]string, bool) {
+	e.t.Helper()
+	var kinds []string
+	var held bool
+	if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+		var err error
+		kinds, held, err = ruleHeldKindsTx(tx, task)
+		return err
+	}); err != nil {
+		e.t.Fatalf("read the hold kinds of task %d: %v", task, err)
+	}
+	return kinds, held
+}
+
+// TestGrowthLimitFloorsInIntegers (§6.3): the limit is base + (base*pct)/100
+// in integer arithmetic — base 1 at 50 gives 1, base 4 at 50 gives 6 and
+// base 0 gives 0.
+func TestGrowthLimitFloorsInIntegers(t *testing.T) {
+	for _, c := range []struct {
+		base int64
+		pct  int
+		want int64
+	}{
+		{0, 50, 0}, {1, 50, 1}, {4, 50, 6}, {5, 50, 7}, {2, 50, 3}, {5, 19, 5}, {5, 20, 6},
+		{100, 33, 133}, {101, 33, 134}, {841, 19, 1000}, {1000, 50, 1500}, {1_000_000_000, 100, 2_000_000_000},
+	} {
+		if got := growthLimit(c.base, c.pct); got != c.want {
+			t.Errorf("growthLimit(%d, %d) = %d, want %d", c.base, c.pct, got, c.want)
+		}
+	}
+}
+
+// TestGrowthHoldReasonBoundAndPrefixes (§6.3): a growth reason opens with
+// growthHoldPrefix, exactly the setting's key and one space, which is
+// neither maxTasksHoldReason's opening nor budgetHoldPrefix; it spells each
+// exceeded dimension `word current/limit` in the rule's order, joined by
+// one space; and its longest form over signed 64-bit values, all three
+// dimensions exceeded, is exactly 160 bytes, never truncated while built.
+func TestGrowthHoldReasonBoundAndPrefixes(t *testing.T) {
+	if growthHoldPrefix != "amendment_growth_max_pct " {
+		t.Fatalf("growthHoldPrefix = %q, want the setting's key and one trailing space", growthHoldPrefix)
+	}
+	// The design's example: every dimension over the limit its base gives
+	// it at 19 percent — 5, 3 and 841 + (841*19)/100 = 1000.
+	ask, reason, ok := growthHoldEval(
+		&approvedShape{Tasks: 5, VerificationRuns: 3, EstTokensHigh: int64Ptr(841)},
+		PlanShape{Tasks: 6, VerificationRuns: 4, EstTokensHigh: int64Ptr(1200)}, 1, 19)
+	const example = "amendment_growth_max_pct task 6/5 run 4/3 tokens 1200/1000"
+	if !ok || ask != (holdAsk{kind: holdAmendGrowth}) || reason != example {
+		t.Fatalf("growthHoldEval = %+v %q %v, want the growth kind and %q", ask, reason, ok, example)
+	}
+
+	// The three openings are apart: a growth reason starts with neither
+	// existing one, and neither existing reason starts with the growth's.
+	count := maxTasksHoldReason(6, 5)
+	budget := budgetHoldReason(&planBudget{usd: 5}, 0, 5.5)
+	// The longest form: the widest signed 64-bit values, all three
+	// dimensions exceeded, are exactly 160 bytes — the needs-you line's
+	// whole render bound — and nothing is cut while building.
+	widest := func(word string) growthDim { return growthDim{word, math.MaxInt64, math.MaxInt64 - 1} }
+	longest := growthHoldReason(widest("task"), widest("run"), widest("tokens"))
+	if want := "amendment_growth_max_pct task 9223372036854775807/9223372036854775806" +
+		" run 9223372036854775807/9223372036854775806 tokens 9223372036854775807/9223372036854775806"; longest != want {
+		t.Errorf("longest reason = %q, want %q", longest, want)
+	}
+	if len(longest) != 160 {
+		t.Errorf("longest reason = %d bytes, want exactly 160, the needs-you line's render bound (%d)", len(longest), needsYouReasonLimit)
+	}
+	countOpening := regexp.MustCompile(`^\d+ tasks, over the limit of \d+`)
+	for name, r := range map[string]string{"the example": reason, "the longest form": longest} {
+		if !strings.HasPrefix(r, growthHoldPrefix) || strings.HasPrefix(r, budgetHoldPrefix) || countOpening.MatchString(r) {
+			t.Errorf("%s = %q: want the growth opening alone, neither the count's nor the budget's", name, r)
+		}
+	}
+	if strings.HasPrefix(count, growthHoldPrefix) || strings.HasPrefix(budget, growthHoldPrefix) {
+		t.Error("an existing reason starts with the growth prefix")
+	}
+	// The rule truncates nothing either: a token baseline of 9e18 at one
+	// percent allows 9.09e18, and 9.1e18 is over it.
+	const base, over, limit = 9_000_000_000_000_000_000, 9_100_000_000_000_000_000, 9_090_000_000_000_000_000
+	if ask, reason, ok = growthHoldEval(&approvedShape{EstTokensHigh: int64Ptr(base)},
+		PlanShape{EstTokensHigh: int64Ptr(over)}, 1, 1); !ok || ask != (holdAsk{kind: holdAmendGrowth}) {
+		t.Fatalf("growthHoldEval over the widest tokens = %+v %q %v, want the growth kind", ask, reason, ok)
+	}
+	if want := fmt.Sprintf("amendment_growth_max_pct tokens %d/%d", over, limit); reason != want {
+		t.Errorf("reason over the widest tokens = %q, want %q", reason, want)
+	}
+}
+
+// TestGrowthHoldEvalDimensions (§6.3 "The growth rule"): each dimension
+// is compared with the limit its own baseline value allows and names
+// itself only when over it, in the order tasks, verification_runs and
+// est_tokens_high; the tokens are a dimension only for an amendment that
+// adds a task and over two known estimates; and without a baseline or with
+// the setting off nothing is held.
+func TestGrowthHoldEvalDimensions(t *testing.T) {
+	known := approvedShape{Tasks: 5, VerificationRuns: 3, EstTokensHigh: int64Ptr(1000)}
+	unknown := approvedShape{Tasks: 5, VerificationRuns: 3}
+	within := PlanShape{Tasks: 7, VerificationRuns: 4, EstTokensHigh: int64Ptr(1500)}
+	for _, c := range []struct {
+		name    string
+		base    *approvedShape
+		current PlanShape
+		added   int
+		pct     int
+		want    string // the reason; "" when nothing is held
+	}{
+		{"within every limit", &known, within, 1, 50, ""},
+		{"at the limit is within it", &known, within, 1, 50, ""},
+		{"the tasks alone", &known, PlanShape{Tasks: 8, VerificationRuns: 4, EstTokensHigh: int64Ptr(1500)}, 1, 50,
+			"amendment_growth_max_pct task 8/7"},
+		{"the runs alone", &known, PlanShape{Tasks: 7, VerificationRuns: 5, EstTokensHigh: int64Ptr(1500)}, 1, 50,
+			"amendment_growth_max_pct run 5/4"},
+		{"the tokens alone", &known, PlanShape{Tasks: 7, VerificationRuns: 4, EstTokensHigh: int64Ptr(1501)}, 1, 50,
+			"amendment_growth_max_pct tokens 1501/1500"},
+		{"every dimension, in order", &known, PlanShape{Tasks: 8, VerificationRuns: 5, EstTokensHigh: int64Ptr(1501)}, 1, 50,
+			"amendment_growth_max_pct task 8/7 run 5/4 tokens 1501/1500"},
+		{"no addition leaves the tokens unevaluated", &known, PlanShape{Tasks: 7, VerificationRuns: 4, EstTokensHigh: int64Ptr(9999)}, 0, 50, ""},
+		{"an unknown baseline estimate is never zero", &unknown, PlanShape{Tasks: 7, VerificationRuns: 4, EstTokensHigh: int64Ptr(9999)}, 1, 50, ""},
+		{"an unknown current estimate is never zero", &known, PlanShape{Tasks: 7, VerificationRuns: 4}, 1, 50, ""},
+		{"a smaller allowance tightens every limit", &known, within, 1, 19, "amendment_growth_max_pct task 7/5 run 4/3 tokens 1500/1190"},
+		{"the setting off", &known, PlanShape{Tasks: 99}, 1, 0, ""},
+		{"a negative setting", &known, PlanShape{Tasks: 99}, 1, -5, ""},
+		{"no baseline", nil, PlanShape{Tasks: 99}, 1, 50, ""},
+	} {
+		ask, reason, ok := growthHoldEval(c.base, c.current, c.added, c.pct)
+		if c.want == "" {
+			if ok || ask != (holdAsk{}) || reason != "" {
+				t.Errorf("%s: growthHoldEval = %+v %q %v, want nothing held", c.name, ask, reason, ok)
+			}
+			continue
+		}
+		if !ok || ask != (holdAsk{kind: holdAmendGrowth}) || reason != c.want {
+			t.Errorf("%s: growthHoldEval = %+v %q %v, want the growth kind and %q", c.name, ask, reason, ok, c.want)
+		}
+	}
+}
+
+// TestAmendGrowthHoldHoldsAddedTasks (§6.3): on the unreviewed path an
+// amendment that grows an active plan past its baseline's allowance holds
+// the tasks it adds, alone — parked at needs_foreman with the reason naming
+// the dimension, the plan active and its other tasks running — and its
+// event records the growth kind; the baseline stands until the owner's
+// approve, which releases the hold and re-baselines the plan.
+func TestAmendGrowthHoldHoldsAddedTasks(t *testing.T) {
+	e := newEnv(t)
+	res, baseline := growthPlan(e, 50, 5) // the allowance is 5 + 2: limit 7
+	plan := res.PlanID
+	running := append([]CreatedTask{}, res.Tasks...)
+
+	// Within the allowance the additions start like any other.
+	am := e.amend(plan, PlanAmendment{Add: namedAnswers("t6", "t7")})
+	if am.State != "active" || len(am.Held) != 0 {
+		t.Fatalf("amendment within the allowance = %+v, want active with nothing held", am)
+	}
+	running = append(running, am.Added...)
+
+	// The eighth task is over it: held alone.
+	am = e.amend(plan, PlanAmendment{Add: namedAnswers("t8")})
+	if am.State != "active" || len(am.Held) != 1 {
+		t.Fatalf("amendment over the allowance = %+v, want active with the added task held alone", am)
+	}
+	held := am.Held[0]
+	if held.Name != "t8" || held.Reason != "amendment_growth_max_pct task 8/7" {
+		t.Errorf("held = %+v, want t8 with the growth reason naming the task dimension", held)
+	}
+	if got := e.taskState(held.TaskID); got != taskNeedsForeman || e.queuedWork(held.TaskID) != 0 {
+		t.Errorf("t8 = %s with %d queued jobs, want needs_foreman with none", got, e.queuedWork(held.TaskID))
+	}
+	if got := e.str("SELECT state FROM plans WHERE id = ?", plan); got != "active" {
+		t.Errorf("plan = %s, want active", got)
+	}
+	// The plan's other tasks run on: each ready with its work job.
+	for _, c := range running {
+		if got := e.taskState(c.TaskID); got != taskReady || e.queuedWork(c.TaskID) != 1 {
+			t.Errorf("task %s = %s with %d queued jobs, want ready with its work job", c.Name, got, e.queuedWork(c.TaskID))
+		}
+	}
+	// The hold is the growth kind alone, no foreman tool passes it, and
+	// nothing rewrote the baseline.
+	if kinds, ok := e.heldKindsOf(held.TaskID); !ok || !slices.Equal(kinds, []string{holdAmendGrowth}) {
+		t.Errorf("hold kinds = %v (held %v), want [%s]", kinds, ok, holdAmendGrowth)
+	}
+	if _, err := e.eng.RestartTask(e.ctx, e.project, held.TaskID, "the user agreed"); !errors.Is(err, ErrTaskRuleHeld) {
+		t.Errorf("restart of the growth-held task: err = %v, want ErrTaskRuleHeld", err)
+	}
+	e.wantBaseline(plan, "while the growth hold stands", baseline)
+
+	// The owner's approve releases it into the ready wave and resets the
+	// baseline; the same shape holds nothing more.
+	dec, err := e.eng.ApprovePlan(e.ctx, e.project, plan)
+	if err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if dec.State != "active" || len(dec.Tasks) != 1 || dec.Tasks[0].TaskID != held.TaskID || dec.Tasks[0].JobID == 0 {
+		t.Errorf("decision = %+v, want t8 queued and the plan active", dec)
+	}
+	if got := e.taskState(held.TaskID); got != taskReady {
+		t.Errorf("released task = %s, want ready", got)
+	}
+	if _, ok := e.heldKindsOf(held.TaskID); ok {
+		t.Error("a released task still reads as held")
+	}
+	e.wantBaseline(plan, "after the release", `{"tasks":8,"verification_runs":0}`)
+	if am = e.amend(plan, PlanAmendment{Add: namedAnswers("t9")}); am.State != "active" || len(am.Held) != 0 {
+		t.Errorf("amendment under the new baseline = %+v, want nothing held", am)
+	}
+}
+
+// TestAmendGrowthHoldNamesEachDimension (§6.3): verification_runs and
+// est_tokens_high are dimensions beside the task count, each over the
+// limit its own baseline value allows, and a reason names the ones over.
+func TestAmendGrowthHoldNamesEachDimension(t *testing.T) {
+	t.Run("the verification runs", func(t *testing.T) {
+		e := newEnv(t)
+		e.setSettings(`{"amendment_growth_max_pct": 50}`)
+		res := e.createPlan(nTasks(2))
+		e.wantBaseline(res.PlanID, "at creation", `{"tasks":2,"verification_runs":0}`)
+		// The third task is within the task allowance, limit 3; planned
+		// as a verification run, it is over the limit of none.
+		am := e.amend(res.PlanID, PlanAmendment{Add: []PlanTask{{Name: "check", Spec: "check it", Class: classReview}}})
+		if am.State != "active" || len(am.Held) != 1 || am.Held[0].Reason != "amendment_growth_max_pct run 1/0" {
+			t.Fatalf("amendment = %+v, want the review task held for the run dimension alone", am)
+		}
+	})
+	t.Run("the tokens", func(t *testing.T) {
+		e := newEnv(t)
+		f := newCohortFixture(e)
+		f.cohort(classAnswer, "standard", 5, theLadder) // a p85 of 500 tokens a task
+		e.setSettings(`{"amendment_growth_max_pct": 50}`)
+		res := e.createPlan(namedAnswers("a", "b"))
+		e.wantBaseline(res.PlanID, "at creation", `{"tasks":2,"verification_runs":0,"est_tokens_high":1000,"est_usd_high":2.5,"est_wall_seconds_high":600}`)
+		// History raises the estimate: five later answer tasks at 2000
+		// tokens make the cohort's p85 2000.
+		f.cohort(classAnswer, "standard", 5, func(int) jobUsage { return jobUsage{in: int64Ptr(2000), wall: float64Ptr(60)} })
+		// The third task is within the task allowance; the plan's 6000
+		// tokens are over the 1500 the baseline's 1000 allows.
+		am := e.amend(res.PlanID, PlanAmendment{Add: namedAnswers("c")})
+		if am.State != "active" || len(am.Held) != 1 || am.Held[0].Reason != "amendment_growth_max_pct tokens 6000/1500" {
+			t.Fatalf("amendment = %+v, want the added task held for the tokens dimension alone", am)
+		}
+	})
+}
+
+// TestAmendGrowthHoldNeedsTheSettingAndABaseline (§6.3): the same growth
+// holds nothing with the setting off, unset or a stored 0, or with no
+// baseline — a plan that was never active is not judged for growth, and an
+// older active plan's first amendment is judged against the baseline it
+// stores first, never against zero.
+func TestAmendGrowthHoldNeedsTheSettingAndABaseline(t *testing.T) {
+	for _, settings := range []string{`{}`, `{"amendment_growth_max_pct": 0}`} {
+		e := newEnv(t)
+		e.setSettings(settings)
+		res := e.createPlan(namedAnswers("t1", "t2"))
+		e.wantBaseline(res.PlanID, "at creation", `{"tasks":2,"verification_runs":0}`)
+		am := e.amend(res.PlanID, PlanAmendment{Add: namedAnswers("t3", "t4")})
+		if am.State != "active" || len(am.Held) != 0 {
+			t.Fatalf("amendment with the setting off (%s) = %+v, want nothing held", settings, am)
+		}
+		// The same plan with the setting on holds its next addition: the
+		// baseline of 2 allows 3, and the fifth task is over it.
+		e.setSettings(`{"amendment_growth_max_pct": 50}`)
+		am = e.amend(res.PlanID, PlanAmendment{Add: namedAnswers("t5")})
+		if am.State != "active" || len(am.Held) != 1 || am.Held[0].Reason != "amendment_growth_max_pct task 5/3" {
+			t.Fatalf("amendment with the setting on = %+v, want t5 held for growth", am)
+		}
+	}
+
+	// A plan awaiting approval was never active: it has no baseline, its
+	// amendment is judged whole as at creation, and nothing is held.
+	e := newEnv(t)
+	e.setSettings(`{"gate_plan": "ask", "amendment_growth_max_pct": 50}`)
+	res := e.createPlan(namedAnswers("t1"))
+	e.wantBaseline(res.PlanID, "while awaiting", "")
+	am := e.amend(res.PlanID, PlanAmendment{Add: namedAnswers("t2", "t3")})
+	if am.State != planAwaitingApproval || len(am.Held) != 0 || e.countEvents(evTaskPlanHeld) != 0 {
+		t.Fatalf("amendment of an awaiting plan = %+v with %d holds, want still awaiting with none", am, e.countEvents(evTaskPlanHeld))
+	}
+	e.wantBaseline(res.PlanID, "after the amendment", "")
+
+	// An older active plan stores its pre-amendment baseline first, then
+	// is judged against it: the third task is within the allowance of 3.
+	e = newEnv(t)
+	e.setSettings(`{"amendment_growth_max_pct": 50}`)
+	res = e.createPlan(namedAnswers("t1", "t2"))
+	e.exec("UPDATE plans SET approved_shape_json = NULL WHERE id = ?", res.PlanID)
+	if am = e.amend(res.PlanID, PlanAmendment{Add: namedAnswers("t3")}); am.State != "active" || len(am.Held) != 0 {
+		t.Fatalf("the first amendment of an older plan = %+v, want nothing held against the stored baseline", am)
+	}
+	e.wantBaseline(res.PlanID, "after the first amendment", `{"tasks":2,"verification_runs":0}`)
+	am = e.amend(res.PlanID, PlanAmendment{Add: namedAnswers("t4")})
+	if am.State != "active" || len(am.Held) != 1 || am.Held[0].Reason != "amendment_growth_max_pct task 4/3" {
+		t.Fatalf("the next amendment = %+v, want t4 held for growth", am)
+	}
+}
+
+// TestAmendGrowthHoldNeverHoldsAmendmentsWithoutAdditions (§6.3): with a
+// plan over its allowance, an amendment that respecifies, notes, retiers or
+// cancels only holds nothing and leaves the baseline unchanged: only an
+// added task is holdable, and what an earlier amendment held stands.
+func TestAmendGrowthHoldNeverHoldsAmendmentsWithoutAdditions(t *testing.T) {
+	e := newEnv(t)
+	res, baseline := growthPlan(e, 50, 5) // limit 7
+	plan := res.PlanID
+	// p and q wait on t1; the eighth task is held, the plan over its
+	// allowance.
+	first := e.amend(plan, PlanAmendment{Add: []PlanTask{
+		{Name: "p", Spec: "p", Class: classAnswer, Deps: []string{"t1"}},
+		{Name: "q", Spec: "q", Class: classAnswer, Deps: []string{"t1"}},
+	}})
+	second := e.amend(plan, PlanAmendment{Add: namedAnswers("r")})
+	if len(second.Held) != 1 {
+		t.Fatalf("amendment = %+v, want r held for growth", second)
+	}
+	r := second.Added[0].TaskID
+	holds := e.countEvents(evTaskPlanHeld)
+	for _, c := range []struct {
+		name string
+		am   PlanAmendment
+	}{
+		{"a respec only", PlanAmendment{Respec: []PlanRespec{{Task: "p", Spec: "p, carefully"}}}},
+		{"a note only", PlanAmendment{Note: []PlanNote{{Task: "q", Note: "look twice"}}}},
+		{"a retier only", PlanAmendment{Retier: []PlanRetier{{Task: "q", Tier: "heavy"}}}},
+		{"a cancel only", PlanAmendment{Cancel: cancels("q")}},
+	} {
+		am := e.amend(plan, c.am)
+		if am.State != "active" || len(am.Held) != 0 {
+			t.Errorf("%s: amendment = %+v, want active with nothing held", c.name, am)
+		}
+		if got := e.countEvents(evTaskPlanHeld); got != holds {
+			t.Errorf("%s: task_plan_held events = %d, want the %d that stood", c.name, got, holds)
+		}
+		e.wantBaseline(plan, "after "+c.name, baseline)
+	}
+	if got := e.taskState(r); got != taskNeedsForeman {
+		t.Errorf("r = %s after them, want still held", got)
+	}
+	if got := e.taskState(first.Added[0].TaskID); got != taskPending {
+		t.Errorf("p = %s, want pending after its respec", got)
+	}
+	if got := e.str("SELECT tier FROM tasks WHERE id = ?", first.Added[1].TaskID); got != "heavy" {
+		t.Errorf("q tier = %s, want heavy", got)
+	}
+}
+
+// TestAmendGrowthHoldTokensNeedAKnownEstimate (§6.3): a baseline stored
+// with a null est_tokens_high never exceeds on tokens, however large the
+// current estimate grows; estimator drift alone never holds, while an
+// addition over a known baseline estimate is held for the tokens alone.
+func TestAmendGrowthHoldTokensNeedAKnownEstimate(t *testing.T) {
+	big := func(int) jobUsage { return jobUsage{in: int64Ptr(2000), wall: float64Ptr(60)} }
+
+	// No history stood behind the plan at creation.
+	e := newEnv(t)
+	res, _ := growthPlan(e, 50, 2)
+	f := newCohortFixture(e)
+	f.cohort(classAnswer, "standard", 5, big)
+	// The third task is within the task allowance, and 6000 known tokens
+	// are no dimension against a baseline that never knew its estimate.
+	if am := e.amend(res.PlanID, PlanAmendment{Add: namedAnswers("t3")}); am.State != "active" || len(am.Held) != 0 {
+		t.Fatalf("amendment = %+v, want nothing held", am)
+	}
+	// The fourth is over the task allowance: the reason names the tasks
+	// alone, though the plan's 8000 tokens are known.
+	am := e.amend(res.PlanID, PlanAmendment{Add: namedAnswers("t4")})
+	if len(am.Held) != 1 || am.Held[0].Reason != "amendment_growth_max_pct task 4/3" {
+		t.Fatalf("amendment = %+v, want t4 held for the task dimension alone", am)
+	}
+
+	// A known baseline estimate, then history that raises it.
+	e = newEnv(t)
+	f = newCohortFixture(e)
+	f.cohort(classAnswer, "standard", 5, theLadder)
+	e.setSettings(`{"amendment_growth_max_pct": 50}`)
+	res = e.createPlan([]PlanTask{
+		{Name: "a", Spec: "a", Class: classAnswer},
+		{Name: "b", Spec: "b", Class: classAnswer, Deps: []string{"a"}},
+		{Name: "c", Spec: "c", Class: classAnswer},
+		{Name: "d", Spec: "d", Class: classAnswer},
+		{Name: "e", Spec: "e", Class: classAnswer},
+	})
+	const baseline = `{"tasks":5,"verification_runs":0,"est_tokens_high":2500,"est_usd_high":6.25,"est_wall_seconds_high":1500}`
+	e.wantBaseline(res.PlanID, "at creation", baseline)
+	f.cohort(classAnswer, "standard", 5, big) // the p85 is now 2000 a task: 10000 over the 3750 allowed
+	// Drift alone holds nothing: b is respecified and noted, and the plan
+	// stays as it was.
+	holds := e.countEvents(evTaskPlanHeld)
+	for _, am := range []PlanAmendment{
+		{Note: []PlanNote{{Task: "b", Note: "look twice"}}},
+		{Respec: []PlanRespec{{Task: "b", Spec: "b, carefully"}}},
+	} {
+		if got := e.amend(res.PlanID, am); got.State != "active" || len(got.Held) != 0 {
+			t.Fatalf("amendment %+v = %+v, want nothing held for drift alone", am, got)
+		}
+	}
+	if got := e.countEvents(evTaskPlanHeld); got != holds {
+		t.Errorf("task_plan_held events = %d, want the %d that stood", got, holds)
+	}
+	e.wantBaseline(res.PlanID, "after the drift", baseline)
+	// An addition is judged over the drifted estimate: the sixth task is
+	// within the task allowance, and the plan's 12000 tokens over theirs.
+	am = e.amend(res.PlanID, PlanAmendment{Add: namedAnswers("g")})
+	if len(am.Held) != 1 || am.Held[0].Reason != "amendment_growth_max_pct tokens 12000/3750" {
+		t.Fatalf("amendment = %+v, want the added task held for the tokens dimension alone", am)
+	}
+}
+
+// TestAmendGrowthHoldCancelShrinkingKeptSetNeverTrips (§6.3): an
+// amendment whose cancels keep the kept set at or under the allowance
+// holds nothing; only growth past the allowance does.
+func TestAmendGrowthHoldCancelShrinkingKeptSetNeverTrips(t *testing.T) {
+	e := newEnv(t)
+	res, _ := growthPlan(e, 50, 5) // limit 7
+	plan := res.PlanID
+	e.amend(plan, PlanAmendment{Add: namedAnswers("t6", "t7")})
+	// Two cancelled, two added: the kept set stays at the allowance.
+	am := e.amend(plan, PlanAmendment{Add: namedAnswers("t8", "t9"), Cancel: cancels("t1", "t2")})
+	if am.State != "active" || len(am.Held) != 0 {
+		t.Fatalf("amendment keeping the kept set = %+v, want nothing held", am)
+	}
+	// Three cancelled, two added: the kept set shrinks.
+	am = e.amend(plan, PlanAmendment{Add: namedAnswers("t10", "t11"), Cancel: cancels("t3", "t4", "t5")})
+	if am.State != "active" || len(am.Held) != 0 {
+		t.Fatalf("amendment shrinking the kept set = %+v, want nothing held", am)
+	}
+	for _, c := range am.Added {
+		if got := e.taskState(c.TaskID); got != taskReady || c.JobID == 0 {
+			t.Errorf("%s = %s with job %d, want ready with its work job", c.Name, got, c.JobID)
+		}
+	}
+	// One cancelled, three added: eight tasks, over the allowance, and
+	// every added task is held.
+	am = e.amend(plan, PlanAmendment{Add: namedAnswers("t12", "t13", "t14"), Cancel: cancels("t6")})
+	if am.State != "active" || len(am.Held) != 3 {
+		t.Fatalf("amendment growing the kept set = %+v, want the three added tasks held", am)
+	}
+	for _, h := range am.Held {
+		if h.Reason != "amendment_growth_max_pct task 8/7" {
+			t.Errorf("held = %+v, want the growth reason naming the task dimension", h)
+		}
+	}
+}
+
+// TestAmendGrowthProjectionReadsCapsLikeTheRows (§6.3): the kept shape the
+// unreviewed path projects before the write is the one planShapeTx reads
+// from the rows once the amendment is written, field for field — a kept
+// task's caps override as stored, a retier's caps merged over them and its
+// new effective tier, an added task's own caps — and the unreviewed and the
+// reviewed path leave a plan of capped tasks the same shape, verification
+// runs included.
+func TestAmendGrowthProjectionReadsCapsLikeTheRows(t *testing.T) {
+	am := PlanAmendment{
+		Add: []PlanTask{{Name: "c", Spec: "do c", Caps: map[string]int{roundRestart: 2}}},
+		// b, which waits on a, is retiered to heavy with a fix cap added
+		// and its restart cap lowered over its recorded caps.
+		Retier: []PlanRetier{{Task: "b", Tier: "heavy", Caps: map[string]int{roundFix: 3, roundRestart: 0}}},
+	}
+	capped := func(e *env) CreatePlanResult {
+		e.t.Helper()
+		e.setSettings(`{"amendment_growth_max_pct": 50}`)
+		return e.createPlan([]PlanTask{
+			{Name: "a", Spec: "do a", Caps: map[string]int{roundFix: 0}},
+			{Name: "b", Spec: "do b", Deps: []string{"a"}, Caps: map[string]int{roundReview: 2, roundRestart: 1}},
+		})
+	}
+
+	// The projection before anything is written: the amend state as
+	// amendPlanTx carries it through its pre-write phases into the rules.
+	e := newEnv(t)
+	res := capped(e)
+	now := e.clock.Now()
+	var projected PlanShape
+	if err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		s := &amendPlanState{e: e.eng, tx: tx, project: e.project, plan: res.PlanID, am: am, now: now, nowStr: fmtTime(now)}
+		for _, step := range []func() error{
+			s.prepareTx, s.prepareAddedTasksTx,
+			s.planCancels, s.planRetargetsTx, s.planRetiers, s.planRespecs, s.planNotes, s.repointDepsTx, s.checkCycle, s.checkCancelledDependents,
+		} {
+			if err := step(); err != nil {
+				return err
+			}
+		}
+		var err error
+		projected, err = s.keptShapeTx()
+		return err
+	}); err != nil {
+		t.Fatalf("project the kept shape: %v", err)
+	}
+	// The same amendment written: the rows' shape is the projection's.
+	e.amend(res.PlanID, am)
+	stored := e.shapeOf(res.PlanID, planShapeKept)
+	if !reflect.DeepEqual(projected, stored) {
+		t.Errorf("the projected kept shape = %+v, want the stored rows' %+v", projected, stored)
+	}
+	// Both read the caps: a's fix cap of none, b's merged cap of 3 under
+	// one restart allowance, and c's default cap under three.
+	rc := e.eng.cfg.RoundCaps
+	if want := 0 + 3*(0+1) + rc.Fix*(2+1); stored.ExpectedFix != want {
+		t.Errorf("expected_fix = %d, want %d from the caps", stored.ExpectedFix, want)
+	}
+	if want := rc.Review*(rc.Restart+1) + 2*(0+1) + rc.Review*(2+1); stored.ExpectedReview != want {
+		t.Errorf("expected_review = %d, want %d from the caps", stored.ExpectedReview, want)
+	}
+	if got := parseTaskCaps(e.str("SELECT caps FROM tasks WHERE id = ?", res.Tasks[1].TaskID)); !reflect.DeepEqual(got, map[string]int{roundFix: 3, roundReview: 2, roundRestart: 0}) {
+		t.Errorf("b's stored caps = %v, want the retier's merged over the recorded ones", got)
+	}
+	if got := e.str("SELECT effective_tier FROM tasks WHERE id = ?", res.Tasks[1].TaskID); got != "heavy" {
+		t.Errorf("b's effective tier = %s, want heavy", got)
+	}
+
+	// The reviewed path over the same plan: the verdict's release holds
+	// nothing within the allowance and leaves the rows the same shape,
+	// verification runs included.
+	e2 := newPlanReviewEnv(t)
+	e2.offerForeman(e2.runner1)
+	e2.offerReviewer()
+	res2 := capped(e2)
+	e2.amend(res2.PlanID, am)
+	e2.reviewVerdict(e2.lease(e2.runner2, nil, nil), verdictApprove, theFindings)
+	reviewed := e2.shapeOf(res2.PlanID, planShapeKept)
+	if !reflect.DeepEqual(reviewed, stored) || reviewed.VerificationRuns != stored.VerificationRuns {
+		t.Errorf("the reviewed path's kept shape = %+v, want the unreviewed path's %+v", reviewed, stored)
+	}
+	if got := e2.int("SELECT COUNT(*) FROM events WHERE kind = ?", evTaskPlanHeld); got != 0 {
+		t.Errorf("task_plan_held events = %d, want none within the allowance", got)
 	}
 }

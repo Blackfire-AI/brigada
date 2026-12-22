@@ -106,7 +106,7 @@ func TestInitStyledProbedAuthentication(t *testing.T) {
 					parent, status = "login", tc.codexStatus
 				}
 				script := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in\n --help) echo '  %s  Authentication' ;;\n '%s --help') echo '  status  Authentication status' ;;\n '%s status') echo '%s'; exit %d ;;\n *) exit 89 ;;\nesac\n", parent, parent, parent, status, tc.exit)
-				if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), h), []byte(script), 0755); err != nil {
+				if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), h), []byte(script)); err != nil {
 					t.Fatal(err)
 				}
 				p := probeHarness(context.Background(), h)
@@ -340,15 +340,15 @@ func TestInitModelDefaultAndCurrentTags(t *testing.T) {
 				if code != 1 || errs != "" || !strings.Contains(out, "Declined") {
 					t.Fatalf("init = %d\n%s\n%s", code, out, errs)
 				}
-				// The saved foreman and its effort are marked current at the row
-				// end; a first run has no such tag, only the rows' own notes.
+				// The saved foreman and its effort are preselected even on a
+				// rerun with no project on the engine, without the current tag.
 				rows := 0
 				for _, line := range strings.Split(out, "\n") {
 					plain := ansi.ReplaceAllString(line, "")
 					if strings.Contains(plain, "1  claude/sonnet ") || strings.Contains(plain, "1  medium ") {
 						rows++
-						if rerun != strings.HasSuffix(line, term.New(caps).Accent("current")) || (!rerun && strings.Contains(plain, "current")) {
-							t.Errorf("row must end with the current tag only on a rerun: %q", line)
+						if strings.Contains(plain, "current") {
+							t.Errorf("saved choice with no engine project must not carry the current tag: %q", line)
 						}
 					}
 					if term.VisibleWidth(line) >= term.New(caps).Width() {
@@ -411,13 +411,11 @@ func TestInitConfiguredDefaultRows(t *testing.T) {
 					menus, _, _ := strings.Cut(plain, "change later:")
 					compact := strings.Join(strings.Fields(menus), " ")
 					// The codex row names its config path; the user's own effort leads
-					// its levels. On a rerun the saved foreman's rows say current.
-					modelTag, effortTag := "", "your codex default"
-					if rerun {
-						modelTag, effortTag = " current", "current"
-					}
+					// its levels. On a rerun with no project on the engine the saved
+					// foreman and effort are preselected without the current tag.
+					effortTag := "your codex default"
 					for _, want := range []string{
-						"4 codex/gpt-6.1-sol your codex default (~/.codex/config.toml)" + modelTag,
+						"4 codex/gpt-6.1-sol your codex default (~/.codex/config.toml)",
 						"1 high " + effortTag,
 						"2 low",
 					} {

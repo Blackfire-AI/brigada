@@ -95,3 +95,24 @@ func TestReadScopeCommandRefusals(t *testing.T) {
 type errReader struct{}
 
 func (errReader) Read([]byte) (int, error) { return 0, os.ErrClosed }
+
+// TestReadScopeCommandRolesRoots: --root repeats — the hook judges each
+// call's read paths against every root given.
+func TestReadScopeCommandRolesRoots(t *testing.T) {
+	workdir, checkout, other := t.TempDir(), t.TempDir(), t.TempDir()
+	cases := []struct {
+		name     string
+		args     []string
+		payload  string
+		wantCode int
+	}{
+		{"a Read in the second root", []string{"--root", workdir, "--root", checkout}, readScopePayload("Read", filepath.Join(checkout, "a.go")), 0},
+		{"a Read in neither root", []string{"--root", workdir, "--root", checkout}, readScopePayload("Read", filepath.Join(other, "a.go")), 2},
+	}
+	for _, tc := range cases {
+		var out, errb bytes.Buffer
+		if code := runReadScope(context.Background(), tc.args, strings.NewReader(tc.payload), &out, &errb); code != tc.wantCode {
+			t.Errorf("%s: exit = %d, want %d (stderr %q)", tc.name, code, tc.wantCode, errb.String())
+		}
+	}
+}

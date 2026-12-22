@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/version"
 )
 
 // statusFinishedKeep is how many finished plans the default status
@@ -69,10 +71,20 @@ func statusReportView(report string, job int64) string {
 // (RecordInstance); a store no engine of this binary has recorded shows
 // zero values.
 type StatusInfo struct {
-	Pid       int64          `json:"pid"`
-	StartedAt string         `json:"started_at"`
-	Jobs      map[string]int `json:"jobs"`
-	Running   []StatusJob    `json:"running"`
+	Pid       int64  `json:"pid"`
+	StartedAt string `json:"started_at"`
+	// EngineVersion is the version of the running engine's binary — what
+	// `brigada version` prints for it (version.String()). An older engine
+	// omits the field; a client reads that as "doesn't report its version".
+	EngineVersion string `json:"engine_version,omitempty"`
+	// RunnerVersions lists the connected runners whose version this engine
+	// knows (§12.3): their last_seen_at is within RunnerStale and they have
+	// called this engine since it started. Version is "" when the runner's
+	// call carried no version header. A runner the engine has not heard
+	// from, or one unseen past RunnerStale, is left out.
+	RunnerVersions []RunnerVersion `json:"runner_versions,omitempty"`
+	Jobs           map[string]int  `json:"jobs"`
+	Running        []StatusJob     `json:"running"`
 	// RunnerDraining is true while a runner has a restart drain pending
 	// (§5.1): it finishes its running jobs and exits, and the status
 	// renders the restart that waits behind them.
@@ -131,8 +143,19 @@ type StatusInfo struct {
 	// RetroOffers lists the open retro offer of each project in scope
 	// (§14.5): the offer with its tasks and their flags.
 	RetroOffers []StatusRetroOffer `json:"retro_offers,omitempty"`
+	// Releases lists the live releases in scope (§7.1), each with its state
+	// and, when held, why; absent when there is none.
+	Releases []StatusRelease `json:"releases,omitempty"`
 	// PlanScope is set only on a plan-scoped status (StatusForPlan).
 	PlanScope *PlanScope `json:"plan_scope,omitempty"`
+}
+
+// RunnerVersion is one connected runner's version in the status answer
+// (§12.3): its name and the version text it last reported, "" when its
+// latest call carried no version header.
+type RunnerVersion struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
 }
 
 // SkillFileDigest is a client's current digests of one skill directory: of
@@ -263,6 +286,11 @@ type StatusPlan struct {
 	RepoURL string `json:"repo_url"`
 	Title   string `json:"title"`
 	State   string `json:"state"`
+	// Version is the plan's version, which an amendment bumps (§6.1).
+	Version int64 `json:"version,omitempty"`
+	// HasHeldTasks is true while a plan rule holds tasks of the plan
+	// alone (§6.3).
+	HasHeldTasks bool `json:"has_held_tasks,omitempty"`
 	// ReviewRound, ReviewVerdict and ReviewFindings are the plan review's
 	// state (§6.2): the round under way while the plan reviews, and
 	// the latest verdict and findings once a round has ended. The
@@ -350,6 +378,20 @@ type StatusTask struct {
 	// Note is the task's pending note (§6.2), verbatim: left by plan_amend
 	// for the task's next job, gone from here once a job carries it.
 	Note string `json:"note,omitempty"`
+	// WaitsOn is the task a task parked at needs_foreman waits for, its
+	// park's link (§6.1); 0 when the park carries none.
+	WaitsOn int64 `json:"waits_on,omitempty"`
+	// WaitOver is the wait_over of the standing link (§6.1) once the
+	// awaited task got a landing record or ended; nil while it has not.
+	WaitOver *StatusWaitOver `json:"wait_over,omitempty"`
+}
+
+// StatusWaitOver is a parked task's wait_over (§6.1): its event id, which
+// `brigada wait` reports once, and how the awaited task ended — landed,
+// cancelled, failed or retired.
+type StatusWaitOver struct {
+	Event int64  `json:"event"`
+	Ended string `json:"ended"`
 }
 
 // LandedLabel words the task's landing state for the per-task lines the
@@ -360,7 +402,10 @@ type StatusTask struct {
 // yet. A done task that has not landed must read differently from a
 // landed one.
 func (t StatusTask) LandedLabel() string {
-	if t.State != taskDone || t.Class != classImplement {
+	// The view's class is read as the class table's row by exact name: a
+	// view with no class (one not read from a task) shows no label, and a
+	// stored class outside the table never lands, as answer's row.
+	if c, ok := lookupClass(t.Class); t.State != taskDone || !ok || !c.Lands {
 		return ""
 	}
 	if t.Landed && t.LandedCommit != "" {
@@ -380,7 +425,7 @@ func (t StatusTask) LandedLabel() string {
 // the worker's question for a needs_help, the review's findings for
 // review changes, the check's tail or the failure's words for the rest.
 type NeedsYouItem struct {
-	Kind   string `json:"kind"` // "task", "plan", "foreman" (a limited foreman, §4.4; ID is the project's, Title its repo URL) or "agent" (a broken one, §8; ID is the agent's, Title harness/model)
+	Kind   string `json:"kind"` // "task", "plan", "foreman" (a held foreman, §4.4; ID is the project's, Title its repo URL) "agent" (a broken one, §8; ID is the agent's, Title harness/model), "release" (a held one, or a settled one whose after_release failed or is unknown, §7.1; Title is the project's repo URL, Reason the whole line) or "engine" (its abandoned drain, §8.3; ID is the pause's)
 	ID     int64  `json:"id"`
 	State  string `json:"state"`
 	Title  string `json:"title"`
@@ -408,23 +453,26 @@ var JobStatuses = []string{
 	statusDone, statusFailed, statusCancelled, statusStalled,
 }
 
-// Status reads the engine's own state (§13, §10). Like every engine call
-// it sweeps first, so the counts are the rules' current word: a lease a
-// dead runner left is expired here, not counted as work. project scopes
+// Status reads the engine's own state (§13, §10). It sweeps first when a
+// sweep is due (statusSweepDueTx), so the counts are the rules' current
+// word: a lease a dead runner left is expired here, not counted as work.
+// The sweep, when due, is its own short write transaction; the view is
+// then built on a deferred, read-only snapshot, so however long it takes
+// the read never holds the store's write lock. project scopes
 // the plans and the needs-you queue to one project; 0 names every
 // project — the API passes a foreman caller's own project, and client or
 // admin callers read all of them. The plans list carries every live plan
 // and only the newest statusFinishedKeep finished ones; StatusAll lists
 // every finished one.
 func (e *Engine) Status(ctx context.Context, project int64) (StatusInfo, error) {
-	return e.status(ctx, project, false, false)
+	return e.status(ctx, project, StatusOptions{})
 }
 
 // StatusWithInstructions is Status with the full project instruction text
 // in StatusInfo.Instructions (§5.9): the foreman reads it as data before
 // it plans. Plain Status names source, version, size and digest only.
 func (e *Engine) StatusWithInstructions(ctx context.Context, project int64) (StatusInfo, error) {
-	return e.status(ctx, project, true, false)
+	return e.status(ctx, project, StatusOptions{Instructions: true})
 }
 
 // StatusAll is Status with every finished plan listed, not only the
@@ -432,19 +480,34 @@ func (e *Engine) StatusWithInstructions(ctx context.Context, project int64) (Sta
 // MCP status tool's all parameter, `brigada status --all`. withText is
 // StatusWithInstructions's flag.
 func (e *Engine) StatusAll(ctx context.Context, project int64, withText bool) (StatusInfo, error) {
-	return e.status(ctx, project, withText, true)
+	return e.status(ctx, project, StatusOptions{Instructions: withText, All: true})
 }
 
-func (e *Engine) status(ctx context.Context, project int64, withText, all bool) (StatusInfo, error) {
+// StatusOptions are the flags of one status read (§10): Instructions is
+// StatusWithInstructions's full text, All is StatusAll's every finished
+// plan, and Agents adds the broken agents' needs-you entries to a
+// project's view, which lists none of its own since agents belong to no
+// project — what `brigada top --project` shows beside the project's
+// queue, read in the same call. An unscoped view lists them anyway.
+type StatusOptions struct {
+	Instructions bool
+	All          bool
+	Agents       bool
+}
+
+// StatusWith is Status with the flags opts names.
+func (e *Engine) StatusWith(ctx context.Context, project int64, opts StatusOptions) (StatusInfo, error) {
+	return e.status(ctx, project, opts)
+}
+
+func (e *Engine) status(ctx context.Context, project int64, opts StatusOptions) (StatusInfo, error) {
+	withText, all := opts.Instructions, opts.All
 	var info StatusInfo
 	info.Running = []StatusJob{}
 	info.Plans = []StatusPlan{}
 	info.NeedsYou = []NeedsYouItem{}
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
+	err := e.sweptView(ctx, func(tx *sql.Tx) error {
 		now := e.cfg.Now()
-		if _, err := e.sweepTx(tx, now); err != nil {
-			return err
-		}
 		var pid sql.NullInt64
 		var started sql.NullString
 		if err := tx.QueryRow("SELECT engine_pid, engine_started_at FROM meta WHERE id = 1").
@@ -453,7 +516,8 @@ func (e *Engine) status(ctx context.Context, project int64, withText, all bool) 
 		}
 		info.Pid = pid.Int64
 		info.StartedAt = started.String
-		query := "SELECT status, COUNT(*) FROM jobs WHERE project_id IN (SELECT id FROM projects WHERE archived_at IS NULL)"
+		info.EngineVersion = version.String()
+		query := "SELECT status, COUNT(*) FROM jobs WHERE " + statusJobsSQL("jobs")
 		var args []any
 		if project != 0 {
 			query += " AND project_id = ?"
@@ -508,10 +572,25 @@ func (e *Engine) status(ctx context.Context, project int64, withText, all bool) 
 			return err
 		}
 		info.NeedsYou = append(info.NeedsYou, budgetItems...)
+		if opts.Agents && project != 0 {
+			agents, err := brokenAgentItemsTx(tx)
+			if err != nil {
+				return err
+			}
+			info.NeedsYou = append(info.NeedsYou, agents...)
+		}
+		// The engine's own entry, in every view once (§8.3). It is added
+		// here and not in statusNeedsYouTx, which counts per project for
+		// `project list` and feeds a foreman's rotation digest.
+		drain, err := abandonedDrainItemsTx(tx)
+		if err != nil {
+			return err
+		}
+		info.NeedsYou = append(info.NeedsYou, drain...)
 		if info.Cooling, err = statusCoolingTx(tx, now); err != nil {
 			return err
 		}
-		if info.Held, err = statusHeldTx(tx, project); err != nil {
+		if info.Held, err = e.statusHeldTx(tx, project, now); err != nil {
 			return err
 		}
 		if info.Pauses, err = livePausesViewTx(tx, project); err != nil {
@@ -532,6 +611,12 @@ func (e *Engine) status(ctx context.Context, project int64, withText, all bool) 
 		if info.RetroOffers, err = statusRetroOffersTx(tx, project); err != nil {
 			return err
 		}
+		if info.Releases, err = statusReleasesTx(tx, project); err != nil {
+			return err
+		}
+		if info.RunnerVersions, err = e.statusRunnerVersionsTx(tx, now); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -541,6 +626,36 @@ func (e *Engine) status(ctx context.Context, project int64, withText, all bool) 
 	// it is read beside the store's answer, after it.
 	info.RunnerDraining = e.runnerDraining()
 	return info, nil
+}
+
+// statusRunnerVersionsTx lists the runners seen within RunnerStale whose
+// version this engine has in memory, by name (§12.3). A runner past
+// RunnerStale is not named even while its map entry remains, and one the
+// engine has not heard from since it started is not named either.
+func (e *Engine) statusRunnerVersionsTx(tx *sql.Tx, now time.Time) ([]RunnerVersion, error) {
+	versions := e.runnerVersionsByID()
+	rows, err := tx.Query(`SELECT id, name FROM runners
+		WHERE last_seen_at IS NOT NULL AND last_seen_at > ? ORDER BY name, id`,
+		fmtTime(now.Add(-e.cfg.RunnerStale)))
+	if err != nil {
+		return nil, fmt.Errorf("list the connected runners: %w", err)
+	}
+	defer rows.Close()
+	out := []RunnerVersion{}
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, fmt.Errorf("scan a connected runner: %w", err)
+		}
+		if version, ok := versions[id]; ok {
+			out = append(out, RunnerVersion{Name: name, Version: version})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list the connected runners: %w", err)
+	}
+	return out, nil
 }
 
 // statusRetriesTx lists the queued jobs still inside an infra backoff
@@ -641,7 +756,7 @@ func statusRunningTx(tx *sql.Tx, project int64) ([]StatusJob, error) {
 			COALESCE(a.harness, ''), COALESCE(a.model, ''), COALESCE(a.effort, ''),
 			COALESCE(j.last_leased, j.first_leased, ''), COALESCE(j.last_event, '')
 		FROM jobs j LEFT JOIN agents a ON a.id = j.agent_id
-		WHERE j.project_id IN (SELECT id FROM projects WHERE archived_at IS NULL) AND j.status IN (?, ?)`
+		WHERE ` + statusJobsSQL("j") + ` AND j.status IN (?, ?)`
 	args := []any{statusLeased, statusRunning}
 	if project != 0 {
 		query += " AND j.project_id = ?"
@@ -689,7 +804,7 @@ func statusPlansTx(tx *sql.Tx, project int64, all bool, now time.Time) ([]Status
 	}
 	// The review's latest job is where the history holds the verdict
 	// whole (§9): the short views that cut the findings point at it.
-	planCols := `p.id, pr.repo_url, p.title, p.state, p.review_round, p.review_verdict, p.review_findings,
+	planCols := `p.id, pr.repo_url, p.title, p.state, p.version, p.review_round, p.review_verdict, p.review_findings,
 		COALESCE((SELECT j.id FROM jobs j WHERE j.key = 'plan_review:' || p.id ORDER BY j.id DESC LIMIT 1), 0),
 		COALESCE(p.amend_batch, '')`
 	finishedQuery := `SELECT ` + planCols + `
@@ -715,6 +830,11 @@ func statusPlansTx(tx *sql.Tx, project int64, all bool, now time.Time) ([]Status
 		if plans[i].Tasks, err = statusPlanTasksTx(tx, plans[i].ID, now); err != nil {
 			return nil, 0, err
 		}
+		held, err := ruleHeldTasksTx(tx, plans[i].ID)
+		if err != nil {
+			return nil, 0, err
+		}
+		plans[i].HasHeldTasks = len(held) > 0
 		if plans[i].State == planReviewing && plans[i].ReviewJob != 0 {
 			if plans[i].ReviewPlacement, err = statusPlacementTx(tx, plans[i].ReviewJob); err != nil {
 				return nil, 0, err
@@ -736,7 +856,7 @@ func statusPlanRows(tx *sql.Tx, query string, args ...any) ([]StatusPlan, error)
 	for rows.Next() {
 		var p StatusPlan
 		var amendBatch string
-		if err := rows.Scan(&p.ID, &p.RepoURL, &p.Title, &p.State, &p.ReviewRound, &p.ReviewVerdict, &p.ReviewFindings, &p.ReviewJob, &amendBatch); err != nil {
+		if err := rows.Scan(&p.ID, &p.RepoURL, &p.Title, &p.State, &p.Version, &p.ReviewRound, &p.ReviewVerdict, &p.ReviewFindings, &p.ReviewJob, &amendBatch); err != nil {
 			return nil, fmt.Errorf("list the status plans: %w", err)
 		}
 		p.WaitingAmendment = amendBatch != ""
@@ -750,7 +870,7 @@ func statusPlanRows(tx *sql.Tx, query string, args ...any) ([]StatusPlan, error)
 
 // statusPlanTasksTx reads one status plan's tasks, in id order.
 func statusPlanTasksTx(tx *sql.Tx, plan int64, now time.Time) ([]StatusTask, error) {
-	rows, err := tx.Query(`SELECT t.id, COALESCE(t.name, ''), t.title, t.class, t.state, COALESCE(t.branch, ''), t.tier, t.effective_tier, t.effort, t.effective_effort, t.review_tier, t.review_effort, t.caps, COALESCE(l.pushed, ''), COALESCE(l.commit_sha, ''), COALESCE(t.land_retry_at, ''), t.land_ready_exit, COALESCE(h.reason, ''), t.skills, t.wait_landed, COALESCE(t.note, ''),
+	rows, err := tx.Query(`SELECT t.id, COALESCE(t.name, ''), t.title, t.class, t.state, COALESCE(t.branch, ''), t.tier, t.effective_tier, t.effort, t.effective_effort, t.review_tier, t.review_effort, t.caps, COALESCE(l.pushed, ''), COALESCE(l.commit_sha, ''), COALESCE(t.land_retry_at, ''), t.land_ready_exit, COALESCE(h.reason, ''), t.skills, t.wait_landed, COALESCE(t.note, ''), COALESCE(t.waits_on, 0),
 			EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.id AND e.kind = ?)
 		FROM tasks t
 		LEFT JOIN landings l ON l.task_id = t.id
@@ -765,7 +885,7 @@ func statusPlanTasksTx(tx *sql.Tx, plan int64, now time.Time) ([]StatusTask, err
 		var t StatusTask
 		var capsJSON, pushed, commit, retryAt, holdReason, skills string
 		var exit sql.NullInt64
-		if err := rows.Scan(&t.ID, &t.Name, &t.Title, &t.Class, &t.State, &t.Branch, &t.Tier, &t.EffectiveTier, &t.Effort, &t.EffectiveEffort, &t.ReviewTier, &t.ReviewEffort, &capsJSON, &pushed, &commit, &retryAt, &exit, &holdReason, &skills, &t.WaitLanded, &t.Note, &t.Marked); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &t.Title, &t.Class, &t.State, &t.Branch, &t.Tier, &t.EffectiveTier, &t.Effort, &t.EffectiveEffort, &t.ReviewTier, &t.ReviewEffort, &capsJSON, &pushed, &commit, &retryAt, &exit, &holdReason, &skills, &t.WaitLanded, &t.Note, &t.WaitsOn, &t.Marked); err != nil {
 			return nil, fmt.Errorf("list the tasks of plan %d: %w", plan, err)
 		}
 		t.Caps = parseTaskCaps(capsJSON)
@@ -788,6 +908,11 @@ func statusPlanTasksTx(tx *sql.Tx, plan int64, now time.Time) ([]StatusTask, err
 	for i := range tasks {
 		if tasks[i].State == taskPending {
 			if tasks[i].WaitingOn, err = statusWaitingOnTx(tx, tasks[i].ID); err != nil {
+				return nil, err
+			}
+		}
+		if tasks[i].WaitsOn != 0 {
+			if tasks[i].WaitOver, err = statusWaitOverTx(tx, tasks[i].ID); err != nil {
 				return nil, err
 			}
 		}
@@ -865,7 +990,7 @@ func placementNote(placement string) string {
 // not done, not implement, already landed, or held by another rule —
 // whose needs-you entry names it — or still waiting on a dependency.
 func landReadyState(tx *sql.Tx, taskID int64, state, class, pushed, retryAt, holdReason string, exit sql.NullInt64, now time.Time) (string, error) {
-	if state != taskDone || class != classImplement {
+	if state != taskDone || !classOf(class).Lands {
 		return "", nil
 	}
 	// A landed task (pushed or local) has no live hold: any row beside it
@@ -1055,8 +1180,34 @@ func (s *StatusInfo) SplitForemanHolds() {
 // fix round then answered (§3); the queue reads them only for a task
 // already parked, whose latest of these kinds they may still be.
 var needsYouEventKinds = []string{
-	evTaskCheckFailed, evTaskNeedsHelp, evTaskFailed, evTaskOutOfRounds, evTaskLoop, evReviewChanges, evReviewNoVerdict, evTaskLandFailed, evTaskPlanHeld, evTaskBaseStale,
+	evTaskCheckFailed, evTaskNeedsHelp, evTaskFailed, evTaskOutOfRounds, evTaskLoop, evReviewChanges, evReviewNoVerdict, evTaskLandFailed, evTaskPlanHeld, evTaskBaseStale, evTaskNoCommitMessage,
 }
+
+// heldEventKinds are needsYouEventKinds with wait_over (§6.1, §10): the
+// latest of them for a parked task is the event whose inbox row the hold
+// rule reads, so once the task it waits for has ended, the wait_over's row
+// decides whether the foreman still holds the task, and a done turn that
+// leaves it parked raises one fresh task_unattended. A wait_over parks
+// nothing, so the readers of what parked a task (parkingEventKinds, the
+// hand-landing settlement) leave it out.
+var heldEventKinds = append(slices.Clone(needsYouEventKinds), evWaitOver)
+
+// statusOutageSpentQuery lists the projects whose last foreman outage
+// event neither a woken turn nor a switch of the pair is newer than; the
+// events index on kind and project (migration 0122) answers the lookups
+// without a scan. Its arguments are the three kinds, then a project id
+// twice, 0 for every project.
+const statusOutageSpentQuery = `SELECT pr.id, pr.repo_url, e.payload FROM projects pr
+		JOIN events e ON e.id = (
+			SELECT MAX(e2.id) FROM events e2 WHERE e2.kind = ? AND e2.project_id = pr.id)
+		WHERE pr.archived_at IS NULL
+		AND NOT EXISTS (SELECT 1 FROM events e3
+			WHERE e3.kind = ? AND e3.project_id = pr.id AND e3.id > e.id)
+		AND NOT EXISTS (SELECT 1 FROM events e4
+			WHERE e4.kind = ? AND e4.project_id = pr.id AND e4.id > e.id
+			AND json_extract(e4.payload, '$.performer_changed') = 1)
+		AND (? = 0 OR pr.id = ?)
+		ORDER BY pr.id`
 
 // statusNeedsYouTx lists every "needs you" entry (§10): the tasks parked
 // at needs_foreman or needs_user — each with what its latest parking
@@ -1069,7 +1220,7 @@ var needsYouEventKinds = []string{
 // environmental land failure parked is not listed alone: its cause's one
 // line, statusLandEnvCausesTx, lists every task it holds (issue #116).
 func statusNeedsYouTx(tx *sql.Tx, reviewFamily string, project int64, now time.Time) ([]NeedsYouItem, error) {
-	kinds := "'" + strings.Join(needsYouEventKinds, "', '") + "'"
+	kinds := "'" + strings.Join(heldEventKinds, "', '") + "'"
 	query := fmt.Sprintf(`SELECT t.id, t.plan_id, t.title, t.state, COALESCE(e.kind, ''), COALESCE(e.payload, ''), p.project_id, COALESCE(e.id, 0)
 		FROM tasks t
 		JOIN plans p ON p.id = t.plan_id
@@ -1115,11 +1266,19 @@ func statusNeedsYouTx(tx *sql.Tx, reviewFamily string, project int64, now time.T
 		if items[i].State != taskNeedsForeman {
 			continue
 		}
-		held, err := holds.task(tx, projects[i], parks[i], now)
+		held, err := holds.task(tx, projects[i], items[i].ID, parks[i], now)
 		if err != nil {
 			return nil, err
 		}
 		items[i].ForemanHolds = held
+		// A task waiting on another reads as its wait (§10).
+		awaited, err := waitingTx(tx, items[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		if awaited != 0 {
+			items[i].Reason = WaitingText(awaited)
+		}
 	}
 
 	// A task whose review no agent could ever take waits at reviewing:
@@ -1164,6 +1323,21 @@ func statusNeedsYouTx(tx *sql.Tx, reviewFamily string, project int64, now time.T
 	}
 	items = append(items, syncWaits...)
 
+	// A held release waits for the user's approve or reject (§7.1).
+	releases, err := statusReleaseHoldsTx(tx, project)
+	if err != nil {
+		return nil, err
+	}
+	items = append(items, releases...)
+
+	// So does a release whose after_release failed or lost its result, until
+	// the project's next release settles or 7 days passed (§7.1).
+	afters, err := statusReleaseAfterTx(tx, project, now)
+	if err != nil {
+		return nil, err
+	}
+	items = append(items, afters...)
+
 	// A blocked plan's stranded tasks stay done as well (§6.2): each
 	// names the cancelled or failed dependency it can never land on.
 	stranded, err := statusStrandedTx(tx, project)
@@ -1171,6 +1345,15 @@ func statusNeedsYouTx(tx *sql.Tx, reviewFamily string, project int64, now time.T
 		return nil, err
 	}
 	items = append(items, stranded...)
+
+	// A done task of a class that never lands whose done result changed
+	// files (§6.2, §10): its line stays after the plan closes, until the
+	// task runs again, is retired, or 7 days passed since it ended done.
+	changed, err := statusChangedNeverLandsTx(tx, project, now)
+	if err != nil {
+		return nil, err
+	}
+	items = append(items, changed...)
 
 	// A task an environmental land failure parked waits under its
 	// cause's one line (issue #116), not alone: the line names the
@@ -1241,7 +1424,8 @@ func statusNeedsYouTx(tx *sql.Tx, reviewFamily string, project int64, now time.T
 
 	// A limited foreman is waiting for the user's choice (§4.4): wait,
 	// switch it, or let approved plans run without it. A reset time that
-	// passed is not listed; the next wake clears it.
+	// passed is not listed: the next sweep's resume round wakes the
+	// foreman for what waited, and that wake clears the mark.
 	lquery := `SELECT id, repo_url, foreman_limited FROM projects WHERE archived_at IS NULL AND foreman_limited IS NOT NULL`
 	largs := []any{}
 	if project != 0 {
@@ -1276,21 +1460,26 @@ func statusNeedsYouTx(tx *sql.Tx, reviewFamily string, project int64, now time.T
 	}
 	lrows.Close()
 
+	// The entries of a foreman that stopped (§10) come last of the
+	// foreman's: a prompt too big, an outage, a stall.
+	//
+	// A foreman whose prompt was too big to start its CLI waits for
+	// another pair or a shorter prompt (§4.4).
+	tooBig, err := statusForemanPromptTx(tx, project)
+	if err != nil {
+		return nil, err
+	}
+
 	// A foreman whose turns failed on the infrastructure until the retry
 	// window was spent (§5.1) waits for a person: the wake gave up and
 	// the queue names the outage. A turn woken since — the outage over,
-	// a user's ask — retires the entry.
-	orows, err := tx.Query(`SELECT pr.id, pr.repo_url, e.payload FROM projects pr
-		JOIN events e ON e.id = (
-			SELECT MAX(e2.id) FROM events e2 WHERE e2.kind = ? AND e2.project_id = pr.id)
-		WHERE pr.archived_at IS NULL
-		AND NOT EXISTS (SELECT 1 FROM events e3
-			WHERE e3.kind = ? AND e3.project_id = pr.id AND e3.id > e.id)`,
-		evForemanOutageSpent, evForemanWoken)
+	// a user's ask — or a switch of the pair retires the entry.
+	orows, err := tx.Query(statusOutageSpentQuery, evForemanOutageSpent, evForemanWoken, evProjectForemanSet, project, project)
 	if err != nil {
 		return nil, fmt.Errorf("list the foremen outspent by an outage: %w", err)
 	}
 	defer orows.Close()
+	var outages []NeedsYouItem
 	for orows.Next() {
 		var it NeedsYouItem
 		var payload string
@@ -1303,12 +1492,31 @@ func statusNeedsYouTx(tx *sql.Tx, reviewFamily string, project int64, now time.T
 		if json.Unmarshal([]byte(payload), &p) == nil {
 			it.Reason = oneLine(p.Reason, needsYouReasonLimit)
 		}
-		items = append(items, it)
+		outages = append(outages, it)
 	}
 	if err := orows.Err(); err != nil {
 		return nil, fmt.Errorf("list the foremen outspent by an outage: %w", err)
 	}
 	orows.Close()
+
+	// Neither is shown while nothing waits on it: no row is pending, or
+	// an attached chat reads them.
+	named := map[int64]bool{}
+	for _, it := range slices.Concat(tooBig, outages) {
+		named[it.ID] = true
+		waits, err := foremanWaitsTx(tx, holds, it.ID, now)
+		if err != nil {
+			return nil, err
+		}
+		if waits {
+			items = append(items, it)
+		}
+	}
+	stalls, err := statusForemanStallsTx(tx, holds, named, project, now)
+	if err != nil {
+		return nil, err
+	}
+	items = append(items, stalls...)
 
 	// Two projects that name one repository were left apart at startup
 	// (design §13.1); a person decides which stays.
@@ -1323,27 +1531,39 @@ func statusNeedsYouTx(tx *sql.Tx, reviewFamily string, project int64, now time.T
 	// "Health"). Agents belong to no project, so only the unscoped view
 	// lists them. Cooling is not here: it waits for a clock.
 	if project == 0 {
-		brows, err := tx.Query(`SELECT a.id, a.harness, a.model, a.health_reason, r.started_at
-			FROM agents a JOIN runners r ON r.id = a.runner_id WHERE a.health = 'broken' ORDER BY a.id`)
+		agents, err := brokenAgentItemsTx(tx)
 		if err != nil {
+			return nil, err
+		}
+		items = append(items, agents...)
+	}
+	return items, nil
+}
+
+// brokenAgentItemsTx lists the broken agents as needs-you entries (§8
+// "Health"), in id order.
+func brokenAgentItemsTx(tx *sql.Tx) ([]NeedsYouItem, error) {
+	brows, err := tx.Query(`SELECT a.id, a.harness, a.model, a.health_reason, r.started_at
+		FROM agents a JOIN runners r ON r.id = a.runner_id WHERE a.health = 'broken' ORDER BY a.id`)
+	if err != nil {
+		return nil, fmt.Errorf("list the broken agents: %w", err)
+	}
+	defer brows.Close()
+	var items []NeedsYouItem
+	for brows.Next() {
+		var it NeedsYouItem
+		var harness, model, started string
+		if err := brows.Scan(&it.ID, &harness, &model, &it.Reason, &started); err != nil {
 			return nil, fmt.Errorf("list the broken agents: %w", err)
 		}
-		defer brows.Close()
-		for brows.Next() {
-			var it NeedsYouItem
-			var harness, model, started string
-			if err := brows.Scan(&it.ID, &harness, &model, &it.Reason, &started); err != nil {
-				return nil, fmt.Errorf("list the broken agents: %w", err)
-			}
-			it.Reason = brokenReason(it.Reason, harness, started)
-			it.Kind = "agent"
-			it.State = "broken"
-			it.Title = harness + "/" + model
-			items = append(items, it)
-		}
-		if err := brows.Err(); err != nil {
-			return nil, fmt.Errorf("list the broken agents: %w", err)
-		}
+		it.Reason = brokenReason(it.Reason, harness, started)
+		it.Kind = "agent"
+		it.State = "broken"
+		it.Title = harness + "/" + model
+		items = append(items, it)
+	}
+	if err := brows.Err(); err != nil {
+		return nil, fmt.Errorf("list the broken agents: %w", err)
 	}
 	return items, nil
 }
@@ -1352,7 +1572,8 @@ func statusNeedsYouTx(tx *sql.Tx, reviewFamily string, project int64, now time.T
 // on a harness whose credential comes from the environment names the
 // variable and the time the runner process started, so a runner started
 // without the variable shows; a rejected model's reason points at
-// `brigada agents`; every other reason is unchanged.
+// `brigada agents`; every other reason, a refused setting's or an outdated
+// CLI's with its own reset command included, is unchanged.
 func brokenReason(reason, harness, started string) string {
 	if isModelReason(reason) {
 		// The user checks whether the model is still offered.
@@ -1518,6 +1739,8 @@ func needsYouReason(kind, payload string) string {
 		reason = p.Question
 	case evReviewChanges:
 		reason = p.Findings
+	case evWaitOver:
+		reason = waitOverReason(p)
 	}
 	if reason == "" {
 		reason = kind
@@ -1542,12 +1765,17 @@ func oneLine(s string, max int) string {
 
 // RecordInstance notes which process is the engine and since when
 // (§13): the lifecycle writes it once it holds the single-instance lock,
-// and `brigada status` reads it through the API.
+// and `brigada status` reads it through the API. The start also takes down
+// the abandoned drain's entry an earlier engine raised, which comes back
+// only once this engine has been up its 5 minutes (§8.3).
 func (e *Engine) RecordInstance(ctx context.Context, pid int64, started time.Time) error {
 	return e.store.Update(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec("UPDATE meta SET engine_pid = ?, engine_started_at = ? WHERE id = 1",
 			pid, fmtTime(started)); err != nil {
 			return fmt.Errorf("record the engine instance: %w", err)
+		}
+		if _, err := tx.Exec("UPDATE pauses SET abandoned_raised_at = NULL WHERE abandoned_raised_at IS NOT NULL"); err != nil {
+			return fmt.Errorf("take down an earlier engine's abandoned drain entry: %w", err)
 		}
 		return nil
 	})
@@ -1581,6 +1809,23 @@ func (e *Engine) LiveAttaches(ctx context.Context) (int, error) {
 	})
 	if err != nil {
 		return 0, fmt.Errorf("count live attach holds: %w", err)
+	}
+	return n, nil
+}
+
+// ReleasesAwaitingCI counts the releases whose candidate still waits for
+// a CI answer (§7.1), outside removed projects: the §13 idle rule's
+// "release in ci_wait". No job is live during the wait, so without this
+// count the idle exit would stop the reads. A release whose CI is green
+// is left out: the engine has nothing more to wait for, for the gate has
+// queued its push or holds it.
+func (e *Engine) ReleasesAwaitingCI(ctx context.Context) (int, error) {
+	var n int
+	err := e.store.View(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRow("SELECT COUNT(*) " + releaseAwaitingCISQL).Scan(&n)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("count the releases in ci_wait: %w", err)
 	}
 	return n, nil
 }

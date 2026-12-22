@@ -54,3 +54,4 @@ The design is one file per section under [design/](design/). A reference such as
   - [§14.4 Applying a landed retro](design/14-retro.md#144-applying-a-landed-retro)
   - [§14.5 Visible](design/14-retro.md#145-visible)
 - [§16. Open questions](design/16-open-questions.md)
+- [§20. Area ownership](design/20-areas.md)

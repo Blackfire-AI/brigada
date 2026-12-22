@@ -113,7 +113,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, id identi
 	if q.Limit, err = queryInt(w, r, "limit"); err != nil {
 		return
 	}
-	if id.role == roleForeman {
+	if id.walled() {
 		if q.ProjectID != 0 && q.ProjectID != id.project {
 			writeError(w, http.StatusForbidden, codeForbidden,
 				"foreman token is scoped to project "+strconv.FormatInt(id.project, 10))

@@ -49,6 +49,10 @@ func (e *Engine) ImportProjectHeaders(ctx context.Context, repoURL string, conte
 	if repoURL == "" {
 		return ImportResult{}, fmt.Errorf("%w: repo URL is required (product §5 rule 4: repos are addressed by URL)", ErrInvalidSetting)
 	}
+	branch, err := createBranch(ctx, ErrInvalidSetting)
+	if err != nil {
+		return ImportResult{}, err
+	}
 	for _, role := range RoleKeys {
 		if text, ok := roles[role]; ok {
 			if err := ValidateRoleText(role, text); err != nil {
@@ -95,7 +99,7 @@ func (e *Engine) ImportProjectHeaders(ctx context.Context, repoURL string, conte
 			workerVerdict = RetroPrecedence(worker.Digest, worker.ReplacedDigest, instructionsDigest(*instructions), ancestors.Has(worker.RetroCommit))
 			imp.keepWorkerRow = workerVerdict != RetroEdit
 		}
-		res, err = e.importProjectConfigTx(tx, repoURL, imp, accept)
+		res, err = e.importProjectConfigTx(tx, repoURL, branch, imp, accept)
 		if err != nil {
 			return fmt.Errorf("import the project configuration of %s: %w", RedactRepoURL(repoURL), err)
 		}
@@ -161,7 +165,7 @@ func (e *Engine) ImportProjectHeaders(ctx context.Context, repoURL string, conte
 				res.Behind = append(res.Behind, RetroBehindItem{Key: configKeyInstructions + "." + role, Commit: retro.RetroCommit})
 				continue
 			}
-			kept, err := e.importRoleFileTx(tx, repoURL, imp.canon, role, text)
+			kept, err := e.importRoleFileTx(tx, repoURL, imp.canon, branch, role, text)
 			switch {
 			case errors.Is(err, ErrRoleTextKept):
 				// The local text stays; the conflict shows both texts (§5.9).
@@ -201,7 +205,7 @@ func (e *Engine) ImportProjectHeaders(ctx context.Context, repoURL string, conte
 			return err
 		}
 		if skills != nil {
-			applied, behind, err := e.importSkillsTx(tx, repoURL, skillTexts, skillNames, ancestors)
+			applied, behind, err := e.importSkillsTx(tx, repoURL, branch, skillTexts, skillNames, ancestors)
 			if err != nil {
 				if errors.Is(err, ErrInvalidSetting) {
 					return err

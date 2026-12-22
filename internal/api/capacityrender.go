@@ -123,25 +123,33 @@ func capHeader(style term.Style, names ...string) []capCell {
 }
 
 // quotaCell is an agent's quota state: ready, cooling until the local
-// time the cooling lapses, or broken.
+// time the cooling lapses with any model line named, or broken.
 func quotaCell(a engine.CapacityAgent, now time.Time, style term.Style) capCell {
 	switch a.Quota {
 	case "broken":
 		return capCell{text: "broken", style: style.Bad}
 	case "cooling":
-		return capCell{text: "cooling until " + LocalClock(a.CoolingUntil, now), style: style.Warn}
+		text := "cooling "
+		if a.CoolingModel != "" {
+			text += a.CoolingModel + " "
+		}
+		return capCell{text: text + "until " + LocalClock(a.CoolingUntil, now), style: style.Warn}
 	}
 	return plainCell("ready")
 }
 
 // pinStateCell is a pin's state: ready, cooling until the local time the
-// cooling lapses, broken, or capped_at_0.
+// cooling lapses with any model line named, broken, or capped_at_0.
 func pinStateCell(p engine.CapacityPin, now time.Time, style term.Style) capCell {
 	switch p.State {
 	case engine.PinBroken, engine.PinCappedAtZero:
 		return capCell{text: p.State, style: style.Bad}
 	case engine.PinCooling:
-		return capCell{text: "cooling until " + LocalClock(p.CoolingUntil, now), style: style.Warn}
+		text := "cooling "
+		if p.CoolingModel != "" {
+			text += p.CoolingModel + " "
+		}
+		return capCell{text: text + "until " + LocalClock(p.CoolingUntil, now), style: style.Warn}
 	}
 	return plainCell(p.State)
 }

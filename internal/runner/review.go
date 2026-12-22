@@ -31,11 +31,10 @@ func isReviewJob(grant *api.JobGrant) bool {
 }
 
 // emptyVerdictBlock is what a review completes with when the reviewer's
-// final message held no verdict block (§7): a completion must carry
-// exactly one of result or error (§12.3), so an absent verdict is
-// spelled as an empty JSON object. The engine reads it as no verdict —
-// review_no_verdict — never as the run's own failure; what the reviewer
-// actually said stays in the transcript.
+// final message held no verdict block and the run named no failure (§7):
+// a completion must carry result or error (§12.3), so an absent verdict
+// is spelled as an empty JSON object. The engine reads it as no verdict
+// — review_no_verdict; what the reviewer said stays in the transcript.
 const emptyVerdictBlock = "{}"
 
 // verdictFields is the shape of the verdict block (§7) as the engine
@@ -71,10 +70,11 @@ func verdictOf(text string) string {
 // completion (§7): the verdict block of the final message (verdictOf),
 // delivered as the result verbatim. The engine judges the verdict
 // itself — approve, changes, or nothing usable — so nothing is rewritten
-// here, and a message without a block completes with the empty verdict.
-// As everywhere, a CLI error the stream or stderr named beats whatever
-// the reviewer said, and a command that never started is the runner's
-// own failure to report.
+// here. A CLI error the stream or stderr named beats whatever the
+// reviewer said, and a run that saw a retry note but no verdict fails
+// with that note; any other message without a block completes with the
+// empty verdict, and a command that never started is the runner's own
+// failure to report.
 func (r *jobRun) finishReview(ctx context.Context, ad adapter.Adapter, exitErr error) {
 	var cliErr *adapter.Event
 	r.mu.Lock()
@@ -92,12 +92,17 @@ func (r *jobRun) finishReview(ctx context.Context, ad adapter.Adapter, exitErr e
 		return
 	}
 	if nw := (&noWorkerError{}); errors.As(exitErr, &nw) {
-		// As a worker's: the reviewer's CLI never started, so the failure
-		// is the environment's (issue #39).
-		r.finishWithInfraError(ctx, "start the reviewer: "+nw.err.Error())
+		r.finishNotStarted(ctx, "start the reviewer", nw.err, "")
 		return
 	}
-	comp := api.Completion{Result: verdictOf(ad.ResultText(r.snapshotEvents())), SessionID: r.sessionIDOf()}
+	verdict := verdictOf(ad.ResultText(r.snapshotEvents()))
+	if verdict == emptyVerdictBlock {
+		if note := r.lastRetryNote(false); note != "" {
+			r.finishWithError(ctx, "reviewer ended with no verdict; "+note)
+			return
+		}
+	}
+	comp := api.Completion{Result: verdict, SessionID: r.sessionIDOf()}
 	if err := r.saveTranscript(ctx); err != nil {
 		r.cfg.Log.WarnContext(ctx, "save transcript", "job_id", r.grant.JobID, "err", err)
 	}

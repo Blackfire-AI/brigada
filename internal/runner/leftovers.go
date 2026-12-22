@@ -81,7 +81,11 @@ func suspectPath(p string) bool {
 	if envLike(base) {
 		return true
 	}
-	for _, c := range parts {
+	// The §20 area convention's files under .brigada/areas/ are open too.
+	for i, c := range parts {
+		if i == 0 && strings.HasPrefix(p, ".brigada/areas/") {
+			continue
+		}
 		if !strings.HasPrefix(c, ".") || c == "." || c == ".." {
 			continue
 		}

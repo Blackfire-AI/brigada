@@ -60,3 +60,24 @@ func TestJobGrantConflictRef(t *testing.T) {
 		t.Errorf("grant conflict_ref = %q, want the waiting ref", g.ConflictRef)
 	}
 }
+
+func TestJobGrantAnswerMergeAborted(t *testing.T) {
+	plain, err := json.Marshal(jobGrantOf(&engine.LeaseGrant{JobID: 1, Kind: engine.KindFix, IsAnswer: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plain), "answer_merge_aborted") {
+		t.Errorf("an answer without an aborted merge carries the flag: %s", plain)
+	}
+	withFlag, err := json.Marshal(jobGrantOf(&engine.LeaseGrant{JobID: 1, Kind: engine.KindFix, IsAnswer: true, AnswerMergeAborted: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g JobGrant
+	if err := json.Unmarshal(withFlag, &g); err != nil {
+		t.Fatal(err)
+	}
+	if !g.AnswerMergeAborted {
+		t.Errorf("the answer's merge-aborted flag did not survive the wire: %s", withFlag)
+	}
+}

@@ -62,6 +62,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request, id ident
 		s.writeInternal(w, r, "register runner "+id.name, err)
 		return
 	}
+	s.eng.SetRunnerVersion(runnerID, r.Header.Get(VersionHeader))
 	writeJSON(w, http.StatusOK, struct {
 		RunnerID     int64    `json:"runner_id"`
 		Name         string   `json:"name"`
@@ -92,11 +93,16 @@ func (s *Server) handleLease(w http.ResponseWriter, r *http.Request, runnerID in
 		wait = maxLeaseWait
 	}
 	deadline := time.Now().Add(wait)
+	// The first ask records the runner's arrival and sweeps; the asks
+	// after it only walk the queue again, so an idle runner's long poll
+	// costs one sweep, not one every pollInterval (§12.3).
+	lease := s.eng.Lease
 	for {
 		if r.Context().Err() != nil {
 			return // the runner went away
 		}
-		grant, err := s.eng.Lease(r.Context(), runnerID, req.Harnesses, req.Labels)
+		grant, err := lease(r.Context(), runnerID, req.Harnesses, req.Labels)
+		lease = s.eng.LeaseAgain
 		if err != nil {
 			if r.Context().Err() != nil {
 				return // the runner went away mid-poll; no grant was kept
@@ -105,6 +111,10 @@ func (s *Server) handleLease(w http.ResponseWriter, r *http.Request, runnerID in
 			return
 		}
 		if grant != nil {
+			if grant.FreshErr != nil {
+				s.log.WarnContext(r.Context(), "api: compose the foreman turn's fresh prompt failed",
+					"job_id", grant.JobID, "project_id", grant.ProjectID, "err", grant.FreshErr)
+			}
 			writeJSON(w, http.StatusOK, struct {
 				Job *jobGrant `json:"job"`
 			}{jobGrantOf(grant)})
@@ -197,20 +207,7 @@ func (s *Server) handleComplete(w http.ResponseWriter, r *http.Request, runnerID
 			"outcome must be stalled, time_cap, held, not ready or ready, with a result")
 		return
 	}
-	c := engine.Completion{
-		Usage:       req.Usage,
-		WallSeconds: req.WallSeconds,
-		Result:      req.Result,
-		Error:       req.Error,
-		CheckResult: req.CheckResult,
-		CheckRecord: req.CheckRecord,
-		SessionID:   req.SessionID,
-		Outcome:     req.Outcome,
-		ErrorKind:   req.ErrorKind,
-		LimitUntil:  req.LimitUntil,
-
-		StaleDropped: req.StaleDropped,
-	}
+	c := req.completion()
 	ans, err := s.eng.Complete(r.Context(), runnerID, req.JobID, req.LeaseID, c)
 	if err != nil {
 		s.writeInternal(w, r, fmt.Sprintf("complete job %d", req.JobID), err)
@@ -229,7 +226,11 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request, runnerID 
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	ans, err := s.eng.Release(r.Context(), runnerID, req.JobID, req.LeaseID, req.Reason)
+	release := s.eng.Release
+	if req.Cut {
+		release = s.eng.ReleaseCut
+	}
+	ans, err := release(r.Context(), runnerID, req.JobID, req.LeaseID, req.Reason)
 	if err != nil {
 		s.writeInternal(w, r, fmt.Sprintf("release job %d", req.JobID), err)
 		return
@@ -423,27 +424,65 @@ type completeRequest struct {
 	// readers anywhere. The runner uploads artifacts through
 	// /v1/runner/artifacts (§9), which stores them itself; an
 	// "artifacts" field here is ignored.
-	Outcome     string `json:"outcome,omitempty"`
+	Outcome string `json:"outcome,omitempty"`
+	// PushStarted and PushClear are a release push's answer to whether its
+	// git push began and whether the attempt gave a clear answer.
+	PushStarted bool   `json:"push_started,omitempty"`
+	PushClear   bool   `json:"push_clear,omitempty"`
 	CheckResult string `json:"check_result"`
 	// CheckRecord is, beside a passing check, the digest of the check
 	// command and setup the job ran (§7.1 "An identical tree is not
 	// checked again"); the engine keeps it on the job.
 	CheckRecord string `json:"check_record,omitempty"`
 	SessionID   string `json:"session_id"`
-	// ErrorKind and LimitUntil ride with an error: the failure's kind —
-	// the CLI's own, or the job's infrastructure (a failed setup §5.7,
-	// a fetch that could not be done §5.1) — and, for a limit, its
-	// reset time (§4.4).
+	// ErrorKind, LimitUntil and LimitModel ride with an error: the failure's
+	// kind — the CLI's own, or the job's infrastructure (a failed setup §5.7,
+	// a fetch that could not be done §5.1) — and, for a limit, its reset time
+	// and the model line its own phrase named (§4.4).
 	ErrorKind  string `json:"error_kind,omitempty"`
 	LimitUntil string `json:"limit_until,omitempty"`
+	LimitModel string `json:"limit_model,omitempty"`
+	// PromptSize and PromptLimit ride with the error kind prompt_too_big
+	// (§5.2): the size that could not be started and the system's limit
+	// on one argument, in bytes, the limit left out when no single
+	// argument was over it; omitted on every other completion.
+	PromptSize  int64 `json:"prompt_size,omitempty"`
+	PromptLimit int64 `json:"prompt_limit,omitempty"`
 	// StaleDropped names the target whose stale waiting ref a land job
 	// deleted (§7.1).
 	StaleDropped string `json:"stale_dropped,omitempty"`
 }
 
+// completion is the request's outcome as the engine takes it.
+func (req completeRequest) completion() engine.Completion {
+	c := engine.Completion{
+		Usage:       req.Usage,
+		WallSeconds: req.WallSeconds,
+		Result:      req.Result,
+		Error:       req.Error,
+		CheckResult: req.CheckResult,
+		CheckRecord: req.CheckRecord,
+		SessionID:   req.SessionID,
+		Outcome:     req.Outcome,
+		PushStarted: req.PushStarted,
+		PushClear:   req.PushClear,
+		ErrorKind:   req.ErrorKind,
+		LimitUntil:  req.LimitUntil,
+		LimitModel:  req.LimitModel,
+		PromptSize:  req.PromptSize,
+		PromptLimit: req.PromptLimit,
+
+		StaleDropped: req.StaleDropped,
+	}
+	return c
+}
+
 type releaseRequest struct {
 	jobLeaseRequest
 	Reason string `json:"reason"`
+	// Cut marks the release of a job the runner's own shutdown cut
+	// (§5.1): queued again with no exclusion window.
+	Cut bool `json:"cut,omitempty"`
 }
 
 // jobGrant is a lease grant as the runner receives it (§12.3): the job
@@ -481,7 +520,8 @@ type jobGrant struct {
 	CheckCmd     string `json:"check_cmd"`
 	// Permission is the picked agent's resolved permission= value (§5.2),
 	// which the runner hands the harness as its own permission mode; empty
-	// when the agent has none to pass. A review's grant carries it as well.
+	// when the agent has none to pass. A review's grant carries it as well;
+	// a foreman turn's carries none.
 	Permission string `json:"permission,omitempty"`
 	// ToolGrants are the task's per-task tool grants (§6.1), the Claude
 	// Code permission patterns its worker is granted; empty when the task
@@ -499,6 +539,10 @@ type jobGrant struct {
 	// CheckTimeoutMinutes is the project's check_timeout_minutes, the bound
 	// on one check; absent (zero) from an older engine means 10.
 	CheckTimeoutMinutes int `json:"check_timeout_minutes,omitempty"`
+	// CheckMaxParallel is the project's check_max_parallel, how many of the
+	// project's checks may run at once on one runner; absent (zero) means
+	// no cap of the project's own.
+	CheckMaxParallel int `json:"check_max_parallel,omitempty"`
 	// ExtraRepos are the read-only repositories (§5.8) the runner checks
 	// out beside the worktree; each carries the credential-free URL to
 	// fetch from. Empty when the task has none.
@@ -515,11 +559,18 @@ type jobGrant struct {
 	// merges its head into the worktree before the worker starts. Empty for
 	// every other job.
 	ConflictRef string `json:"conflict_ref,omitempty"`
-	// SeedBranch is the branch a stop-running restart's fresh work job
-	// starts its worktree from (§5.6): the stopped run's pushed branch,
-	// whose head the worktree is built at instead of BaseRef's. Empty for
-	// every other job.
+	// SeedBranch is the branch a stop-running restart's fresh work job or
+	// an answer's fix job starts its worktree from (§5.6, §5.4): the stopped
+	// run's pushed branch or the asking run's salvage, whose head replaces
+	// BaseRef's as the start. Empty for every other job.
 	SeedBranch string `json:"seed_branch,omitempty"`
+	// IsAnswer marks the fix job that carries the foreman's answer (§3):
+	// the runner runs its worker even when a conflict merge is clean, so
+	// the answer reaches it. False on every other job.
+	IsAnswer bool `json:"is_answer,omitempty"`
+	// AnswerMergeAborted says the asking run's salvage aborted an
+	// unfinished merge, so the answer's prompt names the lost resolutions.
+	AnswerMergeAborted bool `json:"answer_merge_aborted,omitempty"`
 	// Branch is the branch the engine names a work or fix job to work
 	// on (§5.1): the worktree is built on it and the run's work is
 	// pushed to it. Empty for a review and a foreman turn — and for an
@@ -540,7 +591,9 @@ type jobGrant struct {
 	LandTarget string `json:"land_target,omitempty"`
 	// DefaultBranch is, for a land job (§7.1), the branch a missing land
 	// target is created from; for a foreman turn and a plan review, the
-	// branch their BaseRef (the land target) falls back to. Empty for
+	// branch their BaseRef (the land target) falls back to; for a
+	// standalone review, the project's default branch beside its BaseRef,
+	// the land target the reviewed branch is diffed against. Empty for
 	// every other kind.
 	DefaultBranch string `json:"default_branch,omitempty"`
 	// LandCommit is, for a land job's push phase (§7.1), the commit the
@@ -577,6 +630,13 @@ type jobGrant struct {
 	// refs/brigada/land/<target> before it stacks. False for the push
 	// phase and every other kind.
 	DropWaitingRef bool `json:"drop_waiting_ref,omitempty"`
+	// DropWaitingCommit names the forgotten commit a marked drop applies
+	// to. Empty keeps the unconditional drop of older runners.
+	DropWaitingCommit string `json:"drop_waiting_commit,omitempty"`
+	// Release is, on a release job's grant (§7.1), the release, its phase,
+	// its commit and the candidate branches the phase may delete; nil on
+	// every other grant.
+	Release *engine.ReleaseGrant `json:"release,omitempty"`
 	// LandBatch marks a batch land job's squash phase (§7.1, §12.3):
 	// LandMembers names every member the batch owns, in batch order, and
 	// the runner lands them as one stack with one push.
@@ -592,10 +652,11 @@ type jobGrant struct {
 	LandMessage     *engine.LandMessage `json:"land_message,omitempty"`
 	Attempt         int64               `json:"attempt"`
 	ResumeSessionID string              `json:"resume_session_id"`
+	FreshPrompt     string              `json:"fresh_prompt,omitempty"`
 	// SessionGen is the task's session generation (§5.1): the attempt
 	// the lease joined, counted in the task's restarts. The runner names
 	// the worktree path a resumed session needs from it — one path per
-	// task, role and generation — so a fix round runs where its work job
+	// task and generation — so a fix round runs where its work job
 	// did. 0 on a foreman turn and a task-less review.
 	SessionGen int64 `json:"session_gen"`
 	// ForemanToken is the lease-scoped foreman token (§12.1): minted with
@@ -637,11 +698,14 @@ func jobGrantOf(g *engine.LeaseGrant) *jobGrant {
 		RetroFiles:          g.RetroFiles,
 		Setup:               g.Setup,
 		CheckTimeoutMinutes: g.CheckTimeoutMinutes,
+		CheckMaxParallel:    g.CheckMaxParallel,
 		ExtraRepos:          g.ExtraRepos,
 		ReviewBranch:        g.ReviewBranch,
 		ReviewSince:         g.ReviewSince,
 		ConflictRef:         g.ConflictRef,
 		SeedBranch:          g.SeedBranch,
+		IsAnswer:            g.IsAnswer,
+		AnswerMergeAborted:  g.AnswerMergeAborted,
 		Branch:              g.Branch,
 		ApprovedHead:        g.ApprovedHead,
 		ApprovedCheck:       g.ApprovedCheck,
@@ -655,12 +719,15 @@ func jobGrantOf(g *engine.LeaseGrant) *jobGrant {
 		SkipLandReady:       g.SkipLandReady,
 		LandRecheck:         g.LandRecheck,
 		DropWaitingRef:      g.DropWaitingRef,
+		DropWaitingCommit:   g.DropWaitingCommit,
+		Release:             g.Release,
 		LandBatch:           g.LandBatch,
 		LandMembers:         g.LandMembers,
 		SweepTaskIDs:        g.SweepTaskIDs,
 		LandMessage:         g.LandMessage,
 		Attempt:             g.Attempt,
 		ResumeSessionID:     g.ResumeSessionID,
+		FreshPrompt:         g.FreshPrompt,
 		SessionGen:          g.SessionGen,
 		ForemanToken:        g.ForemanToken,
 		Effort:              g.Effort,

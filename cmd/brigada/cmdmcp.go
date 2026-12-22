@@ -55,11 +55,33 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if token == "" {
 		return fail(stderr, fmt.Errorf("mcp: %s is not set: the harness's MCP config carries the foreman token in it", mcp.EnvToken))
 	}
+	return serveSocketBridge(ctx, socket, token, os.Stdin, os.Stdout, stderr)
+}
+
+// serveSocketBridge learns the token's identity from the engine, then
+// serves the offer that identity gets on in and out.
+func serveSocketBridge(ctx context.Context, socket, token string, in io.Reader, out, stderr io.Writer) int {
+	client := api.NewClient(socket, token)
 	srv := &mcp.Server{
-		Client: api.NewClient(socket, token),
+		Client: client,
 		Log:    slog.New(slog.NewTextHandler(stderr, nil)),
 	}
-	if err := srv.Serve(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
+	// The bridge learns who it serves before it serves (§12.2): only a
+	// foreman or client token gets an offer; any other answer fails the
+	// start, never an unfiltered offer. A foreman keeps the nil offer,
+	// which is the foreman's tools.
+	who, err := client.Whoami(ctx)
+	if err != nil {
+		return fail(stderr, fmt.Errorf("mcp: cannot learn the token's identity from the engine (GET /v1/whoami): %w", err))
+	}
+	switch who.Kind {
+	case "foreman":
+	case "client":
+		srv.Tools = mcp.ClientTools
+	default:
+		return fail(stderr, fmt.Errorf("mcp: the engine says the token's kind is %q: want foreman or client", who.Kind))
+	}
+	if err := srv.Serve(ctx, in, out); err != nil && ctx.Err() == nil {
 		return fail(stderr, fmt.Errorf("mcp: %w", err))
 	}
 	return 0
@@ -70,7 +92,10 @@ func runMCP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 // offers the selector's tools (ClientTools, CoordinatorTools) and bears
 // the client token from the state directory's token file, never a
 // foreman token. The engine starts on demand like for any client
-// command; its notes go to stderr, since stdout is the protocol's.
+// command; its notes go to stderr, since stdout is the protocol's. On the
+// state directory a job's environment marks it starts no engine, and its
+// writes are refused as tool errors (§5.8): the token is the user's, not
+// the job's.
 func runBridgeMCP(ctx context.Context, common *commonFlags, offer []mcp.Tool, stderr io.Writer) int {
 	rt, code := resolveRuntime(common, stderr)
 	if code != 0 {

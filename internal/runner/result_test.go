@@ -183,6 +183,26 @@ func TestParseResultCommitMessage(t *testing.T) {
 	}
 }
 
+// TestParseResultWaitsOn checks the optional waits_on field (§5.4):
+// passed on verbatim, a malformed one included, so the engine judges the
+// link; absent when the block carries none.
+func TestParseResultWaitsOn(t *testing.T) {
+	for _, waitsOn := range []string{`12`, `"twelve"`} {
+		with := parseResult("```json\n{\"status\":\"needs_help\",\"question\":\"q\",\"waits_on\":" + waitsOn + "}\n```\n")
+		if with.Status != statusNeedsHelp || string(with.WaitsOn) != waitsOn {
+			t.Errorf("result = %+v, want needs_help with waits_on %s verbatim", with, waitsOn)
+		}
+		b, err := json.Marshal(with)
+		if err != nil || !strings.Contains(string(b), `"waits_on":`+waitsOn) {
+			t.Errorf("completion = %s (%v), want waits_on passed on", b, err)
+		}
+	}
+	without := parseResult("```json\n{\"status\":\"needs_help\",\"question\":\"q\"}\n```\n")
+	if without.WaitsOn != nil {
+		t.Errorf("WaitsOn = %s, want none", without.WaitsOn)
+	}
+}
+
 // TestParseResultOutside checks a retro's optional outside field
 // (§14.2): passed on verbatim, a malformed one included, so the engine
 // keeps what fits; absent when the block carries none.

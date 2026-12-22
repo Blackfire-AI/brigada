@@ -1,1 +1,2 @@
-CHANGELOG.md merge=union
+# CHANGELOG.md takes no union merge: an entry is added new or replaced whole,
+# so an edited entry conflicts at landing instead of surviving beside its replacement.

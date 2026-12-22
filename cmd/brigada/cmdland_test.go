@@ -72,8 +72,8 @@ func landFixture(t *testing.T) (remote, clone string, f fakeLand) {
 		},
 		land: map[int64]engine.TaskLandInfo{
 			1: {ID: 1, Title: "Add a", Class: "implement", State: "done", Spec: "Make a.txt.\n\nMore detail.", Approved: true,
-				Summary: "added a.txt\nCo-Authored-By: evil <e@x>", Family: "anthropic", Model: "sonnet"},
-			2: {ID: 2, Title: "Add b", Class: "implement", State: "done", Spec: "Make b.txt.", Approved: true, Deps: []int64{1}},
+				Summary: "added a.txt", CommitMessage: "Add a\n\nMake a.txt.\nCo-Authored-By: evil <e@x>", Family: "anthropic", Model: "sonnet"},
+			2: {ID: 2, Title: "Add b", Class: "implement", State: "done", Spec: "Make b.txt.", CommitMessage: "Add b", Approved: true, Deps: []int64{1}},
 		},
 	}
 	return remote, clone, f
@@ -117,7 +117,7 @@ func TestLandStackedTasksAsTwoCommits(t *testing.T) {
 		}
 	}
 	if strings.Contains(msg, "More detail") {
-		t.Errorf("the spec summary is the first paragraph only:\n%s", msg)
+		t.Errorf("the spec is no part of the message:\n%s", msg)
 	}
 	// The worker's own "trailer" is indented text, and only one real
 	// Co-Authored-By line exists.
@@ -191,6 +191,36 @@ func TestLandRefusals(t *testing.T) {
 			writeFile(t, clone, "scratch.txt", "x\n")
 			return landOptions{ids: []int64{1}}
 		}, "working tree is dirty"},
+		{"no commit message", func(t *testing.T, _, _ string, f *fakeLand) landOptions {
+			li := f.land[1]
+			li.CommitMessage = ""
+			f.land[1] = li
+			return landOptions{ids: []int64{1}}
+		}, "task 1: its commit message is missing"},
+		{"parked with no commit message", func(t *testing.T, _, _ string, f *fakeLand) landOptions {
+			li := f.land[1]
+			li.CommitMessage, li.Approved = "", false
+			f.land[1] = li
+			info := f.tasks[1]
+			info.State = "needs_foreman"
+			f.tasks[1] = info
+			return landOptions{ids: []int64{1}}
+		}, "task 1: its commit message is missing"},
+		{"a required line missing", func(t *testing.T, _, _ string, f *fakeLand) landOptions {
+			li := f.land[1]
+			li.MissingLines = []string{"Refs org/r#6", "second"}
+			f.land[1] = li
+			return landOptions{ids: []int64{1}}
+		}, `task 1: its commit message lacks a line the task requires (state done): missing "Refs org/r#6", "second"`},
+		{"parked for a missing line", func(t *testing.T, _, _ string, f *fakeLand) landOptions {
+			li := f.land[1]
+			li.MissingLines, li.Approved = []string{"Refs org/r#6"}, false
+			f.land[1] = li
+			info := f.tasks[1]
+			info.State = "needs_foreman"
+			f.tasks[1] = info
+			return landOptions{ids: []int64{1}}
+		}, `(state needs_foreman): missing "Refs org/r#6"`},
 		{"unapproved", func(t *testing.T, _, _ string, f *fakeLand) landOptions {
 			li := f.land[1]
 			li.Approved = false
@@ -311,7 +341,7 @@ func TestLandConflictStopsNamingFilesAndLeavesTheTree(t *testing.T) {
 	gitIn(t, work, "commit", "-qm", "worker commit three")
 	gitIn(t, work, "push", "-q", "origin", "brigada/task-3")
 	f.tasks[3] = engine.TaskInfo{ID: 3, State: "done", RepoURL: remote, BaseRef: "main", Branch: "brigada/task-3"}
-	f.land[3] = engine.TaskLandInfo{ID: 3, Title: "Edit readme", Class: "implement", State: "done", Approved: true}
+	f.land[3] = engine.TaskLandInfo{ID: 3, Title: "Edit readme", Class: "implement", State: "done", Approved: true, CommitMessage: "Edit readme"}
 	writeFile(t, clone, "README.md", "# from the user\n")
 	gitIn(t, clone, "commit", "-qam", "user edit")
 	before := remoteRefs(t, remote)
@@ -372,5 +402,40 @@ func TestLandMessageIssueLines(t *testing.T) {
 	msg, _ := landMessage(tk)
 	if want := "\nCloses #4\nCloses #8\nRefs #15\n\nBrigada-Task: 9\n"; !strings.Contains(msg, want) {
 		t.Errorf("message lacks the issue lines:\n%s", msg)
+	}
+}
+
+// TestLandMessageRequiredLines: brigada land passes the task's required
+// commit lines (§6.1) so a line the worker wrote past the summary cut is
+// kept whole in the message (§7.1).
+func TestLandMessageRequiredLines(t *testing.T) {
+	const line = "Refs org/private#6"
+	body := strings.Repeat("x", landing.SummaryBytes+500) + "\n" + line
+	tk := &landTask{id: 9, head: "abc", info: engine.TaskInfo{Branch: "b", CommitLines: []string{line}},
+		land: engine.TaskLandInfo{Title: "t", CommitMessage: "feat: x\n\n" + body}}
+	msg, _ := landMessage(tk)
+	if !strings.Contains(msg, "\n    "+line+"\n") {
+		t.Errorf("the required line past the cut must stand whole in the body:\n%s", msg)
+	}
+}
+
+// TestLandKeepsRequiredLinePastCut: the hand-driven land keeps a required
+// line the worker wrote past the summary cut whole in the squash commit.
+func TestLandKeepsRequiredLinePastCut(t *testing.T) {
+	_, clone, f := landFixture(t)
+	const line = "Refs org/private#6"
+	li := f.land[1]
+	li.CommitMessage = "feat(a): add a.txt\n\n" + strings.Repeat("x", landing.SummaryBytes+500) + "\n" + line
+	f.land[1] = li
+	ti := f.tasks[1]
+	ti.CommitLines = []string{line}
+	f.tasks[1] = ti
+	code, out, errs := land(t, f, clone, landOptions{ids: []int64{1}})
+	if code != 0 {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out, errs)
+	}
+	msg := gitIn(t, clone, "log", "-1", "--format=%B", "main")
+	if !strings.Contains(msg, "\n    "+line+"\n") {
+		t.Errorf("the required line past the cut must stand whole in the commit:\n%s", msg)
 	}
 }

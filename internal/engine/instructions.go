@@ -287,11 +287,16 @@ func statusGuidanceTx(tx *sql.Tx, project int64, withText bool) ([]StatusRoleIns
 			}
 			roles = append(roles, s)
 		}
+		// Each skill's use count comes from one grouped pass over the
+		// project's tasks: every task's skills are parsed once, not once
+		// per skill, and a task naming a skill twice counts once.
 		sr, err := tx.Query(`SELECT s.name, s.description, s.digest, s.tree_digest, s.source, s.retro_commit, s.replaced_digest,
-   (SELECT count(*) FROM tasks t JOIN plans p ON p.id = t.plan_id
-    WHERE p.project_id = s.project_id AND t.skills != '' AND EXISTS
-    (SELECT 1 FROM json_each(t.skills) j WHERE json_extract(j.value, '$.name') = s.name))
-   FROM skills s WHERE s.project_id = ? ORDER BY s.name`, p.id)
+   COALESCE(u.n, 0)
+   FROM skills s LEFT JOIN (
+    SELECT json_extract(j.value, '$.name') AS name, count(DISTINCT t.id) AS n
+    FROM tasks t JOIN plans p ON p.id = t.plan_id, json_each(t.skills) j
+    WHERE p.project_id = ? AND t.skills != '' GROUP BY 1) u ON u.name = s.name
+   WHERE s.project_id = ? ORDER BY s.name`, p.id, p.id)
 		if err != nil {
 			return nil, nil, err
 		}

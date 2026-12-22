@@ -319,7 +319,8 @@ func TestRoundsExhaustedParksTheTask(t *testing.T) {
 			e := newEnvCfg(t, func(c *Config) {
 				c.Caps.Tier = map[string]string{"author/anthropic-1": "heavy", "reviewer/google-1": "heavy"}
 			})
-			e.exec("UPDATE tasks SET effective_tier = 'heavy', effective_effort = 'high' WHERE id = ?", e.task)
+			// Isolate the round-cap assertion from the separate extra heavy attempt.
+			e.exec("UPDATE tasks SET effective_tier = 'heavy', effective_effort = 'high', heavy_retry_spent = 1 WHERE id = ?", e.task)
 			author := e.agented("author", "anthropic", "implement")
 			reviewer := e.agented("reviewer", "google", "implement", "review")
 			check, verdict := failCheck, ""
@@ -381,7 +382,8 @@ func TestRoundsExhaustedParksTheTask(t *testing.T) {
 			e := newEnvCfg(t, func(c *Config) {
 				c.Caps.Tier = map[string]string{"author/anthropic-1": "heavy", "reviewer/google-1": "heavy"}
 			})
-			e.exec("UPDATE tasks SET effective_tier = 'heavy', effective_effort = 'high' WHERE id = ?", e.task)
+			// Isolate the round-cap assertion from the separate extra heavy attempt.
+			e.exec("UPDATE tasks SET effective_tier = 'heavy', effective_effort = 'high', heavy_retry_spent = 1 WHERE id = ?", e.task)
 			author := e.agented("author", "anthropic", "implement")
 			reviewer := e.agented("reviewer", "google", "implement", "review")
 			e.exec("UPDATE tasks SET caps = ? WHERE id = ?", tc.caps, e.task)
@@ -413,7 +415,9 @@ func TestFixRoundsShareOneCount(t *testing.T) {
 		e := newEnvCfg(t, func(c *Config) {
 			c.Caps.Tier = map[string]string{"author/anthropic-1": "heavy", "reviewer/google-1": "heavy"}
 		})
-		e.exec("UPDATE tasks SET effective_tier = 'heavy', effective_effort = 'high' WHERE id = ?", e.task)
+		// These cases end at heavy/high; keep the extra heavy attempt out of
+		// the assertion about how the two fix-round budgets share one count.
+		e.exec("UPDATE tasks SET effective_tier = 'heavy', effective_effort = 'high', heavy_retry_spent = 1 WHERE id = ?", e.task)
 		e.exec("UPDATE tasks SET caps = ? WHERE id = ?", caps, e.task)
 		return e, e.agented("author", "anthropic", "implement"), e.agented("reviewer", "google", "implement", "review")
 	}
@@ -868,6 +872,9 @@ func TestFailedResultStepsTheEffortFirst(t *testing.T) {
 	}
 	if got, _ := checkEventText(evTaskEffortBumped, p); got != "task effort medium -> high: failed" {
 		t.Errorf("effort bump text = %q", got)
+	}
+	if p, ok := e.eventPayloadOf(evTaskRestarted); !ok || p.RestartClass != restartEscalation {
+		t.Errorf("restart event = %+v (%t), want the escalation's class", p, ok)
 	}
 	// Neither step wakes the foreman: only the final park does.
 	if n := e.int("SELECT COUNT(*) FROM foreman_inbox"); n != 1 {

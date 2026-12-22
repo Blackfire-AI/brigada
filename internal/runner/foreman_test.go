@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
+	"github.com/Blackfire-AI/brigada/internal/adapter/claude"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/foreman"
 	"github.com/Blackfire-AI/brigada/internal/runnerstate"
@@ -40,11 +41,18 @@ func (e *testEnv) setForeman(harness, model string) {
 	}
 }
 
-// submitForemanTurn wakes the project's foreman with the events, as
-// the engine will for a judgment event (§4.2 item 2).
+// submitForemanTurn queues a turn through production's manual submit path.
 func (e *testEnv) submitForemanTurn(events ...string) engine.SubmitResult {
 	e.t.Helper()
-	res, err := e.eng.SubmitForemanTurn(e.ctx, e.project, events)
+	res, err := e.eng.Submit(e.ctx, engine.SubmitParams{
+		Key:       "foreman:" + strconv.FormatInt(e.project, 10),
+		ProjectID: e.project,
+		Kind:      engine.KindForeman,
+		Mode:      engine.ModeSession,
+		Prompt:    foreman.Instructions() + "\n" + foreman.ComposeTurnPrompt(events),
+		Harness:   e.strOf("SELECT foreman_harness FROM projects WHERE id = ?", e.project),
+		Model:     e.strOf("SELECT foreman_model FROM projects WHERE id = ?", e.project),
+	})
 	if err != nil {
 		e.t.Fatalf("submit foreman turn: %v", err)
 	}
@@ -860,6 +868,77 @@ echo '{"type":"result","text":"started fresh"}'
 		return tx.QueryRow("SELECT COALESCE(harness_session_id, '') FROM sessions WHERE key = ?", key).Scan(&session)
 	}); err != nil || session != "fresh-sess" {
 		t.Errorf("session write-back = %q (%v), want fresh-sess", session, err)
+	}
+}
+
+// TestRunnerForemanTurnStartsFreshWhenClaudeResumeRejectsNonUUID: a key
+// holding a session id that is not a UUID is refused by Claude Code's own
+// --resume. Through the real claude adapter, with both streams of 2.1.350
+// and exit 1, the turn starts fresh once in the same job and stores the
+// new id, leaving the agent ready.
+func TestRunnerForemanTurnStartsFreshWhenClaudeResumeRejectsNonUUID(t *testing.T) {
+	t.Parallel()
+	e := newTestEnv(t, engine.Config{})
+	e.seedProject("")
+	e.setForeman("claude", "sonnet")
+	key := "foreman:" + strconv.FormatInt(e.project, 10)
+	if err := e.update(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO sessions (key, harness_session_id, state, created_at)
+			VALUES (?, 'ses_0123456789abcdefghijklmnop', 'active', '2026-01-01T00:00:00Z')`, key)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	turn := e.submitForemanTurn("a wake with an opencode session id stored")
+
+	worker := `
+cat > /dev/null
+resume=
+prev=
+for arg in "$@"; do
+  if [ "$prev" = "--resume" ]; then resume=$arg; fi
+  prev=$arg
+done
+printf '%s\n' "$resume" >> resumes.txt
+if [ -n "$resume" ]; then
+  echo 'Error: --resume requires a valid session ID or session title when used with --print. Usage: claude -p --resume <session-id|title>. Provided value "ses_0123456789abcdefghijklmnop" is not a UUID and does not match any session title.' >&2
+  cat <<'EOF_JSON'
+{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"ses_fresh_before_resume","errors":["Error: --resume requires a valid session ID or session title when used with --print. Usage: claude -p --resume <session-id|title>. Provided value \"ses_0123456789abcdefghijklmnop\" is not a UUID and does not match any session title."]}
+EOF_JSON
+  exit 1
+fi
+echo '{"type":"system","subtype":"init","session_id":"fresh-claude-sess"}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"started fresh in place","session_id":"fresh-claude-sess"}'
+`
+	script := writeWorkerScript(t, worker)
+	p := e.startRunner(script, 100*time.Millisecond, func(cfg *Config) {
+		cfg.Agents[0].Adapter = "claude"
+		cfg.Agents[0].Harness = "claude"
+		cfg.Agents[0].Model = "sonnet"
+		cfg.Adapters[0] = &claude.Adapter{Binary: script}
+	})
+	defer p.stop(t)
+
+	done := e.waitJob(turn.JobID, func(j *engine.JobInfo) bool {
+		return j.Status == "done" || j.Status == "failed"
+	})
+	if done.Status != "done" {
+		t.Fatalf("foreman turn = %+v result=%s; want done after starting fresh in place", done, done.Result)
+	}
+	if res := e.workerResult(done); res.Status != "done" || res.Summary != "started fresh in place" {
+		t.Errorf("turn result = %+v, want done with the fresh run's message", res)
+	}
+	if got := strings.Split(strings.TrimSuffix(e.scratchFile("resumes.txt"), "\n"), "\n"); !slices.Equal(got, []string{"ses_0123456789abcdefghijklmnop", ""}) {
+		t.Errorf("resume ids tried = %q, want the stored non-UUID id, then none", got)
+	}
+	var session string
+	if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+		return tx.QueryRow("SELECT COALESCE(harness_session_id, '') FROM sessions WHERE key = ?", key).Scan(&session)
+	}); err != nil || session != "fresh-claude-sess" {
+		t.Errorf("session write-back = %q (%v), want fresh-claude-sess", session, err)
+	}
+	if n := e.int64Of("SELECT COUNT(*) FROM agents WHERE health != 'ready'"); n != 0 {
+		t.Errorf("%d agents were marked unhealthy by the refused resume", n)
 	}
 }
 

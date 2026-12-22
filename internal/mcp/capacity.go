@@ -40,6 +40,9 @@ func callCapacity(ctx context.Context, c *api.Client, _ json.RawMessage) (string
 		}
 		quota := a.Quota
 		if a.Quota == "cooling" {
+			if a.CoolingModel != "" {
+				quota += " " + a.CoolingModel
+			}
 			quota += " until " + a.CoolingUntil
 		}
 		// An explicit tools= scope is shown as the alias still changes what
@@ -72,6 +75,9 @@ func callCapacity(ctx context.Context, c *api.Client, _ json.RawMessage) (string
 		}
 		state := p.State
 		if p.State == engine.PinCooling {
+			if p.CoolingModel != "" {
+				state += " " + p.CoolingModel
+			}
 			state += " until " + p.CoolingUntil
 		}
 		held := ""

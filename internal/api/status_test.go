@@ -11,6 +11,7 @@ import (
 	"github.com/Blackfire-AI/brigada/internal/defaults"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/prompt"
+	"github.com/Blackfire-AI/brigada/internal/version"
 )
 
 // TestStatusEndpoint covers /v1/status (§13): the engine's own state —
@@ -28,12 +29,16 @@ func TestStatusEndpoint(t *testing.T) {
 		t.Fatalf("client reads status: %d %s", code, data)
 	}
 	st := decode[struct {
-		Pid       int64          `json:"pid"`
-		StartedAt string         `json:"started_at"`
-		Jobs      map[string]int `json:"jobs"`
+		Pid           int64          `json:"pid"`
+		StartedAt     string         `json:"started_at"`
+		EngineVersion string         `json:"engine_version"`
+		Jobs          map[string]int `json:"jobs"`
 	}](t, data)
 	if st.Pid != 0 || st.StartedAt != "" {
 		t.Errorf("instance = %d/%q, want unrecorded zeros", st.Pid, st.StartedAt)
+	}
+	if st.EngineVersion != version.String() {
+		t.Errorf("engine_version = %q, want the running binary's version %q", st.EngineVersion, version.String())
 	}
 	if st.Jobs["queued"] != 1 {
 		t.Errorf("jobs = %v, want the one queued job counted", st.Jobs)
@@ -403,5 +408,99 @@ func TestStatusEndpointReportsSince(t *testing.T) {
 		if code, _, _ := e.do(http.MethodGet, "/v1/status?reports_since="+bad, "alice", "", nil); code != http.StatusBadRequest {
 			t.Errorf("reports_since=%s: %d, want 400", bad, code)
 		}
+	}
+}
+
+// TestStatusEndpointBoundsVeryLongReportPreview covers /v1/status's
+// report preview (§3, §10): a 200-line report reaches the API as its
+// first five lines with the exact pointer to the job's history (§9),
+// within the engine's 500-byte preview bound, while reports_since=0
+// returns the whole text behind that pointer.
+func TestStatusEndpointBoundsVeryLongReportPreview(t *testing.T) {
+	e := newEnv(t)
+	now := e.clock.Now().UTC().Format(engine.TimeLayout)
+	const job = 41
+	lines := make([]string, 200)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("line %d", i+1)
+	}
+	report := strings.Join(lines, "\n")
+	e.exec(`INSERT INTO jobs (id, project_id, kind, key, mode, prompt, status, created_at, updated_at)
+		VALUES (?, ?, 'foreman', 'report:41', 'fresh', '', 'done', ?, ?)`, job, e.project1, now, now)
+	e.exec(`INSERT INTO events (kind, project_id, job_id, payload, created_at)
+		VALUES ('foreman_report', ?, ?, ?, ?)`, e.project1, job, fmt.Sprintf(`{"report":%q}`, report), now)
+
+	code, _, data := e.do(http.MethodGet, "/v1/status", "alice", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("read status: %d %s", code, data)
+	}
+	st := decode[engine.StatusInfo](t, data)
+	if st.Report == nil {
+		t.Fatal("the status carries no report, want the very long one")
+	}
+	pointer := "… (full: brigada history --job 41)"
+	want := "line 1\nline 2\nline 3\nline 4\nline 5" + pointer
+	if st.Report.Text != want {
+		t.Errorf("report text = %q, want the first five lines with the pointer:\n%q", st.Report.Text, want)
+	}
+	if len(st.Report.Text) > 500+len(pointer) {
+		t.Errorf("report preview runs %d bytes, want at most %d", len(st.Report.Text), 500+len(pointer))
+	}
+	if st.Report.JobID != job || st.Report.EventID == 0 {
+		t.Errorf("report job/event = %d/%d, want job %d with its event id", st.Report.JobID, st.Report.EventID, job)
+	}
+
+	code, _, data = e.do(http.MethodGet, "/v1/status?reports_since=0", "alice", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("read reports_since=0: %d %s", code, data)
+	}
+	every := decode[engine.StatusInfo](t, data)
+	if len(every.Reports) != 1 || every.Reports[0].EventID != st.Report.EventID ||
+		every.Reports[0].JobID != job || every.Reports[0].Text != report {
+		t.Errorf("reports since 0 = %+v, want the whole report of event %d", every.Reports, st.Report.EventID)
+	}
+}
+
+// TestStatusEndpointAgentsFlag covers `agents` on /v1/status (§10): a
+// project's view lists no broken agent of its own, and the flag adds
+// them, so `brigada top --project` reads its queue and the agents in one
+// status call; a walled foreman's view stays its project's.
+func TestStatusEndpointAgentsFlag(t *testing.T) {
+	e := newEnv(t)
+	runner := NewClient(e.srv.Listener.Addr().String(), e.secrets["r1"])
+	if err := runner.Register(e.ctx, []Agent{{Adapter: "claude", Harness: "claude", Model: "m", Classes: []string{"implement"}}}, 0); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	e.exec("UPDATE agents SET health = 'broken', health_reason = 'auth'")
+	agentsOf := func(items []engine.NeedsYouItem) int {
+		n := 0
+		for _, it := range items {
+			if it.Kind == "agent" {
+				n++
+			}
+		}
+		return n
+	}
+	reader := NewClient(e.srv.Listener.Addr().String(), e.secrets["alice"]).ProjectReader(e.project1)
+	plain, err := reader.Status(e.ctx)
+	if err != nil {
+		t.Fatalf("project status: %v", err)
+	}
+	if n := agentsOf(plain.NeedsYou); n != 0 {
+		t.Errorf("project status lists %d agents, want none without the flag", n)
+	}
+	with, err := reader.StatusWithAgents(e.ctx)
+	if err != nil {
+		t.Fatalf("project status with agents: %v", err)
+	}
+	if n := agentsOf(with.NeedsYou); n != 1 {
+		t.Errorf("project status with agents lists %d agents, want the broken one: %+v", n, with.NeedsYou)
+	}
+	code, _, data := e.do(http.MethodGet, "/v1/status?agents=1", "foreman1", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("the foreman reads status: %d %s", code, data)
+	}
+	if n := agentsOf(decode[engine.StatusInfo](t, data).NeedsYou); n != 0 {
+		t.Errorf("the walled foreman's status lists %d agents, want none", n)
 	}
 }

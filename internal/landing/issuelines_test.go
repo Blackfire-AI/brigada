@@ -79,3 +79,28 @@ func TestMessageIssueLinesOverBoundKeepsEverything(t *testing.T) {
 		t.Errorf("the body must go whole before anything else is cut:\n%.200s", msg)
 	}
 }
+
+// TestMissingLines: a required line must be a whole line of the body as
+// Message writes it: not the subject, not part of a line; a line written
+// whole anywhere in the body is found, even past the summary cut.
+func TestMissingLines(t *testing.T) {
+	const line = "Refs org/r#6"
+	for name, c := range map[string]struct {
+		msg  string
+		want bool // the line is found
+	}{
+		"own line":       {"s\n\nbody\n\n" + line, true},
+		"crlf, indented": {"s\r\n\r\n  " + line + "  \r\n", true},
+		"subject":        {line, false},
+		"part of a line": {"s\n\nsee " + line, false},
+		"absent":         {"s\n\nbody", false},
+		"past the cut":   {"s\n\n" + strings.Repeat("x", SummaryBytes) + "\n" + line, true},
+	} {
+		if got := len(MissingLines(c.msg, []string{line})) == 0; got != c.want {
+			t.Errorf("%s: found = %v, want %v", name, got, c.want)
+		}
+	}
+	if got := MissingLines("s", nil); got != nil {
+		t.Errorf("no required lines: %q", got)
+	}
+}

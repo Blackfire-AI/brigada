@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Blackfire-AI/brigada/internal/version"
 )
 
 // addPlan seeds one plan in the named project — the tests' shortcut for
@@ -470,6 +472,54 @@ func TestStatusCutsALongSingleLineReport(t *testing.T) {
 	}
 }
 
+// TestStatusCutsAVeryLongReportToAPreview covers the line cut of a very
+// long foreman report (§3, §10): however many lines the report has, the
+// status preview stays bounded to the first statusReportLines lines and
+// ends with the exact pointer to the history job that keeps the whole
+// report (§9).
+func TestStatusCutsAVeryLongReportToAPreview(t *testing.T) {
+	e := newEnv(t)
+	const job = 42
+	lines := make([]string, 200)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("line %d of a very long foreman report", i+1)
+	}
+	report := strings.Join(lines, "\n")
+	e.exec(`INSERT INTO jobs (id, project_id, kind, key, mode, prompt, status, created_at, updated_at)
+		VALUES (?, ?, 'foreman', 'report:42', 'fresh', '', 'done', ?, ?)`,
+		job, e.project, fmtTime(e.clock.Now()), fmtTime(e.clock.Now()))
+	e.exec(`INSERT INTO events (kind, project_id, job_id, payload, created_at)
+		VALUES (?, ?, 42, ?, ?)`, evForemanReport, e.project,
+		`{"report":`+mustJSON(report)+`}`, fmtTime(e.clock.Now()))
+
+	st, err := e.eng.Status(e.ctx, e.project)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if st.Report == nil {
+		t.Fatal("the status carries no report, want the very long one")
+	}
+	want := strings.Join(lines[:statusReportLines], "\n") + reportPointer(job)
+	if st.Report.Text != want {
+		t.Errorf("the report preview = %q, want the first %d lines with the pointer:\n%q",
+			st.Report.Text, statusReportLines, want)
+	}
+	if st.Report.JobID != job {
+		t.Errorf("the report's job = %d, want %d", st.Report.JobID, job)
+	}
+	if max := statusReportBytes + len(reportPointer(job)); len(st.Report.Text) > max {
+		t.Errorf("the report preview runs %d bytes, want at most %d", len(st.Report.Text), max)
+	}
+
+	whole, err := e.eng.ReportsSince(e.ctx, e.project, 0)
+	if err != nil {
+		t.Fatalf("reports since 0: %v", err)
+	}
+	if len(whole) != 1 || whole[0].JobID != job || whole[0].Text != report {
+		t.Errorf("the history behind the pointer = %+v, want the whole report of job %d", whole, job)
+	}
+}
+
 func TestStatusScopesToTheCallersProject(t *testing.T) {
 	e := newEnv(t)
 
@@ -648,5 +698,36 @@ func TestReportsSinceReadsWholeReportsAfterAnID(t *testing.T) {
 	page, err := e.eng.ReportsSince(e.ctx, e.project, all[1].EventID)
 	if err != nil || len(page) != ReportsSinceLimit || page[0].JobID != 50 {
 		t.Fatalf("a long backlog = %d reports from job %d, %v; want the oldest %d", len(page), page[0].JobID, err, ReportsSinceLimit)
+	}
+}
+
+// TestStatusForPlanOmitsVersions pins that StatusForPlan leaves both
+// version fields unset even when the unscoped status reports them.
+func TestStatusForPlanOmitsVersions(t *testing.T) {
+	e := newEnv(t)
+	const runnerBuild = "9.9.9-runner"
+	runnerID, err := e.eng.Register(e.ctx, "version-runner", 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.eng.SetRunnerVersion(runnerID, runnerBuild)
+
+	full, err := e.eng.Status(e.ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.EngineVersion != version.String() || len(full.RunnerVersions) != 1 || full.RunnerVersions[0].Version != runnerBuild {
+		t.Fatalf("unscoped versions = %q / %+v, want engine %q and runner %q", full.EngineVersion, full.RunnerVersions, version.String(), runnerBuild)
+	}
+
+	scoped, err := e.eng.StatusForPlan(e.ctx, 0, e.plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scoped.PlanScope == nil || scoped.PlanScope.PlanID != e.plan {
+		t.Fatalf("scoped plan_scope = %+v, want plan %d", scoped.PlanScope, e.plan)
+	}
+	if scoped.EngineVersion != "" || scoped.RunnerVersions != nil {
+		t.Errorf("plan-scoped versions = %q / %+v, want both unset", scoped.EngineVersion, scoped.RunnerVersions)
 	}
 }

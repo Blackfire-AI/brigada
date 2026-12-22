@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -56,14 +57,8 @@ func planReviewWanted(pr planReviewSettings, tasks []PlanTask) bool {
 	if !pr.On {
 		return false
 	}
-	if len(tasks) == 1 {
-		class := tasks[0].Class
-		if class == "" {
-			class = classImplement
-		}
-		if class == string(KindReview) {
-			return false
-		}
+	if len(tasks) == 1 && classOf(tasks[0].Class).SoloSkipsPlanReview {
+		return false
 	}
 	return true
 }
@@ -80,7 +75,10 @@ type planReviewSkillView struct {
 // planReviewTaskView is one task of the plan under review, as the input
 // names it: the spec verbatim, the check, the state, the class, the tier
 // and the effort, the graph — deps by name, the base and the continued
-// dep — the ordered skills the task named and its tool grants.
+// dep — the ordered skills the task named, its tool grants and the six
+// fields the foreman sets beside the spec. A landed task (Landed set) is
+// shown short: what it is, where it stands in the graph and the commit it
+// landed as.
 type planReviewTaskView struct {
 	ID       int64
 	Name     string
@@ -103,11 +101,22 @@ type planReviewTaskView struct {
 	// its worker (§6.1), nil for none; the reason for them is the spec's
 	// own text.
 	ToolGrants []string
+	// Landed is the full commit sha of a done task whose landing is
+	// pushed, "" for every other task.
+	Landed string
+	// CommitLines, Refs, Closes, WaitLanded, ReviewTier and ReviewEffort
+	// are the task's own fields (§6.1), each zero when not set.
+	CommitLines  []string
+	Refs         []int64
+	Closes       []int64
+	WaitLanded   bool
+	ReviewTier   string
+	ReviewEffort string
 }
 
 // planReviewPlanView is the plan under review: its id, title and tasks,
-// the engine's round caps and the project's approval controls (§6.3) the
-// shape section shows beside them.
+// the engine's round caps, its kept shape and the project's approval
+// controls (§6.3) the shape section shows beside them.
 type planReviewPlanView struct {
 	ID    int64
 	Title string
@@ -115,6 +124,10 @@ type planReviewPlanView struct {
 	// RoundCaps are the engine's round caps (§6.1) a task's caps
 	// override key by key.
 	RoundCaps RoundCaps
+	// Shape is the plan's kept shape (§6.2 "Plan shape"), the twelve
+	// fields as its rows stand, which the Plan shape: block shows in the
+	// status shape: line's spelling.
+	Shape PlanShape
 	// MaxTasks is the resolved approval_max_tasks (§6.3), 0 or negative
 	// when the count rule is off.
 	MaxTasks int
@@ -156,8 +169,10 @@ type planShape struct {
 // longest dependency chain; the expected invocations — the sum over the
 // tasks of one worker plus fix_rounds fix rounds plus review_rounds
 // review rounds, times the restart allowance (the restart cap plus one)
-// — and the planned verification runs, one per review-class task (a
-// branch review). Pure: the same view yields the same shape.
+// — and the planned verification runs (§6.2 "Verification runs"): one
+// per task whose class is review or whose wait_landed barrier is set,
+// whatever its class, a review task with the barrier still one. Pure:
+// the same view yields the same shape.
 func planShapeOf(v planReviewPlanView) planShape {
 	s := planShape{tasks: len(v.Tasks)}
 	idx := make(map[int64]int, len(v.Tasks))
@@ -204,11 +219,12 @@ func planShapeOf(v planReviewPlanView) planShape {
 		s.worker += allowance
 		s.fix += fix * allowance
 		s.review += review * allowance
-		class := t.Class
-		if class == "" {
-			class = classImplement
-		}
-		if class == string(KindReview) {
+		// A string compare kept on purpose: the review class's row in the
+		// class table (class.go) has no column for the structural shape's
+		// verify count. The barrier counts a task of any class, the
+		// review class with it included, once.
+		class := classOrDefault(t.Class)
+		if class == classReview || t.WaitLanded {
 			s.verify++
 		}
 	}
@@ -230,25 +246,44 @@ func approvalControlsText(maxTasks int, budget string) string {
 	return mt + ", " + b
 }
 
+// planReviewLandedNote says once why the landed tasks carry no spec.
+const planReviewLandedNote = "The specs of landed tasks are left out because that work has landed: the code at the named commit is the reference. " +
+	"If a named commit isn't in your checkout, name it in your verdict instead of guessing about it."
+
 // composePlanReviewInput builds the plan review's input (§6.2): the
-// plan — every task with its spec verbatim, its check, class, tier,
-// effort and place in the graph, and its state whenever it is not one
-// that has yet to run — and a summary of the project's other active
-// plans' tasks and branches, so the reviewer sees what the plan touches
-// beside itself. A round past the first also carries the previous
-// round's verdict and findings. A pure function: the same views render
-// the same input.
-func composePlanReviewInput(round int, plan planReviewPlanView, others []otherPlanView, prevVerdict, prevFindings string) string {
+// tasks the round covers (batch, nil or empty for the whole plan); the
+// plan — every task, a landed one short (writePlanReviewTask), its kept
+// shape as a Plan shape: block spelled as the status shape: line is, and,
+// for a round over an amendment's tasks, the growth summary beside it
+// (nil for a creation's round, which carries none); and a summary of the
+// project's other active plans' tasks and branches, so the reviewer sees
+// what the plan touches beside itself. A round past the first also
+// carries the previous round's verdict and findings. A pure function: the
+// same arguments render the same input.
+func composePlanReviewInput(round int, plan planReviewPlanView, batch []int64, others []otherPlanView, growth *GrowthSummary, prevVerdict, prevFindings string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Plan review input, round %d of %d.\n", round, maxPlanReviewRounds)
 	fmt.Fprintf(&b, "The plan under review is plan %d %q, %d tasks.\n", plan.ID, plan.Title, len(plan.Tasks))
-	// The plan's structural shape (§6.2): deterministic graph facts and
-	// the round caps, with the project's approval controls beside them.
-	// The reviewer recomputes the invocations from the formula stated.
-	shape := planShapeOf(plan)
-	fmt.Fprintf(&b, "Plan shape: %d tasks; critical path %s (the longest dependency chain); expected invocations %d; planned verification runs %d (review-class tasks).\n",
-		shape.tasks, countNoun(int64(shape.critical), "task"), shape.worker+shape.fix+shape.review, shape.verify)
+	b.WriteString(planReviewCoverage(plan, batch) + "\n")
+	// The plan's kept shape (§6.2 "Plan shape"): the twelve fields in the
+	// one spelling of the status shape: line (PlanShapeLine's fields), the
+	// estimate ranges included, so the two surfaces cannot drift. The
+	// reviewer recomputes the invocations from the formula stated. A
+	// round over an amendment carries its growth (§6.3 "Summaries and
+	// invariants") as the plan_amend result does, and the project's
+	// approval controls stand beside. Render-only: no gate or hold reads
+	// the block.
+	fmt.Fprintf(&b, "Plan shape: %s\n", planShapeFields(plan.Shape))
+	b.WriteString("critical_path is the longest dependency chain; verification_runs counts tasks of the review class and tasks whose wait_landed barrier is set, each once; an est_* range is a heuristic historical estimate, never a guarantee or a budget cap, or insufficient_history where too few finished tasks exist to estimate it.\n")
 	b.WriteString("Expected invocations are the sum over the tasks of (1 worker + fix_rounds fixes + review_rounds reviews), times the restart allowance (restart + 1).\n")
+	if growth != nil {
+		raw, err := json.Marshal(growth)
+		if err != nil {
+			// Unreachable: the summary holds numbers, strings and pointers.
+			raw = []byte(fmt.Sprintf("%+v", *growth))
+		}
+		fmt.Fprintf(&b, "Amendment growth, the plan's approved shape (baseline) against its kept shape after the amendment (current) and the dimensions over amendment_growth_max_pct's allowance (exceeded): %s\n", raw)
+	}
 	fmt.Fprintf(&b, "Approval controls: %s.\n", approvalControlsText(plan.MaxTasks, plan.Budget))
 	if prevVerdict != "" {
 		b.WriteString("\nThe previous round's verdict was " + prevVerdict + ".\n")
@@ -257,64 +292,11 @@ func composePlanReviewInput(round int, plan planReviewPlanView, others []otherPl
 		}
 		b.WriteString("\n")
 	}
+	if slices.ContainsFunc(plan.Tasks, func(t planReviewTaskView) bool { return t.Landed != "" }) {
+		b.WriteString("\n" + planReviewLandedNote + "\n")
+	}
 	for _, t := range plan.Tasks {
-		label := fmt.Sprintf("task %d", t.ID)
-		if t.Name != "" {
-			label += " " + t.Name
-		}
-		class := t.Class
-		if class == "" {
-			class = classImplement
-		}
-		tier := t.Tier
-		if tier == "" {
-			tier = adapter.TierStandard
-		}
-		effort := t.Effort
-		if effort == "" {
-			effort = "default"
-		}
-		// A round covers the plan's tasks whatever their state — an
-		// amendment of an active plan composes over done, running and
-		// settled tasks too — so a task that is not waiting to run
-		// names the state it is in and never reads as live work.
-		state := ""
-		if t.State != taskPending && t.State != taskReady {
-			state = ", state " + t.State
-		}
-		fmt.Fprintf(&b, "\n%s: class %s, tier %s, effort %s%s.\n", label, class, tier, effort, state)
-		if len(t.Deps) > 0 {
-			graph := "it waits on " + strings.Join(t.Deps, ", ")
-			if t.Base != "" {
-				graph += "; its work starts from " + t.Base
-			}
-			if t.Continue != "" {
-				graph += "; it continues " + t.Continue
-			}
-			b.WriteString(graph + ".\n")
-		}
-		check := t.Check
-		if check == "" {
-			check = "none"
-		}
-		b.WriteString("check: " + check + "\n")
-		if len(t.Skills) > 0 {
-			parts := make([]string, len(t.Skills))
-			for i, s := range t.Skills {
-				if s.Description != "" {
-					parts[i] = s.Name + " — " + s.Description
-				} else {
-					parts[i] = s.Name
-				}
-			}
-			b.WriteString("skills, in order: " + strings.Join(parts, "; ") + "\n")
-		} else {
-			b.WriteString("skills: none\n")
-		}
-		if len(t.ToolGrants) > 0 {
-			b.WriteString("tool grants: " + strings.Join(t.ToolGrants, ", ") + "\n")
-		}
-		b.WriteString("spec, verbatim:\n" + t.Spec + "\n")
+		writePlanReviewTask(&b, t)
 	}
 	if len(others) == 0 {
 		b.WriteString("\nThe project has no other active plans.\n")
@@ -323,10 +305,7 @@ func composePlanReviewInput(round int, plan planReviewPlanView, others []otherPl
 		for _, o := range others {
 			fmt.Fprintf(&b, "plan %d %q, %d tasks.\n", o.ID, o.Title, len(o.Tasks))
 			for _, t := range o.Tasks {
-				label := fmt.Sprintf("task %d", t.ID)
-				if t.Name != "" {
-					label += " " + t.Name
-				}
+				label := planReviewTaskLabel(t.ID, t.Name)
 				state := t.State
 				if t.Branch != "" {
 					state += ", branch " + t.Branch
@@ -336,6 +315,123 @@ func composePlanReviewInput(round int, plan planReviewPlanView, others []otherPl
 		}
 	}
 	return b.String()
+}
+
+// planReviewTaskLabel names a task in the input: its id, and its name
+// where it has one.
+func planReviewTaskLabel(id int64, name string) string {
+	label := fmt.Sprintf("task %d", id)
+	if name != "" {
+		label += " " + name
+	}
+	return label
+}
+
+// planReviewCoverage says which tasks the round covers: the batch's, in
+// the plan's order, or the whole plan when there is no batch.
+func planReviewCoverage(plan planReviewPlanView, batch []int64) string {
+	if len(batch) == 0 {
+		return "This round covers the whole plan."
+	}
+	var labels []string
+	for _, t := range plan.Tasks {
+		if slices.Contains(batch, t.ID) {
+			labels = append(labels, planReviewTaskLabel(t.ID, t.Name))
+		}
+	}
+	return "This round covers these tasks: " + strings.Join(labels, ", ") + "."
+}
+
+// writePlanReviewTask writes one task's entry. A landed task's is its
+// label, title, class, state, commit and dependencies. Every other
+// task's holds the class, tier, effort, the state when it is not one that
+// has yet to run, the dependencies, check, skills, tool grants, the six
+// fields that are set, and the spec verbatim.
+func writePlanReviewTask(b *strings.Builder, t planReviewTaskView) {
+	label := planReviewTaskLabel(t.ID, t.Name)
+	class := classOrDefault(t.Class)
+	var graph string
+	if len(t.Deps) > 0 {
+		graph = "it waits on " + strings.Join(t.Deps, ", ")
+		if t.Base != "" {
+			graph += "; its work starts from " + t.Base
+		}
+		if t.Continue != "" {
+			graph += "; it continues " + t.Continue
+		}
+		graph += ".\n"
+	}
+	if t.Landed != "" {
+		fmt.Fprintf(b, "\n%s %q: class %s, state %s, landed as %s.\n%s", label, t.Title, class, t.State, t.Landed, graph)
+		return
+	}
+	tier := t.Tier
+	if tier == "" {
+		tier = adapter.TierStandard
+	}
+	effort := t.Effort
+	if effort == "" {
+		effort = "default"
+	}
+	// A round's input holds the plan's tasks whatever their state — an
+	// amendment of an active plan composes over done, running and settled
+	// tasks too — so a task that is not waiting to run names the state it
+	// is in and never reads as live work.
+	state := ""
+	if t.State != taskPending && t.State != taskReady {
+		state = ", state " + t.State
+	}
+	fmt.Fprintf(b, "\n%s: class %s, tier %s, effort %s%s.\n%s", label, class, tier, effort, state, graph)
+	check := t.Check
+	if check == "" {
+		check = "none"
+	}
+	b.WriteString("check: " + check + "\n")
+	if len(t.Skills) > 0 {
+		parts := make([]string, len(t.Skills))
+		for i, s := range t.Skills {
+			if s.Description != "" {
+				parts[i] = s.Name + " — " + s.Description
+			} else {
+				parts[i] = s.Name
+			}
+		}
+		b.WriteString("skills, in order: " + strings.Join(parts, "; ") + "\n")
+	} else {
+		b.WriteString("skills: none\n")
+	}
+	if len(t.ToolGrants) > 0 {
+		b.WriteString("tool grants: " + strings.Join(t.ToolGrants, ", ") + "\n")
+	}
+	if len(t.CommitLines) > 0 {
+		b.WriteString("commit_lines, verbatim:\n" + strings.Join(t.CommitLines, "\n") + "\n")
+	}
+	for _, f := range []struct {
+		name string
+		nums []int64
+	}{{"refs", t.Refs}, {"closes", t.Closes}} {
+		if len(f.nums) == 0 {
+			continue
+		}
+		nums := make([]string, len(f.nums))
+		for i, n := range f.nums {
+			nums[i] = strconv.FormatInt(n, 10)
+		}
+		b.WriteString(f.name + ": " + strings.Join(nums, ", ") + "\n")
+	}
+	if t.WaitLanded {
+		b.WriteString("wait_landed: true\n")
+	}
+	if t.ReviewTier != "" {
+		b.WriteString("review_tier: " + t.ReviewTier + "\n")
+	}
+	if t.ReviewEffort != "" {
+		b.WriteString("review_effort: " + t.ReviewEffort + "\n")
+	}
+	if class == classImplement && len(t.Refs) == 0 && len(t.Closes) == 0 && len(t.CommitLines) == 0 {
+		b.WriteString("It names no issue and no commit line.\n")
+	}
+	b.WriteString("spec, verbatim:\n" + t.Spec + "\n")
 }
 
 // foremanFamilyTx reads the family a plan review must differ from
@@ -394,28 +490,37 @@ func planReviewTierTx(tx *sql.Tx, cfg *Config, j *jobRow) (string, error) {
 // title, and each task with the spec verbatim, the check, the state, the
 // class, the tier and effort, the graph by name, the ordered skills
 // the task named (§5.10) — names and descriptions, the text never: the
-// reviewer opens the SKILL.md itself — and its tool grants (§6.1).
+// reviewer opens the SKILL.md itself — its tool grants and the six
+// fields beside the spec (§6.1), and, for a done task whose landing is
+// pushed, the commit it landed as.
 func planReviewPlanTx(tx *sql.Tx, plan int64) (planReviewPlanView, error) {
 	var view planReviewPlanView
 	if err := tx.QueryRow("SELECT id, title FROM plans WHERE id = ?", plan).Scan(&view.ID, &view.Title); err != nil {
 		return planReviewPlanView{}, fmt.Errorf("read plan %d: %w", plan, err)
 	}
 	rows, err := tx.Query(`SELECT t.id, t.name, t.title, t.spec, COALESCE(t.check_cmd, ''), t.state, t.class,
-			t.tier, COALESCE(NULLIF(t.effort, ''), 'default'), COALESCE(t.skills, ''), COALESCE(t.caps, ''), t.tool_grants
-		FROM tasks t WHERE t.plan_id = ? ORDER BY t.id`, plan)
+			t.tier, COALESCE(NULLIF(t.effort, ''), 'default'), COALESCE(t.skills, ''), COALESCE(t.caps, ''), t.tool_grants,
+			t.commit_lines, t.refs, t.closes, t.wait_landed, t.review_tier, t.review_effort,
+			CASE WHEN t.state = ? AND l.pushed = 'pushed' THEN l.commit_sha ELSE '' END
+		FROM tasks t LEFT JOIN landings l ON l.task_id = t.id
+		WHERE t.plan_id = ? ORDER BY t.id`, taskDone, plan)
 	if err != nil {
 		return planReviewPlanView{}, fmt.Errorf("read the tasks of plan %d: %w", plan, err)
 	}
 	var tasks []planReviewTaskView
 	for rows.Next() {
 		var t planReviewTaskView
-		var rawSkills, rawCaps, rawGrants string
-		if err := rows.Scan(&t.ID, &t.Name, &t.Title, &t.Spec, &t.Check, &t.State, &t.Class, &t.Tier, &t.Effort, &rawSkills, &rawCaps, &rawGrants); err != nil {
+		var rawSkills, rawCaps, rawGrants, rawLines, rawRefs, rawCloses string
+		if err := rows.Scan(&t.ID, &t.Name, &t.Title, &t.Spec, &t.Check, &t.State, &t.Class, &t.Tier, &t.Effort, &rawSkills, &rawCaps, &rawGrants,
+			&rawLines, &rawRefs, &rawCloses, &t.WaitLanded, &t.ReviewTier, &t.ReviewEffort, &t.Landed); err != nil {
 			rows.Close()
 			return planReviewPlanView{}, fmt.Errorf("read the tasks of plan %d: %w", plan, err)
 		}
 		t.Caps = parseTaskCaps(rawCaps)
 		t.ToolGrants = parseTaskToolGrants(rawGrants)
+		t.CommitLines = parseCommitLines(rawLines)
+		t.Refs = parseIssueLines(rawRefs)
+		t.Closes = parseIssueLines(rawCloses)
 		if rawSkills != "" {
 			var recorded []TaskSkill
 			if err := json.Unmarshal([]byte(rawSkills), &recorded); err != nil {
@@ -650,15 +755,30 @@ func (e *Engine) queuePlanReviewRoundTx(tx *sql.Tx, project, plan, round int64, 
 	if err != nil {
 		return err
 	}
-	// The structural shape (§6.2) reads the engine's round caps and the
-	// project's approval controls beside the plan's own graph.
-	view.RoundCaps = e.cfg.RoundCaps
 	approval, err := projectApprovalTx(tx, project)
 	if err != nil {
 		return err
 	}
 	view.MaxTasks = *approval.MaxTasks
 	view.Budget = approval.Budget
+	// The Plan shape: block shows the plan's kept shape (§6.2 "Plan
+	// shape"), the twelve fields as the rows stand, with the project's
+	// approval controls beside it. A round over an amendment's tasks — a
+	// batch, where nil names the whole plan of a creation — carries its
+	// growth summary too (§6.3 "Summaries and invariants"), read by the
+	// inputs the verdict's release holds by (planReviewAppliedTx).
+	if view.Shape, err = e.planShapeTx(tx, plan, planShapeKept); err != nil {
+		return err
+	}
+	var growth *GrowthSummary
+	if batch != nil {
+		// The round reviews an amendment's tasks.
+		g, err := e.planGrowthSummaryTx(tx, plan, approval)
+		if err != nil {
+			return err
+		}
+		growth = &g
+	}
 	others, err := otherActivePlansTx(tx, project, plan)
 	if err != nil {
 		return err
@@ -699,7 +819,7 @@ func (e *Engine) queuePlanReviewRoundTx(tx *sql.Tx, project, plan, round int64, 
 	if foremanText != "" {
 		meta.Instructions = instructionsDigest(foremanText)
 	}
-	text := prompt.ComposePlanReviewPrompt(composePlanReviewInput(int(round), view, others, prevVerdict, prevFindings),
+	text := prompt.ComposePlanReviewPrompt(composePlanReviewInput(int(round), view, batch, others, growth, prevVerdict, prevFindings),
 		prompt.WithPlanReviewDefault(baseText(planReviewBase)), prompt.WithPlanReviewInstructions(planReviewText),
 		prompt.WithForemanDefault(baseText(foremanBase)), prompt.WithForemanInstructions(foremanText))
 	sr, err := e.submitTx(tx, SubmitParams{
@@ -723,9 +843,48 @@ func (e *Engine) queuePlanReviewRoundTx(tx *sql.Tx, project, plan, round int64, 
 		WHERE id = ?`, round, planReviewBatchJSON(batch), fmtTime(now), plan); err != nil {
 		return fmt.Errorf("record the review round of plan %d: %w", plan, err)
 	}
+	var version int64
+	if err := tx.QueryRow("SELECT version FROM plans WHERE id = ?", plan).Scan(&version); err != nil {
+		return fmt.Errorf("read the version of plan %d: %w", plan, err)
+	}
 	_, err = appendEventTx(tx, evPlanReviewQueued, project, 0, sr.JobID,
-		eventPayload{Plan: plan, Run: round}, now)
+		eventPayload{Plan: plan, Run: round, Version: version}, now)
 	return err
+}
+
+// planReviewJobVersionTx reads the plan version a plan_review job reads,
+// from the job's plan_review_queued event; 0 when the event records none
+// (a job queued before versions were recorded).
+func planReviewJobVersionTx(tx *sql.Tx, job int64) (int64, error) {
+	var version int64
+	err := tx.QueryRow(`SELECT COALESCE(json_extract(payload, '$.version'), 0) FROM events
+		WHERE job_id = ? AND kind = ? ORDER BY id DESC LIMIT 1`, job, evPlanReviewQueued).Scan(&version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read the version of review job %d: %w", job, err)
+	}
+	return version, nil
+}
+
+// latestPlanReviewTx returns the status of the plan's latest
+// plan_reviewed event and the plan version that verdict was given for
+// (§6.2): "" and 0 when the plan has none, and version 0 when the latest
+// one is no review of a version — skipped, accepted, no verdict, or a
+// verdict concluded over waiting amendment work nobody read. A version
+// equal to plans.version says the plan has not changed since that review.
+func latestPlanReviewTx(tx *sql.Tx, plan int64) (status string, version int64, err error) {
+	err = tx.QueryRow(`SELECT COALESCE(json_extract(payload, '$.status'), ''), COALESCE(json_extract(payload, '$.version'), 0)
+		FROM events WHERE kind = ? AND json_extract(payload, '$.plan') = ? ORDER BY id DESC LIMIT 1`,
+		evPlanReviewed, plan).Scan(&status, &version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, nil
+	}
+	if err != nil {
+		return "", 0, fmt.Errorf("read the latest review of plan %d: %w", plan, err)
+	}
+	return status, version, nil
 }
 
 // The plan review's verdict words: the reviewer's own (§7), the
@@ -802,7 +961,7 @@ func (e *Engine) planReviewAnswerTx(tx *sql.Tx, project, plan int64, batch []int
 // retried on another reviewer of the round's bounded set and then held
 // for the foreman (planReviewFailedTx). A reviewer that could not run at
 // all — quota, auth, setup, infrastructure — is an availability event
-// and charges nothing.
+// and charges nothing, and neither does a prompt too big for its CLI.
 func (e *Engine) planReviewCompletedTx(tx *sql.Tx, job *jobRow, c Completion, now time.Time) error {
 	plan := planReviewOfJobTx(job)
 	if plan == 0 {
@@ -845,7 +1004,7 @@ func (e *Engine) planReviewCompletedTx(tx *sql.Tx, job *jobRow, c Completion, no
 				return err
 			}
 		}
-		if !reviewerUnavailable(c) {
+		if reviewFailureCharged(c) {
 			if err := recordReviewFailureTx(tx, job, now); err != nil {
 				return err
 			}
@@ -860,22 +1019,21 @@ func (e *Engine) planReviewCompletedTx(tx *sql.Tx, job *jobRow, c Completion, no
 // exclusions, held out of leasing for the infra backoff's not-before —
 // until the streak fills the retry window, spending no retry round and
 // waking nobody. A spent window holds the plan for the foreman with the
-// outage named, as an unusable review holds it (§6.2).
+// outage named, as an unusable review holds it (§6.2); a hold with no
+// streak names the failure alone.
 func (e *Engine) retryPlanReviewInfraTx(tx *sql.Tx, job *jobRow, plan int64, c Completion, now time.Time) (bool, error) {
-	streak, began, err := infraStreakTx(tx, job.Key)
+	streak, err := infraStreakTx(tx, job.Key)
 	if err != nil {
 		return false, err
 	}
-	spent, err := infraStreakSpentTx(tx, job.ProjectID, began, now)
-	if err != nil {
-		return false, err
-	}
+	spent := infraRunSpent(streak)
 	if streak == 0 || spent {
-		return true, e.planReviewHeldTx(tx, job.ProjectID, plan, infraOutageText(c.Error), now)
+		return true, e.planReviewHeldTx(tx, job.ProjectID, plan, "", infraParkText(c.Error, spent), now)
 	}
 	// The completing job freed the key earlier in this transaction, so
 	// no live job can hold this submit; any answer but a created job
 	// would lose the round silently.
+	notBefore := now.Add(infraDelayFor(streak))
 	sr, err := e.submitTx(tx, SubmitParams{
 		Key:           job.Key,
 		ProjectID:     job.ProjectID,
@@ -885,7 +1043,7 @@ func (e *Engine) retryPlanReviewInfraTx(tx *sql.Tx, job *jobRow, plan int64, c C
 		PromptMeta:    job.PromptMeta,
 		ExcludeFamily: job.ExcludeFamily,
 		ExcludeAgents: job.ExcludeAgents,
-		NotBefore:     now.Add(infraDelayFor(streak)),
+		NotBefore:     notBefore,
 	}, now)
 	if err != nil {
 		return false, err
@@ -897,8 +1055,15 @@ func (e *Engine) retryPlanReviewInfraTx(tx *sql.Tx, job *jobRow, plan int64, c C
 	if err := tx.QueryRow("SELECT review_round FROM plans WHERE id = ?", plan).Scan(&round); err != nil {
 		return false, fmt.Errorf("read the review round of plan %d: %w", plan, err)
 	}
+	// The retry carries the same input, so it reads the same version.
+	version, err := planReviewJobVersionTx(tx, job.ID)
+	if err != nil {
+		return false, err
+	}
+	reason := fmt.Sprintf("the plan review is retried, not leased before %s, after an %s",
+		fmtTime(notBefore), infraFailureText(c.Error))
 	_, err = appendEventTx(tx, evPlanReviewQueued, job.ProjectID, 0, sr.JobID,
-		eventPayload{Plan: plan, Run: round, Reason: boundNote(infraOutageText(c.Error) + "; requeued after the infra failure")}, now)
+		eventPayload{Plan: plan, Run: round, Version: version, Reason: boundNote(reason)}, now)
 	return true, err
 }
 
@@ -906,14 +1071,19 @@ func (e *Engine) retryPlanReviewInfraTx(tx *sql.Tx, job *jobRow, plan int64, c C
 // as a task review's unusable answer is answered (§7): on another
 // reviewer of the round's logical attempt — the same question on the
 // plan's key, the failed agents excluded for the whole attempt, at most
-// maxStageAgents distinct agents in all — and when the bound is reached
-// or no other agent can take it, the plan stays reviewing and the
+// maxStageAgents distinct agents in all, not counting the ones the prompt
+// was too big for (sizeRefusals) — and when the bound is reached or no
+// other agent can take it, the plan stays reviewing and the
 // foreman is woken with the reason (planReviewHeldTx). A plan_review
 // job is never leased by an agent-less runner, so a run always names
 // its agent.
 func (e *Engine) planReviewFailedTx(tx *sql.Tx, job *jobRow, plan int64, reason string, now time.Time) error {
 	excluded := appendExcluded(job.ExcludeAgents, job.AgentID)
-	spent := len(excluded) >= maxStageAgents
+	refusals, err := sizeRefusalsTx(tx, job, excluded)
+	if err != nil {
+		return err
+	}
+	spent := len(excluded)-refusals.count >= maxStageAgents
 	retry := &jobRow{ProjectID: job.ProjectID, Kind: KindPlanReview, ExcludeFamily: job.ExcludeFamily, ExcludeAgents: excluded}
 	noAgent, err := noReviewAgentTx(tx, e.cfg.Review.Family, retry)
 	if err != nil {
@@ -921,15 +1091,26 @@ func (e *Engine) planReviewFailedTx(tx *sql.Tx, job *jobRow, plan int64, reason 
 	}
 	if job.AgentID == 0 || spent || noAgent {
 		why := "; the retry on another reviewer gave no verdict either"
-		if noAgent && !spent && len(job.ExcludeAgents) == 0 {
+		if noAgent && !spent && (len(job.ExcludeAgents) == 0 || refusals.count > 0) {
 			why = "; no other agent can take the retry"
-			if familyPrefer(e.cfg.Review.Family) {
+			if len(excluded) == 1 && familyPrefer(e.cfg.Review.Family) {
 				// The family steps found no one but the excluded reviewer
 				// (issue #126): say so, since no family rule is the cause.
 				why += ": the only available reviewer was the one excluded"
 			}
 		}
-		return e.planReviewHeldTx(tx, job.ProjectID, plan, reason+why, now)
+		// The refusals for size lead, with the size, the limit and the
+		// agents; the judged review's own error is then already said.
+		if refusals.judged {
+			reason = strings.TrimPrefix(why, "; ")
+		} else {
+			reason += why
+		}
+		lead := refusals.text()
+		if lead != "" && len(refusals.others) > 0 {
+			lead += "; also tried: " + cutRune(strings.Join(refusals.others, ", "), 180)
+		}
+		return e.planReviewHeldTx(tx, job.ProjectID, plan, lead, reason, now)
 	}
 	sr, err := e.submitTx(tx, SubmitParams{
 		Key:           job.Key,
@@ -953,8 +1134,13 @@ func (e *Engine) planReviewFailedTx(tx *sql.Tx, job *jobRow, plan int64, reason 
 	if err := tx.QueryRow("SELECT review_round FROM plans WHERE id = ?", plan).Scan(&round); err != nil {
 		return fmt.Errorf("read the review round of plan %d: %w", plan, err)
 	}
+	// The retry carries the same input, so it reads the same version.
+	version, err := planReviewJobVersionTx(tx, job.ID)
+	if err != nil {
+		return err
+	}
 	_, err = appendEventTx(tx, evPlanReviewQueued, job.ProjectID, 0, sr.JobID,
-		eventPayload{Plan: plan, Run: round, Reason: boundNote(reason + "; retried on another reviewer")}, now)
+		eventPayload{Plan: plan, Run: round, Version: version, Reason: boundNote(reason + "; retried on another reviewer")}, now)
 	return err
 }
 
@@ -963,7 +1149,9 @@ func (e *Engine) planReviewFailedTx(tx *sql.Tx, job *jobRow, plan int64, reason 
 // the foreman with a wake. Its amendment answers: one that adds or
 // respecifies tasks starts the next round while one is left, and one that
 // adds and respecifies none — a cancel, a retier — lets the plan proceed.
-func (e *Engine) planReviewHeldTx(tx *sql.Tx, project, plan int64, reason string, now time.Time) error {
+// lead, when set, opens the reason on top of the note's bound, so neither
+// it nor the ways to answer are cut for the other.
+func (e *Engine) planReviewHeldTx(tx *sql.Tx, project, plan int64, lead, reason string, now time.Time) error {
 	var round int64
 	if err := tx.QueryRow("SELECT review_round FROM plans WHERE id = ?", plan).Scan(&round); err != nil {
 		return fmt.Errorf("read the review round of plan %d: %w", plan, err)
@@ -972,10 +1160,13 @@ func (e *Engine) planReviewHeldTx(tx *sql.Tx, project, plan int64, reason string
 		planReviewNoRun, fmtTime(now), plan); err != nil {
 		return fmt.Errorf("record the review verdict of plan %d: %w", plan, err)
 	}
-	note := reason + "; the plan stays reviewing: amend it to answer — adding or respecifying tasks starts another round, " +
-		"an amendment that adds and respecifies none (a cancel, a retier) lets the plan proceed"
+	note := boundNote(reason + "; the plan stays reviewing: amend it to answer — adding or respecifying tasks starts another round, " +
+		"an amendment that adds and respecifies none (a cancel, a retier) lets the plan proceed")
+	if lead != "" {
+		note = lead + "; " + note
+	}
 	if err := inboxEventTx(tx, evPlanReviewed, project, 0, 0,
-		eventPayload{Plan: plan, Status: planReviewNoRun, Reason: boundNote(note), Run: round}, now); err != nil {
+		eventPayload{Plan: plan, Status: planReviewNoRun, Reason: note, Run: round}, now); err != nil {
 		return err
 	}
 	return e.wakeForemanTx(tx, project, now)
@@ -1040,7 +1231,10 @@ func planReviewOfJobTx(job *jobRow) int64 {
 // tasks, so no work starts at this verdict unreviewed.
 // reviewJob names the plan_review job whose verdict this
 // is, 0 when no job ran; the plan_reviewed event carries it, so the
-// history's --job view holds the verdict beside the findings. The
+// history's --job view holds the verdict beside the findings. It also
+// carries, as version, the plan version that job read — unless waiting
+// amendment work is folded into the batch the verdict applies over, work
+// nobody reviewed; a conclusion with no job carries none either. The
 // event lands in the foreman's inbox whenever the foreman has a
 // judgment to read: the findings it must answer, or a plan that now
 // waits for the user's yes.
@@ -1061,6 +1255,13 @@ func (e *Engine) planReviewConcludedTx(tx *sql.Tx, project, plan, reviewJob int6
 		return fmt.Errorf("record the review verdict of plan %d: %w", plan, err)
 	}
 	payload := eventPayload{Plan: plan, Status: verdict, Findings: findings, Reason: note, Run: round, Job: reviewJob}
+	if reviewJob > 0 {
+		version, err := planReviewJobVersionTx(tx, reviewJob)
+		if err != nil {
+			return err
+		}
+		payload.Version = version
+	}
 	settings, err := projectApprovalTx(tx, project)
 	if err != nil {
 		return err
@@ -1086,6 +1287,11 @@ func (e *Engine) planReviewConcludedTx(tx *sql.Tx, project, plan, reviewJob int6
 			return err
 		}
 		return e.queuePlanReviewRoundTx(tx, project, plan, round+1, reviewed, now)
+	}
+	// Past here the verdict applies over the waiting tasks too, which its
+	// reviewer never read: it is no review of any version.
+	if len(waiting) > 0 {
+		payload.Version = 0
 	}
 	// A changes verdict with a round left is the foreman's to answer:
 	// the plan parks at needs_foreman — the needs-you queue shows it
@@ -1131,13 +1337,19 @@ func (e *Engine) planReviewConcludedTx(tx *sql.Tx, project, plan, reviewJob int6
 // queueing its first wave; and over the batch alone when the round
 // covered an amendment's added and respecified tasks, each released or
 // held by the existing per-task rules while the plan's earlier work goes
-// on. Returns the state the plan reached.
+// on. The tasks the amendment added are also held while the plan's task
+// count is over approval_max_tasks, and while the kept shape has grown
+// past the approved-shape baseline's allowance (plangrowth.go). Returns
+// the state the plan reached.
 func (e *Engine) planReviewAppliedTx(tx *sql.Tx, project, plan int64, batch []int64, settings approvalSettings, now time.Time) (string, error) {
 	nowStr := fmtTime(now)
 	if _, err := tx.Exec(`UPDATE plans SET state = ?, review_batch = '', amend_batch = '', updated_at = ? WHERE id = ?`, "active", nowStr, plan); err != nil {
 		return "", fmt.Errorf("activate plan %d: %w", plan, err)
 	}
 	if len(batch) == 0 {
+		if err := clearAmendAddedTx(tx, plan); err != nil {
+			return "", err
+		}
 		// The whole plan, as createPlanTx judges it: every task
 		// against the rules, the whole-plan triggers included.
 		nodes, err := loadAmendNodesTx(tx, plan)
@@ -1181,11 +1393,34 @@ func (e *Engine) planReviewAppliedTx(tx *sql.Tx, project, plan int64, batch []in
 		// An amendment's batch: each of its tasks still pending is
 		// released, or held alone by the per-task rules (§6.3), as an
 		// amendment's own verdict would hold it.
+		count, err := planTaskCountTx(tx, plan)
+		if err != nil {
+			return "", err
+		}
+		overMax := settings.maxTasksHold(count)
+		// The amendment-growth rule follows the count (§6.3): the plan's
+		// baseline against its kept shape as the rows stand, the batch's
+		// additions written, over the tasks the batch marks as added.
+		base, err := readApprovedShapeTx(tx, plan)
+		if err != nil {
+			return "", err
+		}
+		additions, err := amendAddedCountTx(tx, plan)
+		if err != nil {
+			return "", err
+		}
+		growth, growthOK, err := growthHoldOverTx(base, additions, settings.AmendmentGrowthMaxPct, func() (PlanShape, error) {
+			return e.planShapeTx(tx, plan, planShapeKept)
+		})
+		if err != nil {
+			return "", err
+		}
 		for _, id := range batch {
 			var state, spec, check, class string
 			var extraRec, grants string
-			err := tx.QueryRow(`SELECT state, spec, COALESCE(check_cmd, ''), class, COALESCE(extra_repos, ''), tool_grants
-				FROM tasks WHERE id = ?`, id).Scan(&state, &spec, &check, &class, &extraRec, &grants)
+			var added bool
+			err := tx.QueryRow(`SELECT state, spec, COALESCE(check_cmd, ''), class, COALESCE(extra_repos, ''), tool_grants, amend_added
+				FROM tasks WHERE id = ?`, id).Scan(&state, &spec, &check, &class, &extraRec, &grants, &added)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
@@ -1199,19 +1434,28 @@ func (e *Engine) planReviewAppliedTx(tx *sql.Tx, project, plan int64, batch []in
 			if specRec := parseExtraReposRecord(extraRec); specRec != nil && specRec.Source == ExtraSourceTask {
 				extra = specRec.Repos
 			}
-			reasons := settings.taskHoldReasons(PlanTask{Spec: spec, Check: check, Class: class, ExtraRepos: extra, ToolGrants: parseTaskToolGrants(grants)})
-			if len(reasons) == 0 {
+			holds := settings.taskHolds(PlanTask{Spec: spec, Check: check, Class: class, ExtraRepos: extra, ToolGrants: parseTaskToolGrants(grants)})
+			// The count and the growth hold an added task alone, never
+			// one the batch only respecified.
+			if added && overMax != "" {
+				holds = append(holds, planHold{holdMaxTasks, overMax})
+			}
+			if added && growthOK {
+				holds = append(holds, planHold{holdAmendGrowth, growth})
+			}
+			if len(holds) == 0 {
 				continue
 			}
-			why := strings.Join(reasons, "; ")
-			if _, err := tx.Exec(`UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?`,
-				taskNeedsForeman, nowStr, id); err != nil {
+			held := eventPayload{Status: taskNeedsForeman, Reason: holdReason(holds), HoldKinds: holdKinds(holds)}
+			if err := e.parkTaskTx(tx, id, keepLandCause, evTaskPlanHeld, held, now); err != nil {
 				return "", fmt.Errorf("hold task %d at the plan gate: %w", id, err)
 			}
-			if _, err := appendEventTx(tx, evTaskPlanHeld, project, id, 0,
-				eventPayload{Status: taskNeedsForeman, Reason: why}, now); err != nil {
+			if _, err := appendEventTx(tx, evTaskPlanHeld, project, id, 0, held, now); err != nil {
 				return "", err
 			}
+		}
+		if err := clearAmendAddedTx(tx, plan); err != nil {
+			return "", err
 		}
 	}
 	if _, _, err := e.readyPlanTasksTx(tx, project, plan, now); err != nil {
@@ -1224,7 +1468,33 @@ func (e *Engine) planReviewAppliedTx(tx *sql.Tx, project, plan int64, batch []in
 	if closed {
 		return planDone, nil
 	}
+	// A plan this verdict first activates gets its approved-shape baseline
+	// (§6.3); one that has a baseline keeps it.
+	if err := e.initApprovedShapeTx(tx, plan); err != nil {
+		return "", err
+	}
 	return "active", nil
+}
+
+// amendAddedCountTx counts the tasks the plan's standing round marks as an
+// amendment's additions (tasks.amend_added): the added count the
+// amendment-growth rule is evaluated over at the verdict's release.
+func amendAddedCountTx(tx *sql.Tx, plan int64) (int, error) {
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM tasks WHERE plan_id = ? AND amend_added = 1`, plan).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count the added tasks of plan %d: %w", plan, err)
+	}
+	return n, nil
+}
+
+// clearAmendAddedTx drops the plan's tasks.amend_added marks once a
+// verdict has judged the additions: a later round that respecifies one
+// does not add it again.
+func clearAmendAddedTx(tx *sql.Tx, plan int64) error {
+	if _, err := tx.Exec(`UPDATE tasks SET amend_added = 0 WHERE plan_id = ? AND amend_added = 1`, plan); err != nil {
+		return fmt.Errorf("clear the added marks of plan %d: %w", plan, err)
+	}
+	return nil
 }
 
 // AcceptPlan is the foreman's plan_accept (§6.2, §12.2): a plan its

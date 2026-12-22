@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -211,21 +212,10 @@ func TestRunnerFailedSetupIsAnInfrastructureFailure(t *testing.T) {
 
 	// Not a failed check, not a worker failure: the task is retried like
 	// a transient error, capped, and then parked for the foreman; the
-	// agent is not charged with any of it. The retries wait a growing
-	// engine-clock delay (§3, issue #46): step the clock forward so the
-	// two retries become leasable without sleeping the test for the real
-	// 5s + 15s.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if e.strOf("SELECT state FROM tasks WHERE id = ?", task) == "needs_foreman" {
-			break
-		}
-		clk.Advance(5 * time.Second)
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for the task to park after its retries")
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	// agent is not charged with any of it. waitParked steps the engine
+	// clock over the retries' delays, so the test does not sleep for the
+	// real 5s + 15s.
+	e.waitParked(clk, task)
 	if n := e.int64Of("SELECT COUNT(*) FROM jobs WHERE task_id = ? AND status = 'failed'", task); n != 3 {
 		t.Errorf("failed jobs = %d, want the first run and two retries", n)
 	}
@@ -259,6 +249,114 @@ func TestRunnerSetupTimeoutKillsTheTree(t *testing.T) {
 	if time.Since(start) > 8*time.Second {
 		t.Errorf("the timeout took %v to bite", time.Since(start))
 	}
+}
+
+// TestRunnerSetupEndsWhatItLeftRunning covers a setup command that
+// succeeds with a child still running in the background (§5.1): the
+// job goes on, and the child dies with the setup's group instead of
+// outliving it.
+func TestRunnerSetupEndsWhatItLeftRunning(t *testing.T) {
+	remote := newRemote(t)
+	e := newTestEnv(t, engine.Config{})
+	e.seedProject(remote)
+	markers := markerDir(t)
+	task := e.seedTask("", "true")
+	// The setup runs again for the review, and a run may be ended while
+	// its child writes: each run fills a temp file and renames it into
+	// its own marker, so a setup-child.* file only ever appears whole,
+	// and the setup waits for that run's own marker to hold a pid.
+	e.setTaskSetup(task, engine.SetupSpec{Command: `sh -c 'echo $$ > "$TEST_MARKERS_DIR/tmp-setup-child.$$"; mv "$TEST_MARKERS_DIR/tmp-setup-child.$$" "$TEST_MARKERS_DIR/setup-child.$$"; sleep 60' >/dev/null 2>&1 </dev/null &
+child=$!
+while [ ! -s "$TEST_MARKERS_DIR/setup-child.$child" ]; do sleep 0.01; done`, TimeoutMinutes: 5})
+	job := e.submitWork(task, prompt.ComposeWorkerPrompt("Add work.txt.", "", ""))
+
+	p := e.startRunner(writeWorkerScript(t, setupWorker), 100*time.Millisecond)
+	defer p.stop(t)
+	e.waitJob(job, func(j *engine.JobInfo) bool { return j.Status == "done" })
+
+	// Read only complete markers: a run's rename puts a whole pid in
+	// place, and every setup run leaves one marker behind.
+	var pids []int
+	e.waitUntil("every setup-child marker to hold a pid", func() bool {
+		var ok bool
+		pids, ok = markerPIDsUnder(markers, "setup-child.")
+		return ok
+	})
+	for _, pid := range pids {
+		waitProcGone(t, pid, "the setup's background child")
+	}
+}
+
+// TestRunnerSetupPassesWithStragglerHoldingOutput covers a setup command
+// that ends 0 on its own but leaves a background process holding its
+// output pipes (no redirection): the setup is a pass, the note is in its
+// captured output, and the process dies with the setup's group.
+func TestRunnerSetupPassesWithStragglerHoldingOutput(t *testing.T) {
+	remote := newRemote(t)
+	e := newTestEnv(t, engine.Config{})
+	e.seedProject(remote)
+	markers := markerDir(t)
+	task := e.seedTask("", "true")
+	// No redirection: the straggler holds the setup's pipes, so a run
+	// ends only when the WaitDelay grace closes them. Each run writes
+	// its straggler's pid to its own marker, whole (as above).
+	e.setTaskSetup(task, engine.SetupSpec{Command: `sh -c 'echo $$ > "$TEST_MARKERS_DIR/tmp-straggler.$$"; mv "$TEST_MARKERS_DIR/tmp-straggler.$$" "$TEST_MARKERS_DIR/straggler.$$"; exec sleep 60' &
+echo setup-done`, TimeoutMinutes: 5})
+	job := e.submitWork(task, prompt.ComposeWorkerPrompt("Add work.txt.", "", ""))
+
+	p := e.startRunner(writeWorkerScript(t, setupWorker), 100*time.Millisecond)
+	defer p.stop(t)
+	done := e.waitJob(job, func(j *engine.JobInfo) bool { return j.Status == "done" || j.Status == "failed" })
+	if done.Status != "done" {
+		t.Fatalf("job = %s (%s), want the setup to pass", done.Status, e.errorResult(done))
+	}
+
+	// Both runs (before the worker and before the check) left a marker:
+	// each straggler died with its run's group.
+	var pids []int
+	e.waitUntil("every straggler marker to hold a pid", func() bool {
+		var ok bool
+		pids, ok = markerPIDsUnder(markers, "straggler.")
+		return ok
+	})
+	for _, pid := range pids {
+		waitProcGone(t, pid, "the setup's background straggler")
+	}
+
+	// The note is visible in the setup's captured output, the log
+	// artifact.
+	a, ok := e.artifacts(job)["setup_log"]
+	if !ok {
+		t.Fatal("no setup log artifact")
+	}
+	data, err := os.ReadFile(a.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStragglerNote(t, string(data))
+}
+
+// markerPIDsUnder reads the pids of every marker named with the prefix,
+// reporting false while any of them is absent, empty or half-written,
+// so a caller can poll until the set is complete.
+func markerPIDsUnder(markers, prefix string) ([]int, bool) {
+	names, err := filepath.Glob(filepath.Join(markers, prefix+"*"))
+	if err != nil || len(names) == 0 {
+		return nil, false
+	}
+	pids := make([]int, 0, len(names))
+	for _, name := range names {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			return nil, false
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil {
+			return nil, false
+		}
+		pids = append(pids, pid)
+	}
+	return pids, true
 }
 
 func TestSetupCacheKey(t *testing.T) {

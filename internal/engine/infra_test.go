@@ -638,3 +638,10 @@ func TestLimitDoesNotAdvanceTheStreak(t *testing.T) {
 		t.Errorf("health after two real failures = %q (%q), want broken(%q)", h, why, brokenFailures)
 	}
 }
+
+// TestOutageRunIsSpentAtTheSixteenthFailure pins the number the docs name.
+func TestOutageRunIsSpentAtTheSixteenthFailure(t *testing.T) {
+	if infraRunSpent(15) || !infraRunSpent(16) {
+		t.Errorf("spent at 15 = %t, at 16 = %t; want false and true", infraRunSpent(15), infraRunSpent(16))
+	}
+}

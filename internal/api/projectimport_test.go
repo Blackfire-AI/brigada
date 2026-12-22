@@ -86,13 +86,26 @@ func TestImportAllOrNothing(t *testing.T) {
 	if sv := value("skills_dir"); sv.Value != ".brigada/skills" || sv.Source != engine.SourceImported {
 		t.Errorf("skills_dir = %+v, want the previous import's", sv)
 	}
-	for role, want := range map[string]string{engine.RoleForeman: "foreman one", engine.RoleWorker: "worker one"} {
-		ri, err := e.eng.RoleInstruction(e.ctx, repo, role)
-		if err != nil || ri == nil {
-			t.Fatalf("read the %s instructions: %v", role, err)
+	// storedRole reads one role's stored text back the way the status
+	// does: StatusWithInstructions runs the engine's own role read per
+	// role.
+	storedRole := func(project int64, role string) engine.StatusRoleInstructions {
+		t.Helper()
+		st, err := e.eng.StatusWithInstructions(e.ctx, project)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if ri.Source != engine.SourceImported || ri.Text != want {
-			t.Errorf("%s = %+v, want the previous %q", role, ri, want)
+		for _, r := range st.RoleInstructions {
+			if r.Role == role {
+				return r
+			}
+		}
+		t.Fatalf("no %s role in the status: %+v", role, st.RoleInstructions)
+		return engine.StatusRoleInstructions{}
+	}
+	for role, want := range map[string]string{engine.RoleForeman: "foreman one", engine.RoleWorker: "worker one"} {
+		if r := storedRole(ps.ProjectID, role); r.Source != engine.SourceImported || r.RulesText != want {
+			t.Errorf("%s = %+v, want the previous %q", role, r, want)
 		}
 	}
 	if got, err := e.eng.Skills(e.ctx, repo); err != nil || len(got) != 1 || got[0].Name != "alpha" {
@@ -121,12 +134,8 @@ func TestImportAllOrNothing(t *testing.T) {
 		t.Errorf("skills_dir = %+v, want tools/skills", sv)
 	}
 	for role, want := range map[string]string{engine.RoleForeman: "foreman two", engine.RoleWorker: "worker two"} {
-		ri, err := e.eng.RoleInstruction(e.ctx, repo, role)
-		if err != nil || ri == nil {
-			t.Fatalf("read the %s instructions: %v", role, err)
-		}
-		if ri.Text != want {
-			t.Errorf("%s = %+v, want the file's %q", role, ri, want)
+		if r := storedRole(ps.ProjectID, role); r.RulesText != want {
+			t.Errorf("%s = %+v, want the file's %q", role, r, want)
 		}
 	}
 	if got, err := e.eng.Skills(e.ctx, repo); err != nil || len(got) != 1 || got[0].Name != "beta" {

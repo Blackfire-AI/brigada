@@ -37,7 +37,7 @@ func landReadyRemote(t *testing.T, body string) string {
 		t.Fatal(err)
 	}
 	script := "#!/bin/sh\n" + body
-	if err := os.WriteFile(filepath.Join(scratch, ".brigada", "land-ready.sh"), []byte(script), 0o755); err != nil {
+	if err := writeExecutable(filepath.Join(scratch, ".brigada", "land-ready.sh"), []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	git(t, scratch, "add", "-A")
@@ -258,7 +258,7 @@ func TestLandReadySkipFlagSkipsTheCommand(t *testing.T) {
 	t.Parallel()
 	markers := markerDir(t)
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "gate.sh"), []byte(": > '"+markers+"/ran'\nexit 1\n"), 0o755); err != nil {
+	if err := writeExecutable(filepath.Join(dir, "gate.sh"), []byte(": > '"+markers+"/ran'\nexit 1\n")); err != nil {
 		t.Fatal(err)
 	}
 	r := &jobRun{

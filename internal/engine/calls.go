@@ -128,14 +128,16 @@ func (e *Engine) heartbeatTx(tx *sql.Tx, owner, jobID int64, leaseID string, pro
 	}
 	// Past the hard cap the lease is lost and the job fails with the cap
 	// named (§5.6). The cap measures from the current lease (last_leased),
-	// so a re-leased run gets the whole cap again. The sweep
+	// so a re-leased run gets the whole cap again, and is the job's own
+	// (jobHardCap), as its lease fixed it. The sweep
 	// at the top of this call usually gets here first; this is the same
 	// rule for a job the sweep could not fail.
-	if limit, ok := e.cfg.HardCaps[job.Kind]; ok && limit > 0 && job.LastLeased != "" {
-		if last, err := parseTime(job.LastLeased); err == nil && now.Sub(last) > limit {
-			accrue := accrualFrom(job.LastLeased, last.Add(limit))
-			reason := capError(job.Kind, limit)
-			if err := failJobTx(tx, job.ID, reason, accrue, now); err != nil {
+	if c, ok := e.jobHardCap(job.Kind, job.HardCapParts); ok && job.LastLeased != "" {
+		if last, err := parseTime(job.LastLeased); err == nil && now.Sub(last) > c.limit {
+			capped := last.Add(c.limit)
+			accrue := accrualFrom(job.LastLeased, capped)
+			reason := capError(job.Kind, c)
+			if err := failJobTx(tx, job.ID, reason, accrue, capped, now); err != nil {
 				return "", time.Time{}, err
 			}
 			if _, err := appendEventTx(tx, evJobHardCapped, job.ProjectID, job.TaskID, job.ID,
@@ -173,7 +175,8 @@ func (e *Engine) heartbeatTx(tx *sql.Tx, owner, jobID int64, leaseID string, pro
 	if job.Status == statusQueued {
 		// The lease expired and nobody re-leased: revive it. last_leased
 		// restarts here and only here, so the revived lease's wall time
-		// is banked from this moment, not from the lapsed lease. Any cap
+		// is banked from this moment, not from the lapsed lease; it is the
+		// same lease, so the parts of its hard cap stay. Any cap
 		// hold on the queued stint is over: the job is live again.
 		if _, err := tx.Exec(`UPDATE jobs SET status = 'leased', last_leased = ?, lease_expires_at = ?,
 				queued_at = NULL, cap_held_at = NULL, cap_held_layer = NULL, cap_held_key = NULL, slot_hold = 0, updated_at = ? WHERE id = ?`,
@@ -269,12 +272,25 @@ type Completion struct {
 	CheckRecord string
 	SessionID   string
 	Outcome     string
+	// PushStarted and PushClear say whether a release's git push began and
+	// whether the attempt gave a clear answer.
+	PushStarted bool
+	PushClear   bool
 	// ErrorKind sorts an Error — "limit" when the CLI hit its
 	// subscription limit (§4.4), "setup" or "infra" when the job's own
 	// environment or plumbing failed (§5.7, §5.1) — and LimitUntil is
-	// the reset time then, RFC3339, empty when unknown.
+	// the reset time then, RFC3339, empty when unknown. LimitModel is the
+	// model line the limit named, empty for the whole quota scope.
 	ErrorKind  string
 	LimitUntil string
+	LimitModel string
+	// PromptSize and PromptLimit ride with the error kind prompt_too_big
+	// (§5.2), in bytes: the longest argument of the command, its closing
+	// zero byte included, and the most the runner's system takes for one;
+	// or, with no PromptLimit, the arguments and environment together. 0
+	// on every other completion, and from an older runner.
+	PromptSize  int64
+	PromptLimit int64
 	// StaleDropped names the target branch whose stale waiting ref a
 	// land job deleted (§7.1): the landings that waited on it land again.
 	StaleDropped string
@@ -413,6 +429,9 @@ func (e *Engine) completeTx(tx *sql.Tx, owner, jobID int64, leaseID string, c Co
 	if _, ran := parseCheckResult(c.CheckResult); ran && checkPassed(c.CheckResult) && c.Error == "" {
 		checkRecord = c.CheckRecord
 	}
+	if err := jobLeaseEndedTx(tx, job.ID, now); err != nil {
+		return "", err
+	}
 	if _, err := tx.Exec(`UPDATE jobs SET status = ?, result = ?, done_lease = ?,
 		lease_expires_at = NULL, last_leased = NULL, queued_at = NULL,
 		leased_seconds = leased_seconds + ?, updated_at = ?, check_record = ?,
@@ -435,10 +454,10 @@ func (e *Engine) completeTx(tx *sql.Tx, owner, jobID int64, leaseID string, c Co
 	if err != nil {
 		return "", err
 	}
-	if c.Result != "" && job.Kind != KindLand && job.Kind != KindSweep && job.Kind != KindSync {
+	if c.Result != "" && job.Kind != KindLand && job.Kind != KindSweep && job.Kind != KindSync && job.Kind != KindRelease {
 		// The run's answer is a conversation item too (§9): what the
 		// worker ended saying, kept with the event that ended the job. Land,
-		// sweep and sync jobs have no worker; their internal records are the
+		// sweep, sync and release jobs have no worker; their internal records are the
 		// job's result and the events below, never a worker's words.
 		if err := appendMessageTx(tx, job.ProjectID, eventID, msgKindWorkerResult,
 			authorWorker, workerResultMessage(c.Result), now); err != nil {
@@ -467,6 +486,18 @@ func (e *Engine) completeTx(tx *sql.Tx, owner, jobID int64, leaseID string, c Co
 			}
 		}
 	}
+	if job.Kind == KindFix && c.Error != "" && c.ErrorKind == string(adapter.ErrResumeFailed) {
+		// The CLI no longer knows the session the fix round tried to resume
+		// (§5.6): clear the key's stored id, after the write-back above, so
+		// the fresh job this completion queues — and any later session-mode
+		// job on the key — starts fresh instead of resuming the refused id
+		// again. Without the clear, a fresh job that fails before reporting
+		// a session id would let its retry resume the refused id, be refused
+		// again and earn another fresh start, looping.
+		if _, err := tx.Exec(`UPDATE sessions SET harness_session_id = NULL WHERE key = ?`, job.Key); err != nil {
+			return "", fmt.Errorf("clear the refused session of %s: %w", job.Key, err)
+		}
+	}
 	// The agent's quota and health follow its completion (§8): a limit
 	// cools the account, an auth error or a streak of failures breaks
 	// the agent.
@@ -476,7 +507,11 @@ func (e *Engine) completeTx(tx *sql.Tx, owner, jobID int64, leaseID string, c Co
 	if job.Kind == KindForeman {
 		// A limit hit marks the foreman limited before the inbox settles,
 		// so the settle's wake already sees it (§4.4).
-		if err := foremanLimitHitTx(tx, job, c, now); err != nil {
+		if err := foremanLimitHitTx(tx, job, c, e.cfg.LimitCooling, now); err != nil {
+			return "", err
+		}
+		// A prompt too big to start the CLI holds the foreman the same way.
+		if err := foremanPromptTooBigTx(tx, job, c, now); err != nil {
 			return "", err
 		}
 		// A done turn reports to the user (§3, §10) before the inbox
@@ -499,8 +534,17 @@ func (e *Engine) completeTx(tx *sql.Tx, owner, jobID int64, leaseID string, c Co
 	if job.Kind == KindSync {
 		// The land-target sync (§7.1): the completion's payload is the
 		// sync record; the project's standing record and gate move on its
-		// outcome, and no task parks.
-		return AnsOK, e.syncCompletedTx(tx, job, c, now)
+		// outcome, and no task parks. A land target changed while it ran
+		// gets its own attempt behind it.
+		if err := e.syncCompletedTx(tx, job, c, now); err != nil {
+			return "", err
+		}
+		return AnsOK, e.syncRetargetTx(tx, job, now)
+	}
+	if job.Kind == KindRelease {
+		// A release's phase (§7.1): the completion's payload is the phase's
+		// record, and the release moves on or settles by it.
+		return AnsOK, e.releaseCompletedTx(tx, job, c, now)
 	}
 	if job.Kind == KindPlanReview {
 		// A plan review (§6.2): the verdict block moves the plan,
@@ -531,8 +575,22 @@ func (e *Engine) completeTx(tx *sql.Tx, owner, jobID int64, leaseID string, c Co
 // release under anyone else's name is lost, so released_by and the
 // exclusion window can never be pinned on a runner that does not hold
 // the lease. The reason is kept, bounded to 500 bytes. Idempotent per
-// lease id.
+// lease id. The one job it ends instead of queueing is a release's after
+// job (§7.1), whose command may have run.
 func (e *Engine) Release(ctx context.Context, owner, jobID int64, leaseID, reason string) (Answer, error) {
+	return e.release(ctx, owner, jobID, leaseID, reason, true)
+}
+
+// ReleaseCut gives back a job the runner's own shutdown cut (§5.1): a
+// release as above, but with no exclusion window. The runner is going
+// away, not refusing the job, and the runner that starts next on its
+// state directory registers under the same id, so an exclusion would
+// keep the job from the one runner meant to take it.
+func (e *Engine) ReleaseCut(ctx context.Context, owner, jobID int64, leaseID, reason string) (Answer, error) {
+	return e.release(ctx, owner, jobID, leaseID, reason, false)
+}
+
+func (e *Engine) release(ctx context.Context, owner, jobID int64, leaseID, reason string, exclude bool) (Answer, error) {
 	var ans Answer
 	// As a completion: a release that began is finished on a context of
 	// its own, so the request's end cannot roll it back mid-write.
@@ -543,7 +601,7 @@ func (e *Engine) Release(ctx context.Context, owner, jobID int64, leaseID, reaso
 		if _, err := e.sweepTx(tx, now); err != nil {
 			return err
 		}
-		a, err := e.releaseTx(tx, owner, jobID, leaseID, reason, now)
+		a, err := e.releaseTx(tx, owner, jobID, leaseID, reason, exclude, now)
 		if err != nil {
 			return fmt.Errorf("release job %d: %w", jobID, err)
 		}
@@ -553,7 +611,7 @@ func (e *Engine) Release(ctx context.Context, owner, jobID int64, leaseID, reaso
 	return ans, err
 }
 
-func (e *Engine) releaseTx(tx *sql.Tx, owner, jobID int64, leaseID, reason string, now time.Time) (Answer, error) {
+func (e *Engine) releaseTx(tx *sql.Tx, owner, jobID int64, leaseID, reason string, exclude bool, now time.Time) (Answer, error) {
 	job, err := loadJobTx(tx, jobID)
 	if err != nil {
 		return "", err
@@ -582,18 +640,45 @@ func (e *Engine) releaseTx(tx *sql.Tx, owner, jobID int64, leaseID, reason strin
 	if job.LeaseEpoch < epoch {
 		return AnsStaleEpoch, nil
 	}
+	// An after_release job is given back to nobody: its command may have run.
+	if ended, err := e.endAfterReleaseJobTx(tx, job, "the runner gave the job back: "+boundNote(reason), now, now); err != nil {
+		return "", err
+	} else if ended {
+		if _, err := tx.Exec("UPDATE jobs SET release_note = ?, released_lease = ? WHERE id = ?", boundNote(reason), leaseID, job.ID); err != nil {
+			return "", fmt.Errorf("record the release of job %d: %w", job.ID, err)
+		}
+		return AnsOK, nil
+	}
+	if err := markReleasePushLeaseEndedTx(tx, job.ID); err != nil {
+		return "", err
+	}
 	if err := requeueForemanTurnTx(tx, job, now); err != nil {
 		return "", err
 	}
 	accrue := accrualFrom(job.LastLeased, now)
+	// The exclusion names the releaser and its window; a cut job's
+	// release (ReleaseCut) sets neither, so any runner leases it next.
+	var releasedBy, releasedUntil any
+	if exclude {
+		releasedBy, releasedUntil = owner, fmtTime(now.Add(e.cfg.ReleaseExclude))
+	}
+	if err := jobLeaseEndedTx(tx, job.ID, now); err != nil {
+		return "", err
+	}
 	if _, err := tx.Exec(`UPDATE jobs SET status = 'queued', lease_id = NULL, lease_owner = NULL,
 		lease_expires_at = NULL, lease_epoch = NULL, attempts = max(attempts - 1, 0),
 		queued_at = ?, released_by = ?, released_until = ?, release_note = ?, released_lease = ?,
 		last_leased = NULL, leased_seconds = leased_seconds + ?, updated_at = ?
 		WHERE id = ?`,
-		fmtTime(now), owner, fmtTime(now.Add(e.cfg.ReleaseExclude)), boundNote(reason), leaseID,
+		fmtTime(now), releasedBy, releasedUntil, boundNote(reason), leaseID,
 		accrue, fmtTime(now), job.ID); err != nil {
 		return "", fmt.Errorf("requeue job %d: %w", job.ID, err)
+	}
+	if job.Kind == KindForeman {
+		// A turn requeued after a harness switch opens a fresh session.
+		if err := e.refreshQueuedForemanTurnsTx(tx, job.ProjectID, now); err != nil {
+			return "", err
+		}
 	}
 	// The lease the token was minted for is gone, so the token is too
 	// (§12.1); the turn's next lease mints a fresh one.
@@ -644,7 +729,15 @@ func (e *Engine) Cancel(ctx context.Context, jobID int64) (Answer, error) {
 // force has run up. Reason names who asked: empty for a plain cancel, or
 // the submit that replaced the job with a restart round (§5.6).
 func (e *Engine) cancelTx(tx *sql.Tx, job *jobRow, reason string, now time.Time) (Answer, error) {
+	if job.Attempts > 0 {
+		if err := markReleasePushLeaseEndedTx(tx, job.ID); err != nil {
+			return "", err
+		}
+	}
 	accrue := accrualFrom(job.LastLeased, now)
+	if err := jobLeaseEndedTx(tx, job.ID, now); err != nil {
+		return "", err
+	}
 	if _, err := tx.Exec(`UPDATE jobs SET status = 'cancelled', followup = 0, lease_expires_at = NULL,
 		last_leased = NULL, queued_at = NULL, leased_seconds = leased_seconds + ?, updated_at = ?
 		WHERE id = ?`, accrue, fmtTime(now), job.ID); err != nil {
@@ -663,6 +756,17 @@ func (e *Engine) cancelTx(tx *sql.Tx, job *jobRow, reason string, now time.Time)
 	if _, err := appendEventTx(tx, evJobCancelled, job.ProjectID, job.TaskID, job.ID,
 		eventPayload{Reason: reason}, now); err != nil {
 		return "", err
+	}
+	// A release whose after job is cancelled is pushed already (§7.1): it
+	// settles here, whoever cancelled the job.
+	if job.Kind == KindRelease {
+		why := "the job was cancelled"
+		if reason != "" {
+			why += ": " + reason
+		}
+		if err := e.settleLostAfterReleaseTx(tx, job.ID, why, now); err != nil {
+			return "", err
+		}
 	}
 	// A cancelled foreman turn returns its events to pending (§4.2), and
 	// the wake that follows runs in this same transaction.
@@ -753,24 +857,15 @@ func (e *Engine) dispatchHeldTx(tx *sql.Tx, now time.Time) (bool, error) {
 	return now.Before(t.Add(e.cfg.LeaseTTL)), nil
 }
 
-// PlanWorkerSeconds sums the leased wall time the plan's jobs have
-// banked, the plan's worker time.
+// planWorkerSecondsTx sums the leased wall time the plan's jobs have
+// banked, the plan's worker time, inside the caller's read transaction.
 // Foreman turns belong to no task, so they are not worker time.
-func (e *Engine) PlanWorkerSeconds(ctx context.Context, planID int64) (time.Duration, error) {
+func planWorkerSecondsTx(tx *sql.Tx, planID int64) (time.Duration, error) {
 	var secs int64
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
-		if _, err := e.sweepTx(tx, e.cfg.Now()); err != nil {
-			return err
-		}
-		if err := tx.QueryRow(`SELECT COALESCE(SUM(j.leased_seconds), 0)
-			FROM jobs j JOIN tasks t ON t.id = j.task_id
-			WHERE t.plan_id = ?`, planID).Scan(&secs); err != nil {
-			return fmt.Errorf("sum worker time of plan %d: %w", planID, err)
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, fmt.Errorf("plan worker seconds: %w", err)
+	if err := tx.QueryRow(`SELECT COALESCE(SUM(j.leased_seconds), 0)
+		FROM jobs j JOIN tasks t ON t.id = j.task_id
+		WHERE t.plan_id = ?`, planID).Scan(&secs); err != nil {
+		return 0, fmt.Errorf("sum worker time of plan %d: %w", planID, err)
 	}
 	return time.Duration(secs) * time.Second, nil
 }

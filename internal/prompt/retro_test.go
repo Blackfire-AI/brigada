@@ -1,6 +1,7 @@
 package prompt
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -138,6 +139,58 @@ func TestRetroEvidenceShareBound(t *testing.T) {
 	tail := ev[strings.Index(ev, "\nEffect lines"):]
 	if got := len(ev) - head - len(tail); got > RetroEvidenceTasksBound {
 		t.Errorf("tasks' part = %d bytes, want at most %d", got, RetroEvidenceTasksBound)
+	}
+}
+
+// TestRetroEvidenceShareKeepsRestartReasons: a long spec does not cost a
+// share its restarts' classes and note lines, its park, landing and mark
+// reasons; reasons past the bound themselves are left out oldest first,
+// named by count (§14.2).
+func TestRetroEvidenceShareKeepsRestartReasons(t *testing.T) {
+	classes := []string{RetroClassForeman, RetroClassUser, RetroClassSetupRetry,
+		RetroClassTransient("limit"), RetroClassEscalation, RetroClassHeavyRetry, RetroClassAutoUnclassified}
+	task := RetroTask{ID: 5, Title: "t", Spec: strings.Repeat("s", 2*RetroShareBound), Marks: []string{"the mark"}}
+	for i, c := range classes {
+		task.Reasons = append(task.Reasons, RetroReason{Kind: RetroReasonRestart, Class: c,
+			Text: "note " + strconv.Itoa(i) + "\nsecond line " + strconv.Itoa(i)})
+	}
+	task.Reasons = append(task.Reasons,
+		RetroReason{Kind: RetroReasonOutOfRounds, Text: "rounds spent"},
+		RetroReason{Kind: RetroReasonLandFailed, Text: "rebase conflict"})
+	share := retroShare(task)
+	for i, c := range classes {
+		if want := "--- Restart reason (" + c + "):\nnote " + strconv.Itoa(i) + "\n"; !strings.Contains(share, want) {
+			t.Errorf("share lacks %q", want)
+		}
+	}
+	for _, want := range []string{"the mark", "rounds spent", "rebase conflict"} {
+		if !strings.Contains(share, want) {
+			t.Errorf("share lacks %q", want)
+		}
+	}
+	if strings.Contains(share, "second line") {
+		t.Error("share carries more of a restart note than its first line")
+	}
+	if len(share) > RetroShareBound || !strings.HasSuffix(share, retroShareCut) {
+		t.Errorf("share = %d bytes, want a marked cut within %d", len(share), RetroShareBound)
+	}
+
+	task.Title = strings.Repeat("t", RetroShareBound)
+	task.Reasons = nil
+	for i := 0; i < 40; i++ {
+		task.Reasons = append(task.Reasons, RetroReason{Kind: RetroReasonRestart, Class: RetroClassForeman,
+			Text: "note " + strconv.Itoa(i) + " " + strings.Repeat("é", RetroReasonBound)})
+	}
+	share = retroShare(task)
+	kept := strings.Count(share, "--- Restart reason")
+	if want := "within its bound: " + strconv.Itoa(40-kept) + "\n"; kept == 0 || kept == 40 || !strings.Contains(share, want) {
+		t.Errorf("share keeps %d of 40 reasons, want some and %q", kept, want)
+	}
+	if !strings.Contains(share, "note 39 ") || strings.Contains(share, "note 0 ") || !strings.Contains(share, "the mark") {
+		t.Error("share does not keep the mark and the newest reasons")
+	}
+	if len(share) > RetroShareBound || !utf8.ValidString(share) {
+		t.Errorf("share = %d bytes (valid UTF-8 %v)", len(share), utf8.ValidString(share))
 	}
 }
 

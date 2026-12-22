@@ -5,12 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
-	"strconv"
 	"strings"
 	"time"
-
-	"github.com/Blackfire-AI/brigada/internal/adapter"
 )
 
 // classPlan is the outcome class of the planner itself (§8):
@@ -80,6 +76,9 @@ type PlanRespec struct {
 	// together as the task would hold them after the edit.
 	Closes []int64
 	Refs   []int64
+	// CommitLines replaces the task's required commit lines (§6.1) — nil
+	// keeps them, a list (even empty) replaces them.
+	CommitLines []string
 }
 
 // PlanNote sets the pending note of a task (§6.2): the words its next
@@ -137,11 +136,12 @@ type HeldTask struct {
 }
 
 // AmendPlanResult is what AmendPlan did: the plan's state after it, the
-// added tasks, the ids cancelled, re-pointed or retiered, and every task the
-// amendment started (a work job queued), added or not. Reasons says why
-// the plan waits for approval, when it does; Held names the added or
-// respecified tasks a plan rule held. Respecced lists the tasks whose spec
-// was edited.
+// added tasks, the ids cancelled, re-pointed or retiered, every task the
+// amendment started (a work job queued), added or not, and the kept shape
+// the amendment leaves with its growth against the plan's baseline.
+// Reasons says why the plan waits for approval, when it does; Held names
+// the added or respecified tasks a plan rule held. Respecced lists the
+// tasks whose spec was edited.
 type AmendPlanResult struct {
 	PlanID     int64
 	State      string
@@ -154,6 +154,15 @@ type AmendPlanResult struct {
 	Started    []CreatedTask
 	Held       []HeldTask
 	Reasons    []string
+	// Shape is the kept shape the amendment leaves (§6.2 "Plan shape"):
+	// the projected post-amendment plan, done, failed and retired tasks
+	// kept and cancelled ones out. Growth is the compact growth summary
+	// (§6.3 "Summaries and invariants"): the plan's approved-shape
+	// baseline against that shape, and the dimensions over their limits.
+	// Both are filled from the evaluation the growth hold holds by, so a
+	// hold and the summaries never disagree; no gate or hold reads them.
+	Shape  PlanShape     `json:"shape"`
+	Growth GrowthSummary `json:"growth"`
 }
 
 // ErrPlanNotLive refuses an amendment of a plan that is done or cancelled.
@@ -171,21 +180,67 @@ var ErrPlanNotLive = errors.New("plan is not live")
 // and each task the amendment newly cancels records one
 // task_cancelled_by_amend event with its reason, verbatim, and the
 // caller; a task already cancelled records nothing.
-// project scopes the plan to one project; 0 names any.
+// project scopes the plan to one project; 0 names any. With the plan's
+// project's require_issue on, each added implement task and each respec
+// that replaces refs, closes or commit_lines names an issue first (§6.1):
+// issueCheckedUpdate runs the write twice around the forge check.
 func (e *Engine) AmendPlan(ctx context.Context, project, plan int64, am PlanAmendment) (AmendPlanResult, error) {
 	var res AmendPlanResult
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
-		now := e.cfg.Now()
-		if _, err := e.sweepTx(tx, now); err != nil {
-			return err
+	// The setting is the plan's own project's, read under the scope the
+	// write applies: a plan out of scope leaves proj 0, which reads as
+	// off, so the write refuses it as it does with the setting off.
+	var proj int64
+	err := e.store.View(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRow("SELECT project_id FROM plans WHERE id = ?1 AND (?2 = 0 OR project_id = ?2)", plan, project).Scan(&proj)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
 		}
-		r, err := e.amendPlanTx(tx, project, plan, am, now)
-		if err != nil {
-			return err
-		}
-		res = r
-		return nil
+		return err
 	})
+	if err != nil {
+		return AmendPlanResult{}, fmt.Errorf("amend plan %d: read the plan: %w", plan, err)
+	}
+	var seen []respecRow // the respecced tasks as the first pass read them
+	passes := 0
+	err = e.issueCheckedUpdate(ctx, issueCall{project: proj, caller: issueCallerPlanAmend, plan: plan,
+		write: func(tx *sql.Tx, collect bool) ([]issueCheckTask, error) {
+			now := e.cfg.Now()
+			if _, err := e.sweepTx(tx, now); err != nil {
+				return nil, err
+			}
+			var rows []respecRow
+			if collect {
+				// Compared before the write, whose own refusal of a task
+				// that moved since pass 1 would hide the change.
+				var err error
+				if rows, err = respecRowsTx(tx, plan, am.Respec); err != nil {
+					return nil, err
+				}
+				if passes++; passes == 1 {
+					seen = rows
+				} else if label, same := sameRespecRows(seen, rows); !same {
+					return nil, &IssueRefusal{Text: issueCallAgainText, Label: label}
+				}
+			}
+			r, err := e.amendPlanTx(tx, project, plan, am, now)
+			if err != nil {
+				return nil, err
+			}
+			res = r
+			if !collect {
+				return nil, nil
+			}
+			tasks, err := issueTasksTx(tx, proj, r.Added)
+			if err != nil {
+				return nil, err
+			}
+			respecced, err := respecIssueTasksTx(tx, proj, am.Respec, rows)
+			return append(tasks, respecced...), err
+		}})
+	var refused *IssueRefusal
+	if errors.As(err, &refused) {
+		return AmendPlanResult{}, refused
+	}
 	if err != nil {
 		return AmendPlanResult{}, fmt.Errorf("amend plan %d: %w", plan, err)
 	}
@@ -214,6 +269,12 @@ type amendNode struct {
 	grants []string
 	// retro marks a retro task, which approval_retro holds (§14.3).
 	retro bool
+	// effectiveTier and capsJSON are what the kept shape reads of a task
+	// (§6.2): the tier it runs at after any escalation
+	// (tasks.effective_tier) and its round-caps column as stored, '' or
+	// '{}' for the engine's defaults.
+	effectiveTier string
+	capsJSON      string
 	// closes and refs are the task's issue numbers (§6.1).
 	closes, refs []int64
 }
@@ -230,899 +291,105 @@ func (n amendNode) label() string {
 	return "an added task"
 }
 
+// amendPlanTx is the plan_amend write, in three phases over one
+// amendPlanState. Prepare and validate reads the plan and refuses what
+// it cannot amend. The graph and rule phases then decide, over the
+// whole amended plan, whether the amendment stands: nothing of the
+// amendment is written before the last of them admits it. The write
+// phases write it and record it in the one order the result and the
+// events keep. The caller owns the transaction's commit and rollback.
 func (e *Engine) amendPlanTx(tx *sql.Tx, project, plan int64, am PlanAmendment, now time.Time) (AmendPlanResult, error) {
-	if len(am.Add) == 0 && len(am.Cancel) == 0 && len(am.Retarget) == 0 && len(am.Retier) == 0 && len(am.Respec) == 0 && len(am.Note) == 0 {
-		return AmendPlanResult{}, fmt.Errorf("nothing to amend: give tasks to add, cancel, retarget, retier, respec or note")
+	s := &amendPlanState{
+		e: e, tx: tx, project: project, plan: plan, am: am,
+		now: now, nowStr: fmtTime(now),
+		// The three task-state statements stay as literals in this
+		// function: taskparkscan_test.go finds them by AST and names
+		// amendPlanTx as their site.
+		cancelSQL:        `UPDATE tasks SET state = ?, skip_approved = ?, updated_at = ?, settled_at = ? WHERE id = ?`,
+		respecPendingSQL: `UPDATE tasks SET spec = ?, state = ?, updated_at = ? WHERE id = ?`,
+		insertSQL: `INSERT INTO tasks (plan_id, name, title, spec, check_cmd, class, state, base_ref, caps, setup, extra_repos, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, closes, refs, commit_lines, created_at, updated_at)
+			VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	}
-	var proj int64
-	var state, baseRef string
-	err := tx.QueryRow(`SELECT p.project_id, p.state, j.default_branch FROM plans p
-		JOIN projects j ON j.id = p.project_id WHERE p.id = ?`, plan).Scan(&proj, &state, &baseRef)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && project != 0 && proj != project) {
-		return AmendPlanResult{}, ErrNoPlan
-	}
-	if err != nil {
-		return AmendPlanResult{}, fmt.Errorf("read plan %d: %w", plan, err)
-	}
-	if err := activeProjectTx(tx, proj); err != nil {
+
+	// a. Prepare and validate.
+	if err := s.prepareTx(); err != nil {
 		return AmendPlanResult{}, err
 	}
-	if state != "active" && state != planAwaitingApproval && state != planReviewing && state != planNeedsForeman {
-		return AmendPlanResult{}, fmt.Errorf("%w: plan %d is %s; only an active, awaiting, reviewing or parked plan is amended", ErrPlanNotLive, plan, state)
-	}
-	// A running review round reads the plan as it was queued (§6.2):
-	// tasks added or respecified under it stay pending and wait for the
-	// round's verdict, which queues the next round over them — approve
-	// included — instead of starting their work.
-	reviewRoundLive := false
-	if state == planReviewing && (len(am.Add) > 0 || len(am.Respec) > 0) {
-		live, err := liveJobTx(tx, planReviewKey(plan))
-		if err != nil {
-			return AmendPlanResult{}, err
-		}
-		reviewRoundLive = live != nil
-	}
-
-	nodes, err := loadAmendNodesTx(tx, plan)
-	if err != nil {
-		return AmendPlanResult{}, err
-	}
-	existing := len(nodes)
-	byID := map[int64]int{}
-	byName := map[string]int{}
-	for i, n := range nodes {
-		byID[n.id] = i
-		if n.name != "" {
-			byName[n.name] = i
-		}
-	}
-	settings, err := projectApprovalTx(tx, proj)
-	if err != nil {
-		return AmendPlanResult{}, err
-	}
-	// A task the amendment adds starts from the project's land target
-	// when one is set (§6.1, §6.3), as a created task does; the default
-	// branch read above is the fallback.
-	if t := settings.LandTarget; t != "" {
-		baseRef = t
-	}
-	am.Add = settings.withDefaultCheck(am.Add)
-	// The extra repositories (§5.8) of an added task resolve now, as the
-	// default check does.
-	extraDef, err := projectExtraReposTx(tx, proj)
-	if err != nil {
-		return AmendPlanResult{}, err
-	}
-	var addExtraRecs []string
-	am.Add, addExtraRecs, err = resolveTaskExtras(extraDef, am.Add, func(i int) string { return fmt.Sprintf("added task %d", i+1) })
-	if err != nil {
-		return AmendPlanResult{}, err
-	}
-	// What an added task's prompts carry resolves here, as a created
-	// task's does (§5.9, §5.10), before anything is written.
-	addSnaps := make([]TaskInstructions, len(am.Add))
-	for i, t := range am.Add {
-		if t.Retro {
-			return AmendPlanResult{}, fmt.Errorf("added task %d %q: plan_amend never adds a retro task; a retro is the one task of a plan_create answering the open retro offer (§14.1)", i+1, t.Name)
-		}
-		if err := validateTaskTierEffort(t); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("added task %d %q: %w", i+1, t.Name, err)
-		}
-		if err := validateTaskCaps(t.Caps); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("added task %d %q: %w", i+1, t.Name, err)
-		}
-		grants, err := validateToolGrants(t.ToolGrants)
-		if err != nil {
-			return AmendPlanResult{}, fmt.Errorf("added task %d %q: %w", i+1, t.Name, err)
-		}
-		t.ToolGrants = grants
-		am.Add[i].ToolGrants = grants // stored, held and leased in the narrow form
-		if err := validateIssueLines(t.Closes, t.Refs); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("added task %d %q: %w", i+1, t.Name, err)
-		}
-		if t.Spec == "" {
-			return AmendPlanResult{}, fmt.Errorf("added task %d: spec is required: the worker's task, verbatim (§1.4)", i+1)
-		}
-		label := t.Name
-		if label == "" {
-			label = fmt.Sprintf("added task %d", i+1)
-		}
-		ti, terr := resolveTaskInstructionsTx(tx, proj, label, t.Skills)
-		if terr != nil {
-			return AmendPlanResult{}, terr
-		}
-		addSnaps[i] = ti
-		if t.Name != "" {
-			if j, dup := byName[t.Name]; dup {
-				return AmendPlanResult{}, fmt.Errorf("task name %q is already used by %s: names are unique in a plan", t.Name, nodes[j].label())
-			}
-			byName[t.Name] = len(nodes)
-		}
-		class := t.Class
-		if class == "" {
-			class = classImplement
-		}
-		title := t.Title
-		if title == "" {
-			title = taskTitleOf(t.Spec)
-		}
-		nodes = append(nodes, amendNode{base: -1, cont: -1, name: t.Name, state: taskPending, spec: t.Spec, check: t.Check, class: class, title: title,
-			extra: t.ExtraRepos, extraRec: addExtraRecs[i], grants: t.ToolGrants})
-	}
-	resolve := func(ref string) (int, error) {
-		if i, ok := byName[ref]; ok {
-			return i, nil
-		}
-		if id, err := strconv.ParseInt(ref, 10, 64); err == nil {
-			if i, ok := byID[id]; ok {
-				return i, nil
-			}
-		}
-		return 0, fmt.Errorf("%q names no task of plan %d", ref, plan)
-	}
-	// liveDeps resolves a dependency list; a dependency that ended
-	// failed, cancelled or retired will never be done and is refused. A
-	// ref naming no task of the plan may name a landed task of another
-	// plan (§6.1): already satisfied, so no edge waits on it.
-	liveDeps := func(owner int, refs []string) ([]int, error) {
-		var out []int
-		seen := map[int]bool{}
-		for _, ref := range refs {
-			j, err := resolve(ref)
-			if err != nil {
-				sat, why, cerr := crossPlanDepTx(tx, proj, ref)
-				if cerr != nil {
-					return nil, cerr
-				}
-				if sat {
-					continue
-				}
-				if why != "" {
-					return nil, fmt.Errorf("%s depends on %q: %s", nodes[owner].label(), ref, why)
-				}
-				return nil, fmt.Errorf("%s depends on %w", nodes[owner].label(), err)
-			}
-			if j == owner {
-				return nil, fmt.Errorf("%s depends on itself", nodes[owner].label())
-			}
-			if s := nodes[j].state; s == taskCancelled || s == taskFailed || s == taskRetired {
-				return nil, fmt.Errorf("%s depends on %s, which is %s and will never be done: re-point it or drop the dependency", nodes[owner].label(), nodes[j].label(), s)
-			}
-			if !seen[j] {
-				seen[j] = true
-				out = append(out, j)
-			}
-		}
-		return out, nil
-	}
-
-	var cancelled []int
-	cancelReason := map[int]string{} // per newly cancelled task, its reason verbatim; noCancelReason when blank
-	for _, c := range am.Cancel {
-		i, err := resolve(c.Task)
-		if err != nil {
-			return AmendPlanResult{}, fmt.Errorf("cancel: %w", err)
-		}
-		switch {
-		case i >= existing:
-			return AmendPlanResult{}, fmt.Errorf("cancel: %s is added by this same amendment", nodes[i].label())
-		case nodes[i].state == taskDone:
-			return AmendPlanResult{}, fmt.Errorf("cancel: %s is done", nodes[i].label())
-		case nodes[i].state == taskRetired:
-			return AmendPlanResult{}, fmt.Errorf("cancel: %s is retired: a retired task is settled, nothing cancels it", nodes[i].label())
-		case nodes[i].state == taskCancelled || nodes[i].cancelNow:
-			continue
-		}
-		nodes[i].skipApproved = am.SkipApproved
-		nodes[i].cancelNow = true
-		nodes[i].state = taskCancelled
-		cancelled = append(cancelled, i)
-		cancelReason[i] = c.Reason
-		if strings.TrimSpace(c.Reason) == "" {
-			cancelReason[i] = noCancelReason
-		}
-	}
-	var retargeted []int
-	// A re-point may also free a stranded done task (§6.2): one whose
-	// landing can never happen because a dependency was cancelled or
-	// failed. The blockage is read as the closing rule reads it, over
-	// the node set the cancels above already shaped.
-	strandedNow, err := planStrandedTx(tx, nodes)
-	if err != nil {
-		return AmendPlanResult{}, err
-	}
-	for _, rt := range am.Retarget {
-		i, err := resolve(rt.Task)
-		if err != nil {
-			return AmendPlanResult{}, fmt.Errorf("retarget: %w", err)
-		}
-		if i >= existing {
-			return AmendPlanResult{}, fmt.Errorf("retarget: %s is added by this same amendment", nodes[i].label())
-		}
-		if nodes[i].state != taskPending {
-			// The one done task that may be re-pointed (§6.2) is a
-			// stranded one: its approved result stands, its branch is
-			// unchanged, and dropping or replacing the dead dependency
-			// makes it landable without running again. A task stacked
-			// on the dead dependency's branch cannot (§7.1): its diff
-			// is built on the cancelled work, and a follow-up task on
-			// a new base is the way.
-			if _, stranded := strandedNow[i]; !stranded {
-				return AmendPlanResult{}, fmt.Errorf("retarget: %s is %s; only a waiting (pending) task's dependencies are re-pointed", nodes[i].label(), nodes[i].state)
-			}
-			stacked, serr := stackedOnDeadDepTx(tx, nodes, i)
-			if serr != nil {
-				return AmendPlanResult{}, serr
-			}
-			if stacked >= 0 {
-				return AmendPlanResult{}, fmt.Errorf("retarget: %s is stacked on %s, which is %s: it carries or relies on the cancelled work and must be restarted on a new base by a follow-up task",
-					nodes[i].label(), nodes[stacked].label(), nodes[stacked].state)
-			}
-		}
-		if nodes[i].retargetedBy {
-			return AmendPlanResult{}, fmt.Errorf("retarget: %s is re-pointed twice", nodes[i].label())
-		}
-		nodes[i].retargetedBy = true
-		retargeted = append(retargeted, i)
-	}
-	var retiered []int
-	seenRetier := map[int]bool{}
-	for _, rt := range am.Retier {
-		i, err := resolve(rt.Task)
-		if err != nil {
-			return AmendPlanResult{}, fmt.Errorf("retier: %w", err)
-		}
-		switch nodes[i].state {
-		case taskPending, taskReady, taskNeedsForeman:
-		default:
-			return AmendPlanResult{}, fmt.Errorf("retier: %s is %s; only pending, ready or needs_foreman tasks can change tier or effort", nodes[i].label(), nodes[i].state)
-		}
-		if i >= existing || seenRetier[i] {
-			return AmendPlanResult{}, fmt.Errorf("retier: %s is added or retiered twice in this amendment", nodes[i].label())
-		}
-		if err := adapter.ValidateTier(rt.Tier); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("retier %s: %w", nodes[i].label(), err)
-		}
-		if err := adapter.ValidateTaskEffort(rt.Effort); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("retier %s: %w", nodes[i].label(), err)
-		}
-		if err := validateReviewTierEffort(rt.ReviewTier, rt.ReviewEffort); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("retier %s: %w", nodes[i].label(), err)
-		}
-		if err := validateTaskCaps(rt.Caps); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("retier %s: %w", nodes[i].label(), err)
-		}
-		seenRetier[i] = true
-		retiered = append(retiered, i)
-	}
-	// A spec edit takes a task that has no job yet: only a pending one.
-	// respecText is what the edit adds, which is all the plan rules judge.
-	var respecced []int
-	respecText := map[int]string{}
-	respecSkills := map[int][]string{}
-	respecGrants := map[int][]string{}
-	respecIssues := map[int]bool{}
-	for _, rs := range am.Respec {
-		i, err := resolve(rs.Task)
-		if err != nil {
-			return AmendPlanResult{}, fmt.Errorf("respec: %w", err)
-		}
-		if i >= existing {
-			return AmendPlanResult{}, fmt.Errorf("respec: %s is added by this same amendment; give its final spec in add", nodes[i].label())
-		}
-		if nodes[i].state != taskPending {
-			return AmendPlanResult{}, fmt.Errorf("respec: %s is %s; only a pending task, with no job yet, has its spec changed: for a task that has started, add a follow-up task", nodes[i].label(), nodes[i].state)
-		}
-		if _, dup := respecText[i]; dup {
-			return AmendPlanResult{}, fmt.Errorf("respec: %s is respecified twice in this amendment", nodes[i].label())
-		}
-		if strings.TrimSpace(rs.Spec) == "" {
-			return AmendPlanResult{}, fmt.Errorf("respec %s: spec is required", nodes[i].label())
-		}
-		switch rs.Mode {
-		case "", RespecReplace:
-			nodes[i].spec = rs.Spec
-		case RespecAppend:
-			nodes[i].spec = strings.TrimRight(nodes[i].spec, "\n") + "\n\n" + rs.Spec
-		default:
-			return AmendPlanResult{}, fmt.Errorf("respec %s: mode %q is not replace or append", nodes[i].label(), rs.Mode)
-		}
-		grants, err := validateToolGrants(rs.ToolGrants)
-		if err != nil {
-			return AmendPlanResult{}, fmt.Errorf("respec %s: %w", nodes[i].label(), err)
-		}
-		rs.ToolGrants = grants
-		if rs.Closes != nil || rs.Refs != nil {
-			closes, refs := nodes[i].closes, nodes[i].refs
-			if rs.Closes != nil {
-				closes = rs.Closes
-			}
-			if rs.Refs != nil {
-				refs = rs.Refs
-			}
-			if err := validateIssueLines(closes, refs); err != nil {
-				return AmendPlanResult{}, fmt.Errorf("respec %s: %w", nodes[i].label(), err)
-			}
-			nodes[i].closes, nodes[i].refs = closes, refs
-			respecIssues[i] = true
-		}
-		respecText[i] = rs.Spec
-		respecSkills[i] = rs.Skills
-		respecGrants[i] = rs.ToolGrants
-		if rs.ToolGrants != nil {
-			nodes[i].grants = rs.ToolGrants
-		}
-		respecced = append(respecced, i)
-	}
-	// A note (§6.2) rides a task that has not settled: pending, ready,
-	// running or parked alike. The next job it creates carries it.
-	var noted []int
-	notedSeen := map[int]bool{}
-	for _, nt := range am.Note {
-		i, err := resolve(nt.Task)
-		if err != nil {
-			return AmendPlanResult{}, fmt.Errorf("note: %w", err)
-		}
-		if i >= existing {
-			return AmendPlanResult{}, fmt.Errorf("note: %s is added by this same amendment; its spec carries what it needs", nodes[i].label())
-		}
-		switch nodes[i].state {
-		case taskDone, taskCancelled, taskRetired:
-			return AmendPlanResult{}, fmt.Errorf("note: %s is %s; a settled task runs no next job to carry a note", nodes[i].label(), nodes[i].state)
-		}
-		if nodes[i].cancelNow {
-			return AmendPlanResult{}, fmt.Errorf("note: %s is cancelled by this same amendment", nodes[i].label())
-		}
-		if notedSeen[i] {
-			return AmendPlanResult{}, fmt.Errorf("note: %s is noted twice in this amendment", nodes[i].label())
-		}
-		notedSeen[i] = true
-		noted = append(noted, i)
-	}
-	// Dependencies resolve after the cancels, against the whole amended
-	// node set, so a task cannot wait on one this amendment cancels.
-	// pickBase resolves a named base, which must be one of the owner's
-	// deps; -1 when none is named. pickContinue does the same for a
-	// named continued dep. alignContinue then applies the base rule
-	// (§6.1): the continued dep is the task's base, so a base naming
-	// another dep is refused and an unnamed base defaults to it.
-	pickBase := func(owner int, ref string) (int, error) {
-		if ref == "" {
-			return -1, nil
-		}
-		if j, err := resolve(ref); err == nil {
-			for _, d := range nodes[owner].deps {
-				if d == j {
-					return j, nil
-				}
-			}
-		}
-		if err := CheckBaseFetchable(ref); err != nil {
-			return -1, fmt.Errorf("%s has %w", nodes[owner].label(), err)
-		}
-		return -1, fmt.Errorf("%s has base %q, which is not one of its deps: a base is a task it depends on", nodes[owner].label(), ref)
-	}
-	pickContinue := func(owner int, ref string) (int, error) {
-		if ref == "" {
-			return -1, nil
-		}
-		if j, err := resolve(ref); err == nil {
-			for _, d := range nodes[owner].deps {
-				if d == j {
-					return j, nil
-				}
-			}
-		}
-		return -1, fmt.Errorf("%s continues %q, which is not one of its deps: a continued dep is a task it depends on", nodes[owner].label(), ref)
-	}
-	alignContinue := func(owner, base, cont int, baseRef, contRef string) (int, error) {
-		switch {
-		case cont < 0:
-			return base, nil
-		case base < 0:
-			return cont, nil
-		case base != cont:
-			return -1, fmt.Errorf("%s has base %q but continues %q: a continuing task's base is its continued dep",
-				nodes[owner].label(), baseRef, contRef)
-		}
-		return base, nil
-	}
-	for _, i := range retargeted {
-		var refs []string
-		var base, cont string
-		for _, rt := range am.Retarget {
-			if j, _ := resolve(rt.Task); j == i {
-				refs, base, cont = rt.Deps, rt.Base, rt.Continue
-			}
-		}
-		deps, err := liveDeps(i, refs)
-		if err != nil {
-			return AmendPlanResult{}, fmt.Errorf("retarget: %w", err)
-		}
-		nodes[i].deps = deps
-		if nodes[i].base, err = pickBase(i, base); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("retarget: %w", err)
-		}
-		if nodes[i].cont, err = pickContinue(i, cont); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("retarget: %w", err)
-		}
-		if nodes[i].base, err = alignContinue(i, nodes[i].base, nodes[i].cont, base, cont); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("retarget: %w", err)
-		}
-	}
-	for k, t := range am.Add {
-		i := existing + k
-		deps, err := liveDeps(i, t.Deps)
-		if err != nil {
-			return AmendPlanResult{}, err
-		}
-		nodes[i].deps = deps
-		if nodes[i].base, err = pickBase(i, t.Base); err != nil {
-			return AmendPlanResult{}, err
-		}
-		if nodes[i].cont, err = pickContinue(i, t.Continue); err != nil {
-			return AmendPlanResult{}, err
-		}
-		if nodes[i].base, err = alignContinue(i, nodes[i].base, nodes[i].cont, t.Base, t.Continue); err != nil {
-			return AmendPlanResult{}, err
-		}
-	}
-
-	// The whole graph again, as plan_create validates: no cycle. Names
-	// and deps were checked above; the search runs on node indexes, so no
-	// user name can collide with anything.
-	graph := make([][]int, len(nodes))
-	for i, n := range nodes {
-		graph[i] = n.deps
-	}
-	if c := findCycle(graph); c != nil {
-		names := make([]string, len(c))
-		for k, idx := range c {
-			names[k] = nodes[idx].label()
-		}
-		return AmendPlanResult{}, fmt.Errorf("dependency cycle: %s", strings.Join(names, " -> "))
-	}
-
-	// Cancelling with dependents (§6.2): a cancelled task must not leave
-	// a dependent pointing at it. A dependent is covered in this same
-	// amendment only by being cancelled too or — when pending, with no
-	// job yet — re-pointed off the cancelled task, which the dep
-	// resolution above already moved. A dependent that already ended
-	// cancelled, failed or retired cannot continue work, so it never
-	// blocks. Every other state has a job, a branch or an approved
-	// result built on the cancelled task's branch, and the whole
-	// amendment is refused, each offender named with its state.
-	for _, i := range cancelled {
-		var offenders []string
-		for d := range nodes {
-			if d == i || !slices.Contains(nodes[d].deps, i) {
-				continue
-			}
-			if nodes[d].state == taskCancelled || nodes[d].state == taskFailed || nodes[d].state == taskRetired {
-				continue
-			}
-			offenders = append(offenders, fmt.Sprintf("%s (%s)", nodes[d].label(), nodes[d].state))
-		}
-		if len(offenders) > 0 {
-			return AmendPlanResult{}, fmt.Errorf("cancel: %s has dependents built on its branch: %s; cancel each in this same amendment, or re-point a pending one off it",
-				nodes[i].label(), strings.Join(offenders, ", "))
-		}
-	}
-
-	// The approval rules (§6.3) over the amendment. An active plan is
-	// judged by what it adds: only the added tasks and the text a respec
-	// adds are checked against the per-task rules — a class outside the
-	// allowed set, a protected path, an extra repository (added tasks
-	// only), a check other than the project's default_check — and one
-	// that trips is held alone, its
-	// own needs-you line naming the rule, while the plan stays active.
-	// gate_plan never applies to a plan already running; the task count
-	// does — an amendment that grows the plan past approval_max_tasks
-	// holds the added tasks (below). An awaiting plan is re-evaluated
-	// whole, as at creation, and stays awaiting. An active plan the
-	// project reviews
-	// (§6.2) holds its added and respecified tasks pending instead:
-	// the plan turns reviewing, the per-task rules wait for the verdict,
-	// and a reviewing plan amended is the foreman's answer to a changes
-	// verdict, which starts the next round.
-	review := e.planReview(settings)
-	amendReview := review.On && state == "active" && (len(am.Add) > 0 || len(respecced) > 0)
-	var kept []PlanTask
-	var keptRetro int64 // the kept retro task's id; plan_amend adds none
-	for _, n := range nodes {
-		if n.state != taskCancelled {
-			kept = append(kept, PlanTask{Spec: n.spec, Check: n.check, Class: n.class, ExtraRepos: n.extra, ToolGrants: n.grants, Retro: n.retro})
-			if n.retro {
-				keptRetro = n.id
-			}
-		}
-	}
-	newState := state
-	// A parked plan's amendment is the foreman's answer to the changes
-	// verdict that parked it (§6.2): the answer re-enters the review —
-	// round 2 — and the review's own conclusion sets the state the plan
-	// reaches; the review code below runs after this write.
-	if state == planNeedsForeman {
-		newState = planReviewing
-	}
-	var verdict approvalVerdict
-	addedHold := make([]string, len(am.Add)) // per added task, the hold reasons joined; "" when none
-	respecHold := map[int]string{}           // per respecified task, likewise
-	switch {
-	case amendReview:
-		newState = planReviewing
-	case state == "active":
-		for _, i := range respecced {
-			// A respec's grants (§6.1) are judged as it names them; one
-			// that keeps the task's grants adds none to judge.
-			if reasons := settings.taskHoldReasons(PlanTask{Spec: respecText[i], Check: nodes[i].check, Class: nodes[i].class, ToolGrants: respecGrants[i]}); len(reasons) > 0 {
-				respecHold[i] = strings.Join(reasons, "; ")
-			}
-		}
-		for k := range am.Add {
-			n := nodes[existing+k]
-			if reasons := settings.taskHoldReasons(PlanTask{Spec: n.spec, Check: n.check, Class: n.class, ExtraRepos: n.extra, ToolGrants: n.grants}); len(reasons) > 0 {
-				addedHold[k] = strings.Join(reasons, "; ")
-			}
-		}
-		// The task-count envelope reaches an amendment (§6.3): growing an
-		// active plan past approval_max_tasks holds the tasks the
-		// amendment adds at the plan gate, with the max_tasks reason
-		// naming the post-amendment total, while the plan stays active
-		// and its other work runs on. gate_plan still never holds an
-		// amendment.
-		if *settings.MaxTasks > 0 && len(kept) > *settings.MaxTasks {
-			why := maxTasksHoldReason(len(kept), *settings.MaxTasks)
-			for k := range am.Add {
-				if addedHold[k] != "" {
-					addedHold[k] += "; " + why
-				} else {
-					addedHold[k] = why
-				}
-			}
-		}
-	default:
-		if state == planAwaitingApproval {
-			verdict = settings.evaluate(kept)
-			if verdict.Retro {
-				if verdict.RetroOffered, err = retroOfferedCountTx(tx, keptRetro); err != nil {
-					return AmendPlanResult{}, err
-				}
-			}
-		}
-	}
-
-	// Write. Cancels first: a cancelled task's live jobs stop with it, and
-	// one task_cancelled_by_amend event carries the plan, the reason
-	// verbatim — "no reason given" when blank — and who asked. A cancel
-	// also settles the task (§13.2): settled_at starts the branch-retention
-	// window, for its branch can never land again.
-	res := AmendPlanResult{PlanID: plan, State: newState}
-	nowStr := fmtTime(now)
-	for _, i := range cancelled {
-		if err := e.cancelTaskJobsTx(tx, nodes[i].id, "task cancelled by plan_amend", now); err != nil {
-			return AmendPlanResult{}, err
-		}
-		if _, err := tx.Exec(`UPDATE tasks SET state = ?, skip_approved = ?, updated_at = ?, settled_at = ? WHERE id = ?`,
-			taskCancelled, nodes[i].skipApproved, nowStr, nowStr, nodes[i].id); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("cancel task %d: %w", nodes[i].id, err)
-		}
-		if _, err := appendEventTx(tx, evTaskCancelledByAmend, proj, nodes[i].id, 0,
-			eventPayload{Status: taskCancelled, Plan: plan, Reason: cancelReason[i], Caller: am.Caller}, now); err != nil {
-			return AmendPlanResult{}, err
-		}
-		res.Cancelled = append(res.Cancelled, nodes[i].id)
-	}
-	for k, i := range retiered {
-		rt := am.Retier[k]
-		// A new effort sets the effective effort with it; a tier change
-		// alone resets the effective effort to the task's own (§8: the
-		// escalation ladder starts over on the new tier).
-		if _, err := tx.Exec(`UPDATE tasks SET
-			tier = CASE WHEN ? = '' THEN tier ELSE ? END,
-			effective_tier = CASE WHEN ? = '' THEN effective_tier ELSE ? END,
-			effective_effort = CASE WHEN ? <> '' THEN ? WHEN ? <> '' THEN effort ELSE effective_effort END,
-			effort = CASE WHEN ? = '' THEN effort ELSE ? END,
-			review_tier = CASE WHEN ? = '' THEN review_tier ELSE ? END,
-			review_effort = CASE WHEN ? = '' THEN review_effort ELSE ? END,
-			updated_at = ? WHERE id = ?`,
-			rt.Tier, rt.Tier, rt.Tier, rt.Tier, rt.Effort, rt.Effort, rt.Tier, rt.Effort, rt.Effort,
-			rt.ReviewTier, rt.ReviewTier, rt.ReviewEffort, rt.ReviewEffort, nowStr, nodes[i].id); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("retier %s: %w", nodes[i].label(), err)
-		}
-		if len(rt.Caps) > 0 {
-			var recorded string
-			if err := tx.QueryRow(`SELECT caps FROM tasks WHERE id = ?`, nodes[i].id).Scan(&recorded); err != nil {
-				return AmendPlanResult{}, fmt.Errorf("retier %s: read caps: %w", nodes[i].label(), err)
-			}
-			if _, err := tx.Exec(`UPDATE tasks SET caps = ?, updated_at = ? WHERE id = ?`,
-				mergeTaskCaps(recorded, rt.Caps), nowStr, nodes[i].id); err != nil {
-				return AmendPlanResult{}, fmt.Errorf("retier %s: %w", nodes[i].label(), err)
-			}
-		}
-		// A task that has not started takes the current texts and
-		// skills (§5.9 'Versioning'); a started task keeps its record.
-		started, serr := taskStartedTx(tx, nodes[i].id)
-		if serr != nil {
-			return AmendPlanResult{}, fmt.Errorf("retier %s: %w", nodes[i].label(), serr)
-		}
-		if !started {
-			if err := reresolveTaskInstructionsTx(tx, proj, nodes[i].id, nodes[i].label(), rt.Skills, now); err != nil {
-				return AmendPlanResult{}, fmt.Errorf("retier %s: %w", nodes[i].label(), err)
-			}
-		}
-		res.Retiered = append(res.Retiered, nodes[i].id)
-	}
-	for _, i := range respecced {
-		taskState := taskPending
-		if respecHold[i] != "" {
-			taskState = taskNeedsForeman
-		}
-		if _, err := tx.Exec(`UPDATE tasks SET spec = ?, state = ?, updated_at = ? WHERE id = ?`,
-			nodes[i].spec, taskState, nowStr, nodes[i].id); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("respec %s: %w", nodes[i].label(), err)
-		}
-		if err := recordTaskSpecTx(tx, proj, nodes[i].id, nodes[i].spec, now); err != nil {
-			return AmendPlanResult{}, err
-		}
-		if respecHold[i] != "" {
-			if _, err := appendEventTx(tx, evTaskPlanHeld, proj, nodes[i].id, 0,
-				eventPayload{Status: taskNeedsForeman, Reason: respecHold[i]}, now); err != nil {
-				return AmendPlanResult{}, err
-			}
-			res.Held = append(res.Held, HeldTask{TaskID: nodes[i].id, Name: nodes[i].name, Reason: respecHold[i]})
-		}
-		// A pending task has no job yet, so it has not started: the
-		// edit re-resolves its texts and skills (§5.9 'Versioning').
-		if err := reresolveTaskInstructionsTx(tx, proj, nodes[i].id, nodes[i].label(), respecSkills[i], now); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("respec %s: %w", nodes[i].label(), err)
-		}
-		if respecGrants[i] != nil {
-			if _, err := tx.Exec(`UPDATE tasks SET tool_grants = ?, updated_at = ? WHERE id = ?`,
-				taskToolGrantsJSON(respecGrants[i]), nowStr, nodes[i].id); err != nil {
-				return AmendPlanResult{}, fmt.Errorf("respec %s: %w", nodes[i].label(), err)
-			}
-		}
-		if respecIssues[i] {
-			if _, err := tx.Exec(`UPDATE tasks SET closes = ?, refs = ?, updated_at = ? WHERE id = ?`,
-				issueLinesJSON(nodes[i].closes), issueLinesJSON(nodes[i].refs), nowStr, nodes[i].id); err != nil {
-				return AmendPlanResult{}, fmt.Errorf("respec %s: %w", nodes[i].label(), err)
-			}
-		}
-		res.Respecced = append(res.Respecced, nodes[i].id)
-	}
-	for k, i := range noted {
-		if err := setTaskNoteTx(tx, proj, nodes[i].id, am.Note[k].Note, am.Caller, now); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("note %s: %w", nodes[i].label(), err)
-		}
-		res.Noted = append(res.Noted, nodes[i].id)
-	}
-	setupRec, err := taskProjectSetupTx(tx, proj)
-	if err != nil {
-		return AmendPlanResult{}, err
-	}
-	for k := range am.Add {
-		i := existing + k
-		taskState := taskPending
-		if addedHold[k] != "" {
-			taskState = taskNeedsForeman
-		}
-		r, err := tx.Exec(`INSERT INTO tasks (plan_id, name, title, spec, check_cmd, class, state, base_ref, caps, setup, extra_repos, tier, effective_tier, effort, effective_effort, review_tier, review_effort, wait_landed, tool_grants, closes, refs, created_at, updated_at)
-			VALUES (?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			plan, nodes[i].name, nodes[i].title, nodes[i].spec, nodes[i].check, nodes[i].class, taskState, baseRef, taskCapsJSON(am.Add[k].Caps), setupRec, nodes[i].extraRec, taskTier(am.Add[k].Tier), taskTier(am.Add[k].Tier), am.Add[k].Effort, am.Add[k].Effort, am.Add[k].ReviewTier, am.Add[k].ReviewEffort, am.Add[k].WaitLanded, taskToolGrantsJSON(am.Add[k].ToolGrants), issueLinesJSON(am.Add[k].Closes), issueLinesJSON(am.Add[k].Refs), nowStr, nowStr)
-		if err != nil {
-			return AmendPlanResult{}, fmt.Errorf("create the task: %w", err)
-		}
-		if nodes[i].id, err = r.LastInsertId(); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("create the task: last insert id: %w", err)
-		}
-		if err := recordTaskSpecTx(tx, proj, nodes[i].id, nodes[i].spec, now); err != nil {
-			return AmendPlanResult{}, err
-		}
-		if err := recordTaskInstructionsTx(tx, nodes[i].id, addSnaps[k], now); err != nil {
-			return AmendPlanResult{}, err
-		}
-		if addedHold[k] != "" {
-			if _, err := appendEventTx(tx, evTaskPlanHeld, proj, nodes[i].id, 0,
-				eventPayload{Status: taskNeedsForeman, Reason: addedHold[k]}, now); err != nil {
-				return AmendPlanResult{}, err
-			}
-			res.Held = append(res.Held, HeldTask{TaskID: nodes[i].id, Name: nodes[i].name, Reason: addedHold[k]})
-		}
-		res.Added = append(res.Added, CreatedTask{TaskID: nodes[i].id, Name: nodes[i].name})
-	}
-	writeDeps := func(i int) error {
-		for _, j := range nodes[i].deps {
-			if _, err := tx.Exec(`INSERT INTO task_deps (plan_id, task_id, depends_on_task_id, is_base, is_continue) VALUES (?, ?, ?, ?, ?)`,
-				plan, nodes[i].id, nodes[j].id, nodes[i].base == j, nodes[i].cont == j); err != nil {
-				return fmt.Errorf("record the dependencies: %w", err)
-			}
-		}
-		return nil
-	}
-	for _, i := range retargeted {
-		if _, err := tx.Exec(`DELETE FROM task_deps WHERE task_id = ?`, nodes[i].id); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("drop the dependencies of task %d: %w", nodes[i].id, err)
-		}
-		// The row update marks the plan for the mirror: a dependency
-		// delete has no trigger of its own.
-		if _, err := tx.Exec(`UPDATE tasks SET updated_at = ? WHERE id = ?`, nowStr, nodes[i].id); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("re-point task %d: %w", nodes[i].id, err)
-		}
-		if err := writeDeps(i); err != nil {
-			return AmendPlanResult{}, err
-		}
-		res.Retargeted = append(res.Retargeted, nodes[i].id)
-		// A re-pointed done task (§6.2) is landable again the moment its
-		// dependencies are: the land rule runs for it here, so its
-		// landing — and the plan's closing behind it — waits on nothing
-		// else.
-		if nodes[i].state == taskDone {
-			if err := e.maybeLandTaskTx(tx, nodes[i].id, now); err != nil {
-				return AmendPlanResult{}, err
-			}
-		}
-	}
-	for k := range am.Add {
-		if err := writeDeps(existing + k); err != nil {
-			return AmendPlanResult{}, err
-		}
-	}
-	if newState != state {
-		if _, err := tx.Exec(`UPDATE plans SET state = ?, version = version + 1, updated_at = ? WHERE id = ?`, newState, nowStr, plan); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("hold plan %d for approval: %w", plan, err)
-		}
-	} else if _, err := tx.Exec(`UPDATE plans SET version = version + 1, updated_at = ? WHERE id = ?`, nowStr, plan); err != nil {
-		return AmendPlanResult{}, fmt.Errorf("touch plan %d: %w", plan, err)
-	}
-	if newState == planAwaitingApproval && verdict.Needed {
-		res.Reasons = verdict.reasons(settings.Classes, settings.DefaultCheck)
-		if _, err := appendEventTx(tx, evPlanAwaitingApproval, proj, 0, 0, eventPayload{
-			Plan:    plan,
-			Count:   int64(len(kept)),
-			Classes: verdict.Classes,
-			Paths:   verdict.Paths,
-			Reason:  strings.Join(res.Reasons, "; "),
-		}, now); err != nil {
-			return AmendPlanResult{}, err
-		}
-	}
-
-	// The plan review (§6.2): an active plan the amendment gives
-	// tasks to turns reviewing over its added and respecified tasks,
-	// which stay pending until the verdict; a reviewing or parked
-	// plan's amendment is the foreman's answer to a changes verdict,
-	// and starts the next round over the tasks it names. Tasks the
-	// amendment adds or respecifies under a round still running are
-	// recorded as the plan's waiting amendment work instead: the round
-	// keeps judging the plan as it was queued, and its verdict —
-	// approve included — queues the next round over them.
-	if reviewRoundLive {
-		var waiting []int64
-		for _, i := range respecced {
-			waiting = append(waiting, nodes[i].id)
-		}
-		for _, a := range res.Added {
-			waiting = append(waiting, a.TaskID)
-		}
-		if err := addAmendBatchTx(tx, plan, waiting, now); err != nil {
-			return AmendPlanResult{}, err
-		}
-	}
-	if amendReview || state == planReviewing || state == planNeedsForeman {
-		var batch []int64
-		for _, i := range respecced {
-			batch = append(batch, nodes[i].id)
-		}
-		for _, a := range res.Added {
-			batch = append(batch, a.TaskID)
-		}
-		var err error
-		if amendReview {
-			err = e.planReviewBeginTx(tx, proj, plan, batch, now)
-		} else {
-			err = e.planReviewAnswerTx(tx, proj, plan, batch, now)
-		}
-		if err != nil {
-			return AmendPlanResult{}, err
-		}
-		// A review that concluded at once — no reviewer to be had, the
-		// rounds spent, an answer with no task to review — moved the
-		// plan on already: the result reads the state it reached and the
-		// work its conclusion started.
-		if err := tx.QueryRow("SELECT state FROM plans WHERE id = ?", plan).Scan(&newState); err != nil {
-			return AmendPlanResult{}, fmt.Errorf("read plan %d: %w", plan, err)
-		}
-		res.State = newState
-		if newState == "active" {
-			started, err := startedWorkTx(tx, plan, now)
-			if err != nil {
-				return AmendPlanResult{}, err
-			}
-			res.Started = started
-		}
-	}
-
-	// The waiting state re-evaluates as creation does: in an active plan,
-	// every pending task whose dependencies are all done starts — unless
-	// the plan's spend has passed its budget, when it parks at the plan
-	// gate like a rule-held addition.
-	if newState == "active" {
-		started, held, err := e.readyPlanTasksTx(tx, proj, plan, now)
-		if err != nil {
-			return AmendPlanResult{}, err
-		}
-		res.Started = append(res.Started, started...)
-		res.Held = append(res.Held, held...)
-		for k := range res.Added {
-			for _, s := range res.Started {
-				if s.TaskID == res.Added[k].TaskID {
-					res.Added[k].JobID = s.JobID
-				}
-			}
-		}
-	}
-
-	var change []string
-	if len(res.Added) > 0 {
-		names := make([]string, len(res.Added))
-		for k, a := range res.Added {
-			names[k] = fmt.Sprintf("task %d", a.TaskID)
-			if a.Name != "" {
-				names[k] += " " + a.Name
-			}
-		}
-		change = append(change, "added "+strings.Join(names, ", "))
-	}
-	if len(res.Cancelled) > 0 {
-		change = append(change, "cancelled "+joinIDs(res.Cancelled))
-	}
-	for _, i := range retargeted {
-		to := make([]string, len(nodes[i].deps))
-		for k, j := range nodes[i].deps {
-			to[k] = nodes[j].label()
-		}
-		if len(to) == 0 {
-			to = []string{"nothing"}
-		}
-		change = append(change, fmt.Sprintf("re-pointed %s to wait on %s", nodes[i].label(), strings.Join(to, ", ")))
-	}
-	if len(res.Retiered) > 0 {
-		change = append(change, "retiered "+joinIDs(res.Retiered))
-	}
-	if len(res.Respecced) > 0 {
-		change = append(change, "respecified "+joinIDs(res.Respecced))
-	}
-	if len(res.Noted) > 0 {
-		change = append(change, "noted "+joinIDs(res.Noted))
-	}
-	for _, h := range res.Held {
-		label := fmt.Sprintf("task %d", h.TaskID)
-		if h.Name != "" {
-			label += " " + h.Name
-		}
-		change = append(change, fmt.Sprintf("held %s for approval: %s", label, h.Reason))
-	}
-	if _, err := appendEventTx(tx, evPlanAmended, proj, 0, 0, eventPayload{
-		Retiered: res.Retiered,
-		Plan:     plan,
-		Count:    int64(len(res.Added) + len(res.Cancelled) + len(res.Retargeted) + len(res.Retiered) + len(res.Respecced) + len(res.Noted)),
-		Status:   newState,
-		Reason:   strings.Join(change, "; "),
-	}, now); err != nil {
+	if err := s.prepareAddedTasksTx(); err != nil {
 		return AmendPlanResult{}, err
 	}
 
-	if newState == "active" {
-		closed, err := e.finishPlanIfClosedTx(tx, proj, plan, 0, 0, now)
-		if err != nil {
-			return AmendPlanResult{}, err
-		}
-		if closed {
-			res.State = planDone
-		}
+	// b. The amendment's graph and rules, over the whole amended plan.
+	// Each step refuses the whole amendment, in the order the refusals
+	// take precedence: what the amendment does to each task it names,
+	// then the dependencies, then the cycle and a cancel's dependents;
+	// the approval rules come last, holding rather than refusing.
+	if err := s.planCancels(); err != nil {
+		return AmendPlanResult{}, err
 	}
-	return res, nil
+	if err := s.planRetargetsTx(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.planRetiers(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.planRespecs(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.planNotes(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.repointDepsTx(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.checkCycle(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.checkCancelledDependents(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	// An active plan from before the approved-shape baseline gets it here,
+	// from its shape before this amendment (§6.3): ahead of the rules and
+	// of the amendment's own writes, and undone with them on a refusal.
+	if err := e.initApprovedShapeTx(tx, plan); err != nil {
+		return AmendPlanResult{}, err
+	}
+	// The result's summaries (§6.3 "Summaries and invariants") — the kept
+	// shape the amendment leaves and its growth against the baseline the
+	// step above made sure of — are taken before the rules, from the same
+	// projection and baseline they hold by.
+	if err := s.summarizeTx(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.judgeRulesTx(); err != nil {
+		return AmendPlanResult{}, err
+	}
+
+	// c. Write and event: nothing of the amendment is written before this
+	// point, and the order below is the one the result's slices and the
+	// events keep.
+	if err := s.writeTasksTx(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.writeDepsTx(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.writePlanStateTx(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.reviewRoundTx(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.readyWaitingTx(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.recordAmendTx(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	if err := s.finishPlanTx(); err != nil {
+		return AmendPlanResult{}, err
+	}
+	return s.res, nil
 }
 
 func joinIDs(ids []int64) string {
@@ -1136,7 +403,8 @@ func joinIDs(ids []int64) string {
 // loadAmendNodesTx reads a plan's tasks, by id, with their dependencies
 // as indexes into the same list.
 func loadAmendNodesTx(tx *sql.Tx, plan int64) ([]amendNode, error) {
-	rows, err := tx.Query(`SELECT id, name, state, title, spec, COALESCE(check_cmd, ''), class, skip_approved, COALESCE(extra_repos, ''), wait_landed, tool_grants, closes, refs, retro
+	rows, err := tx.Query(`SELECT id, name, state, title, spec, COALESCE(check_cmd, ''), class, skip_approved, COALESCE(extra_repos, ''), wait_landed, tool_grants, closes, refs, retro,
+		effective_tier, COALESCE(caps, '')
 		FROM tasks WHERE plan_id = ? ORDER BY id`, plan)
 	if err != nil {
 		return nil, fmt.Errorf("read the tasks of plan %d: %w", plan, err)
@@ -1145,7 +413,8 @@ func loadAmendNodesTx(tx *sql.Tx, plan int64) ([]amendNode, error) {
 	for rows.Next() {
 		n := amendNode{base: -1, cont: -1}
 		var extraRec, grants, closes, refs string
-		if err := rows.Scan(&n.id, &n.name, &n.state, &n.title, &n.spec, &n.check, &n.class, &n.skipApproved, &extraRec, &n.waitLanded, &grants, &closes, &refs, &n.retro); err != nil {
+		if err := rows.Scan(&n.id, &n.name, &n.state, &n.title, &n.spec, &n.check, &n.class, &n.skipApproved, &extraRec, &n.waitLanded, &grants, &closes, &refs, &n.retro,
+			&n.effectiveTier, &n.capsJSON); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("read the tasks of plan %d: %w", plan, err)
 		}
@@ -1307,7 +576,7 @@ func (e *Engine) readyPlanTasksTx(tx *sql.Tx, project, plan int64, now time.Time
 	var out []CreatedTask
 	var held []HeldTask
 	for _, w := range first {
-		if h, err := gate.parkTx(tx, project, w.id, now); err != nil {
+		if h, err := gate.parkTx(e, tx, project, w.id, now); err != nil {
 			return nil, nil, err
 		} else if h {
 			held = append(held, HeldTask{TaskID: w.id, Name: w.name, Reason: gate.heldReason})
@@ -1458,8 +727,8 @@ func waitLandedLiveTx(tx *sql.Tx, nodes []amendNode, deps []int) (bool, error) {
 		if nodes[j].state != taskDone {
 			return false, nil // a dep still open: not this task's turn
 		}
-		if nodes[j].class != classImplement {
-			continue // a non-implement dep never lands, so never declines
+		if !classOf(nodes[j].class).Lands {
+			continue // a dep of a class that never lands never declines
 		}
 		rejected, err := rejectedLandHoldTx(tx, nodes[j].id)
 		if err != nil {
@@ -1609,8 +878,25 @@ func (e *Engine) finishPlanIfClosedTx(tx *sql.Tx, project, plan, task, job int64
 			declined = append(declined, n.label())
 		}
 	}
+	// A done task of a class that never lands whose done result changed
+	// files (§6.2): the report names each, with its class, the branch and
+	// the number of paths. The 7-day end is the needs-you line's alone:
+	// the report names the task however long before the close it ended.
+	var changed []string
+	for _, n := range nodes {
+		if n.state != taskDone {
+			continue
+		}
+		warned, err := changedNeverLandsTx(tx, project, n.id, time.Time{})
+		if err != nil {
+			return false, err
+		}
+		for _, w := range warned {
+			changed = append(changed, w.text())
+		}
+	}
 	var report []string
-	if len(failed) == 0 && len(waiting) == 0 && len(gated) == 0 && len(cancelled) == 0 && len(declined) == 0 && len(retired) == 0 && len(landed) > 0 {
+	if len(failed) == 0 && len(waiting) == 0 && len(gated) == 0 && len(cancelled) == 0 && len(declined) == 0 && len(retired) == 0 && len(changed) == 0 && len(landed) > 0 {
 		report = append(report, "all tasks landed")
 	} else {
 		if len(landed) > 0 {
@@ -1633,6 +919,9 @@ func (e *Engine) finishPlanIfClosedTx(tx *sql.Tx, project, plan, task, job int64
 		}
 		if len(waiting) > 0 {
 			report = append(report, "never ran: "+strings.Join(waiting, "; "))
+		}
+		if len(changed) > 0 {
+			report = append(report, "changed files but never lands: "+strings.Join(changed, ", "))
 		}
 	}
 	// The plan's actuals (§6.2): what the jobs' harnesses reported and

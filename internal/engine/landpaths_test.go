@@ -44,7 +44,7 @@ func TestLandGateMatchesRecordedPaths(t *testing.T) {
 	if n := e.landJobs(); n != 0 {
 		t.Fatalf("land jobs = %d, want none while held", n)
 	}
-	if reason := e.str("SELECT reason FROM land_holds WHERE task_id = ?", e.task); !strings.Contains(reason, "touches infra/**") {
+	if reason := e.str("SELECT reason FROM land_holds WHERE task_id = ?", e.task); !strings.Contains(reason, "protected paths: infra/**") {
 		t.Errorf("land hold reason = %q, want the protected path the work touched", reason)
 	}
 }

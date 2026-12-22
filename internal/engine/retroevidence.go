@@ -122,7 +122,7 @@ func retroEvidenceTx(tx *sql.Tx, retroTask int64) (string, error) {
 // feedback of each fix round a failed check started, the questions with
 // their answers, the discoveries, the reasons of the foreman's marks,
 // and the reasons of its restarts,
-// out-of-rounds parks and failed landings. ok is false for a task the
+// each with its class, out-of-rounds parks and failed landings. ok is false for a task the
 // store no longer holds.
 func retroShareTx(tx *sql.Tx, o retroOfferTask) (prompt.RetroTask, bool, error) {
 	t := prompt.RetroTask{ID: o.TaskID, Flags: o.Flags}
@@ -153,7 +153,8 @@ func retroShareTx(tx *sql.Tx, o retroOfferTask) (prompt.RetroTask, bool, error) 
 			return t, false, fmt.Errorf("read a round of task %d: %w", o.TaskID, err)
 		}
 		if kind == string(KindFix) {
-			if fb := prompt.WorkerFeedback(p); fb != "" {
+			// The extra try over an empty branch is no failed check.
+			if fb := prompt.WorkerFeedback(p); fb != "" && !strings.HasPrefix(fb, emptyBranchLead) {
 				t.CheckTails = append(t.CheckTails, fb)
 			}
 			continue
@@ -187,15 +188,23 @@ func retroShareTx(tx *sql.Tx, o retroOfferTask) (prompt.RetroTask, bool, error) 
 		return t, false, fmt.Errorf("read the questions of task %d: %w", o.TaskID, err)
 	}
 
-	erows, err := tx.Query(`SELECT kind, payload FROM events WHERE task_id = ? AND kind IN (?, ?, ?, ?, ?, ?) ORDER BY id`,
-		o.TaskID, evTaskNeedsHelp, evTaskDiscoveries, evRetroMarked, evTaskRestarted, evTaskOutOfRounds, evTaskLandFailed)
+	// Beside each event, what classifies a restart that names no class of
+	// its own: whether its job is a retry, and whether an escalation step
+	// of the same reason was recorded in the same instant.
+	erows, err := tx.Query(`SELECT e.kind, e.payload,
+			EXISTS (SELECT 1 FROM jobs j WHERE j.id = e.job_id AND j.task_id = e.task_id AND j.retry = 1),
+			EXISTS (SELECT 1 FROM events b WHERE b.task_id = e.task_id AND b.kind IN (?, ?) AND b.created_at = e.created_at
+				AND b.id < e.id AND json_extract(b.payload, '$.reason') = json_extract(e.payload, '$.reason'))
+		FROM events e WHERE e.task_id = ? AND e.kind IN (?, ?, ?, ?, ?, ?) ORDER BY e.id`,
+		evTaskEffortBumped, evTaskTierBumped, o.TaskID, evTaskNeedsHelp, evTaskDiscoveries, evRetroMarked, evTaskRestarted, evTaskOutOfRounds, evTaskLandFailed)
 	if err != nil {
 		return t, false, fmt.Errorf("read the events of task %d: %w", o.TaskID, err)
 	}
 	defer erows.Close()
 	for erows.Next() {
 		var kind, raw string
-		if err := erows.Scan(&kind, &raw); err != nil {
+		var retryJob, stepped bool
+		if err := erows.Scan(&kind, &raw, &retryJob, &stepped); err != nil {
 			return t, false, fmt.Errorf("read an event of task %d: %w", o.TaskID, err)
 		}
 		var p eventPayload
@@ -216,9 +225,8 @@ func retroShareTx(tx *sql.Tx, o retroOfferTask) (prompt.RetroTask, bool, error) 
 				t.Marks = append(t.Marks, p.Reason)
 			}
 		case evTaskRestarted:
-			if p.Reason != "" {
-				t.Reasons = append(t.Reasons, prompt.RetroReason{Kind: prompt.RetroReasonRestart, Text: p.Reason})
-			}
+			t.Reasons = append(t.Reasons, prompt.RetroReason{Kind: prompt.RetroReasonRestart, Text: p.Reason,
+				Class: restartClass(p, retryJob, stepped)})
 		case evTaskOutOfRounds:
 			t.Reasons = append(t.Reasons, prompt.RetroReason{Kind: prompt.RetroReasonOutOfRounds, Text: p.Reason})
 		case evTaskLandFailed:
@@ -232,6 +240,44 @@ func retroShareTx(tx *sql.Tx, o retroOfferTask) (prompt.RetroTask, bool, error) 
 		return t, false, fmt.Errorf("read the events of task %d: %w", o.TaskID, err)
 	}
 	return t, true, nil
+}
+
+// restartClass is the class of a task_restarted event (§14.2). One the
+// engine made before events named their class is classified only by what
+// one emitter alone leaves in the record: an escalation step's bump event
+// (stepped), the agent a transient failure's restart is pinned to, with
+// the failure's kind opening its reason, or the setup retry's job marked
+// as a retry (retryJob). Anything else is unclassified.
+func restartClass(p eventPayload, retryJob, stepped bool) string {
+	switch p.Caller {
+	case RestartByForeman:
+		return prompt.RetroClassForeman
+	case RestartByUser:
+		return prompt.RetroClassUser
+	case RestartAuto:
+	default:
+		return prompt.RetroClassUnclassified
+	}
+	switch p.RestartClass {
+	case restartSetupRetry:
+		return prompt.RetroClassSetupRetry
+	case restartTransientCLI:
+		return prompt.RetroClassTransient(p.ErrorKind)
+	case restartEscalation:
+		return prompt.RetroClassEscalation
+	case restartHeavyRetry:
+		return prompt.RetroClassHeavyRetry
+	}
+	if stepped {
+		return prompt.RetroClassEscalation
+	}
+	if kind, _, ok := strings.Cut(p.Reason, ":"); ok && p.Agent != 0 && transientCLIError(kind) {
+		return prompt.RetroClassTransient(kind)
+	}
+	if retryJob {
+		return prompt.RetroClassSetupRetry
+	}
+	return prompt.RetroClassAutoUnclassified
 }
 
 // retroBeforeTasks is how many tasks the before side of the comparison
@@ -386,7 +432,9 @@ func retroEffectTx(tx *sql.Tx, project, retroTask int64) (prompt.RetroEffect, bo
 
 // comparedTasksTx lists the project's settled implement tasks, retros
 // excluded, oldest created first, with the digests of the texts each
-// recorded (§5.9, §5.10).
+// recorded (§5.9, §5.10). The class compare is kept on purpose: the
+// class table (class.go) has no retro column; only implement tasks are
+// a retro's evidence.
 func comparedTasksTx(tx *sql.Tx, project int64) ([]comparedTask, error) {
 	rows, err := tx.Query(`SELECT t.id, t.created_at, COALESCE(t.instructions, ''), COALESCE(t.reviewer_instructions, ''), COALESCE(t.skills, '')
 		FROM tasks t JOIN plans p ON p.id = t.plan_id LEFT JOIN landings l ON l.task_id = t.id

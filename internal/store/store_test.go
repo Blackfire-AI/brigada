@@ -168,8 +168,8 @@ func TestOpenCreatesEveryTable(t *testing.T) {
 	}
 	want := []string{
 		"agents", "artifacts", "attach_holds", "class_cooldown", "events", "foreman_inbox", "hold_tokens",
-		"idempotency", "jobs", "land_baselines", "land_batch_progress", "land_holds", "land_publications", "land_syncs", "landings", "lease_tokens", "messages", "meta", "outcomes", "pauses", "plan_mirror_dirty", "plans",
-		"projects", "questions", "retro_cursors", "retro_offers", "role_instructions", "runners", "sessions", "skills", "stale_land_refs", "task_deps", "tasks", "tokens",
+		"idempotency", "jobs", "land_baselines", "land_batch_progress", "land_holds", "land_publications", "land_syncs", "landings", "lease_tokens", "matrix_appservice", "matrix_channels", "matrix_members", "matrix_rooms", "matrix_secrets", "matrix_sync", "messages", "messaging_positions", "meta", "outcomes", "pauses", "plan_mirror_dirty", "plans",
+		"projects", "questions", "releases", "retro_cursors", "retro_offers", "role_attach_tokens", "role_inbox", "role_instructions", "role_messages", "role_schedules", "role_tokens", "roles", "runners", "sessions", "skills", "stale_land_refs", "task_deps", "task_given_notes", "tasks", "tokens",
 	}
 	got := queryStrings(t, s.db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
 	if !slices.Equal(got, want) {
@@ -177,7 +177,7 @@ func TestOpenCreatesEveryTable(t *testing.T) {
 	}
 	triggers := queryStrings(t, s.db, "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
 	if want := []string{"events_no_delete", "events_no_update", "plan_mirror_dep_insert", "plan_mirror_plan_insert",
-		"plan_mirror_plan_update", "plan_mirror_task_insert", "plan_mirror_task_update"}; !slices.Equal(triggers, want) {
+		"plan_mirror_plan_update", "plan_mirror_task_insert", "plan_mirror_task_update", "tasks_waits_on_ends"}; !slices.Equal(triggers, want) {
 		t.Errorf("triggers after a fresh open: got %v, want %v", triggers, want)
 	}
 }
@@ -1014,18 +1014,26 @@ func TestMetaFenceEpochStartsAtOne(t *testing.T) {
 // noticing the end state.
 func TestSchemaEditsMatchTheirMigrations(t *testing.T) {
 	want := map[int]string{
-		23: "review_without_task",
-		36: "task_setup",
-		50: "land_job",
-		58: "plan_review",
-		59: "plan_needs_foreman",
-		64: "role_instructions",
-		71: "task_retired",
-		79: "task_branch_sweep",
-		84: "land_sync",
-		89: "land_batch",
-		94: "land_progress_conflict",
-		97: "retro_source",
+		23:  "review_without_task",
+		36:  "task_setup",
+		50:  "land_job",
+		58:  "plan_review",
+		59:  "plan_needs_foreman",
+		64:  "role_instructions",
+		71:  "task_retired",
+		79:  "task_branch_sweep",
+		84:  "land_sync",
+		89:  "land_batch",
+		94:  "land_progress_conflict",
+		97:  "retro_source",
+		105: "roles",
+		106: "role_jobs_no_project",
+		112: "role_attach_projectless",
+		113: "role_verify",
+		114: "matrix",
+		124: "role_message_dismissed",
+		125: "role_request_withdrawn",
+		130: "releases",
 	}
 	migs, err := allMigrations()
 	if err != nil {

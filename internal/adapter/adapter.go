@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -18,22 +19,33 @@ import (
 type Adapter interface {
 	// Name is the adapter's identifier, one per CLI ("claude", "kimi",
 	// "fake"): the name a runner's advertisement pairs it with (§5.1)
-	// and the agents table keys on (§11).
+	// and the agents table keys on (§11). Production names are listed in
+	// HarnessNames.
 	Name() string
 
 	// Command builds the headless command for job, to run in workdir.
 	// resumeSessionID is empty for a fresh run; otherwise the command
 	// resumes that harness session with its context kept (§5.3).
 	//
-	// The environment is the adapter's to build, under one policy: the
-	// worker's own login state is its business — the ambient
-	// environment, the vendor CLI's tokens and configuration, are what
-	// it needs to run (§5.3) — but the adapter
-	// must not add brigada's own secrets to it. The runner enforces the
-	// line from its side: whatever variables its git credentials ride
-	// (Config.GitEnv) are stripped from the command's environment
-	// before it starts, whether the adapter put them there or they came
-	// from the ambient set.
+	// The environment is the adapter's to build, under one policy: a
+	// headless command runs on what brigada gives the job plus the
+	// user's sign-in. The user's personal configuration — plugins,
+	// hooks, instruction and memory files, settings — must not reach
+	// it, so the adapter points the CLI's configuration-directory
+	// variable at a directory brigada owns (internal/adapter/harnesshome)
+	// or passes the CLI's own switches so that none of it loads (§5.2).
+	// An adapter whose CLI it cannot isolate that way refuses every job
+	// with a *SettingError before any process starts, because an
+	// unisolated job never runs (the dsh adapter, until a verified
+	// mechanism exists). The one exception is claude on macOS: its
+	// Keychain sign-in is keyed to the configuration directory, so a
+	// headless claude job there keeps the user's own directory and still
+	// loads the user's claude settings, plugins, hooks and instructions,
+	// under the same flags as elsewhere. The adapter must not add
+	// brigada's own secrets to the environment. The runner enforces the line from its side:
+	// whatever variables its git credentials ride (Config.GitEnv) are
+	// stripped from the command's environment before it starts, whether
+	// the adapter put them there or they came from the ambient set.
 	Command(job Job, workdir, resumeSessionID string) (*exec.Cmd, error)
 
 	// ParseEvent parses one line of the CLI's JSON event stream. false
@@ -65,6 +77,19 @@ type Adapter interface {
 	ProbeCommand(ctx context.Context) *exec.Cmd
 }
 
+// SettingError is Command's or MergeHarnessEnv's refusal of a setting of
+// the user's that the harness cannot use, or of a harness brigada cannot
+// run as it must: no process is started, and the runner reports the kind
+// ErrSetting. Var names the setting the harness cannot use: the
+// environment variable whose value it is, or harness=<name> when the
+// harness itself is one brigada cannot run as it must. Text is the words
+// for the user: the way back first — correcting the value can take a
+// restart of the reading process — then what is wrong with it. Text never
+// holds the variable's value, which may contain a key.
+type SettingError struct{ Var, Text string }
+
+func (e *SettingError) Error() string { return "unusable setting " + e.Var + ": " + e.Text }
+
 // Job is what an adapter needs to build one headless run (§5.2): the
 // composed prompt and the model to run on. The prompt is the engine's
 // product — a fixed, versioned template plus verbatim data (§1.4) — and
@@ -94,8 +119,8 @@ type Job struct {
 	ReadDirs []string
 	// Permission is the agent's resolved permission= value (§5.2), the
 	// harness's own permission mode, handed over as the grant carried it
-	// and for every job kind: a worker and a reviewer alike, brigada
-	// sets no scope of its own. The adapter passes it to its CLI as that
+	// for a worker and a reviewer alike, brigada setting no scope of its
+	// own; a foreman turn carries none. The adapter passes it to its CLI as that
 	// CLI's permission flag or argument; empty adds nothing.
 	Permission string
 	// ToolGrants are the task's per-task tool grants (§6.1), the Claude
@@ -104,6 +129,9 @@ type Job struct {
 	// appends them to its allowlist; every other scope and harness leaves
 	// them inert.
 	ToolGrants []string
+	// Kind tells the session turns apart: JobForeman for a foreman turn
+	// and the zero JobTask for a task's worker or review.
+	Kind JobKind
 	// StatusLine is a shell command whose one line of output an
 	// interactive session shows in its status bar, re-run every few
 	// seconds (§10): the attach sets it to `brigada status --line`, so
@@ -111,7 +139,24 @@ type Job struct {
 	// foreman. Only AttachCommand reads it, and an adapter whose CLI has
 	// no status bar ignores it; empty adds nothing.
 	StatusLine string
+	// Env holds the machine config's env.<harness>.<VAR> settings of the
+	// job's harness, resolved to "VAR=value" entries, which win over the
+	// terminal's variables (§5.1). AttachCommand reads it, as for StatusLine;
+	// a headless adapter that needs the final environment for a command-line
+	// decision reads it too, and the runner applies it again afterwards.
+	Env []string
 }
+
+// JobKind is what kind of run a Job is: a task's worker or review (the
+// zero value) or a foreman turn.
+type JobKind string
+
+const (
+	// JobTask is a task's worker or review job: the zero value.
+	JobTask JobKind = ""
+	// JobForeman is a foreman turn (§4).
+	JobForeman JobKind = "foreman"
+)
 
 // Interactive is the optional adapter interface for the attach (§4.2
 // item 1): an adapter whose CLI can carry an interactive terminal
@@ -134,6 +179,21 @@ type Interactive interface {
 	AttachCommand(job Job, workdir, resumeSessionID, newSessionID string) (*exec.Cmd, error)
 }
 
+// ChatProof says what proves that an attached chat took place; the engine
+// gives each value its rule, and an empty or unknown one has none.
+type ChatProof string
+
+const (
+	ProofBridge ChatProof = "bridge" // any request with the hold's token
+	ProofQuick  ChatProof = "quick"  // more than whoami, or no quick exit
+	ProofTool   ChatProof = "tool"   // more than whoami
+	ProofNone   ChatProof = "none"   // nothing
+)
+
+// ErrNothingWasSent says that a chat which resumed nothing left no session
+// it sent anything in.
+var ErrNothingWasSent = errors.New("nothing was sent")
+
 // SessionWriteback is the optional adapter interface for a CLI whose
 // interactive resume keeps its own session id — one the client cannot
 // mint for it the way claude's --session-id takes a caller's id: the
@@ -141,14 +201,69 @@ type Interactive interface {
 // id the client minted. resumeSessionID is the id the chat resumed —
 // returned unchanged, for the CLI continues under it — and "" means the
 // chat started fresh, its id discovered from the CLI's own session list
-// in workdir, which is why the caller runs this after the CLI exits. An
+// in workdir, which is why the caller runs this after the CLI exits, with
+// the time the CLI that ran last started; a list with no session that chat
+// sent anything in is ErrNothingWasSent. Any other
 // error is the caller's to warn about and answer with the minted id,
 // which the CLI does not know: its next headless turn then refuses the
 // resume and starts fresh in place (§5.6).
 type SessionWriteback interface {
 	// WritebackSessionID names the session id an ended attach leaves the
-	// key on, bound to ctx for the discovery a fresh chat needs.
-	WritebackSessionID(ctx context.Context, workdir, resumeSessionID string) (string, error)
+	// key on, bound to ctx for the discovery a fresh chat needs. env is the
+	// chat's Job.Env, for the calls the discovery makes to the CLI.
+	WritebackSessionID(ctx context.Context, workdir, resumeSessionID string, started time.Time, env []string) (string, error)
+}
+
+// EffortNoter is the optional adapter interface for a CLI whose attached
+// chat may not keep the job's effort.
+type EffortNoter interface {
+	// EffortNote says so in one line about cmd, as AttachCommand built it
+	// for job and resumeSessionID; "" when there is nothing to say.
+	EffortNote(cmd *exec.Cmd, job Job, resumeSessionID string) string
+}
+
+// CommandNoter is the optional adapter interface for a CLI whose built
+// headless command drops something the job asked for without refusing to
+// run. The runner only appends the note to result.Summary: it never fails
+// the job and never changes the result's statuses or field set.
+type CommandNoter interface {
+	// CommandNote says so in one line about cmd, as Command built it for
+	// job; "" when there is nothing to say. It is read once per command.
+	CommandNote(cmd *exec.Cmd, job Job) string
+}
+
+// SessionChecker is the optional adapter interface for a CLI that opens an
+// empty session under an id it does not know, rather than refuse it.
+type SessionChecker interface {
+	// SessionGone reports whether the CLI clearly answers that it has no
+	// session sessionID, asked with the path, directory and environment of
+	// cmd, the finished command that would resume it. False covers every
+	// other answer and none: the caller resumes as it would without this.
+	SessionGone(ctx context.Context, cmd *exec.Cmd, sessionID string) bool
+}
+
+// ChatProver is the optional adapter interface for a CLI that can name what
+// proves that its attached chat took place.
+type ChatProver interface {
+	// ChatProof names it for cmd, as AttachCommand built it, and the
+	// session it resumed; "" names none.
+	ChatProof(cmd *exec.Cmd, resumeSessionID string) ChatProof
+}
+
+// HarnessEnvMerger is the optional adapter interface for a CLI whose
+// command env carries a value of brigada's own that a variable the
+// harness's configured env (env.<harness>.<VAR>, §5.1) also names must be
+// merged into rather than replaced by — opencode's OPENCODE_CONFIG_CONTENT,
+// which carries both a user's provider config and brigada's permission
+// rules. The runner hands the configured variables to MergeHarnessEnv,
+// with the job Command built the command for, in place of appending them;
+// an adapter without it gets them appended, each over any earlier value.
+// The runner shares one adapter across concurrent jobs, so the merge
+// takes the run's scope from job, never from the adapter.
+type HarnessEnvMerger interface {
+	// MergeHarnessEnv returns env with add's "VAR=value" entries set
+	// over it, for job. A nil env means the process environment.
+	MergeHarnessEnv(job Job, env, add []string) ([]string, error)
 }
 
 // EventKind is the shape of one progress event (§5.6): what the runner
@@ -176,8 +291,8 @@ const (
 	EvWarning EventKind = "warning"
 )
 
-// ErrorKind sorts an error event: a quota limit hit (the account cools
-// and the job moves to another agent), an authentication failure (the
+// ErrorKind sorts an error event: a quota limit hit (the quota scope, or
+// one model line in it, cools and the job moves to another agent), an authentication failure (the
 // agent is broken until a probe passes), a resume that could not happen
 // (the session is gone or forked; §5.6 restarts fresh in place), and
 // everything else.
@@ -209,6 +324,16 @@ const (
 	// fixes its model or the account, so it stays out like an auth break
 	// and no probe clears it.
 	ErrModel ErrorKind = "model"
+	// ErrSetting is a setting of the user's that the harness cannot use
+	// (SettingError), found before the CLI starts. The agent cannot work
+	// until the user corrects it, so it stays out like a rejected model and
+	// only the user's reset clears it. No CLI's stream reports it, and a
+	// harness refused whole stays out like a refused setting.
+	ErrSetting ErrorKind = "setting"
+	// ErrCLITooOld is Claude Code refusing --tools: the CLI is older than
+	// the flag and exited before a model ran. Like ErrSetting, only the
+	// user's reset after updating the CLI clears the broken agent.
+	ErrCLITooOld ErrorKind = "cli_too_old"
 	// ErrEffortRejected is the CLI refusing the reasoning effort the job
 	// asked for on this model — opencode's "Variant unavailable": the
 	// model works, only not at that effort. The runner runs the job again
@@ -265,6 +390,19 @@ func IsInfraText(text string) bool {
 	return false
 }
 
+// resumesInNewDirHarnesses is the set of harnesses whose CLI works in the
+// directory it is started in when it resumes a session that began in
+// another one. A task that continues a dep (§6.1) has a directory of its
+// own, so only these resume the dep's session. A harness joins after a run
+// with the real CLI shows it, not after reading its docs.
+var resumesInNewDirHarnesses = map[string]bool{"claude": true}
+
+// ResumesInNewDir reports whether harness may resume a session in a
+// directory other than the one the session began in.
+func ResumesInNewDir(harness string) bool {
+	return resumesInNewDirHarnesses[harness]
+}
+
 // ResumeCapableHarnesses is the set of harnesses a foreman may run on
 // (design §4.1): the foreman's turns wake headless and resume the
 // project's session, so choosing a foreman refuses a harness whose CLI
@@ -273,10 +411,11 @@ func IsInfraText(text string) bool {
 var ResumeCapableHarnesses = map[string]bool{
 	"claude":   true, // the Claude Code CLI: `claude -p --resume <session>` (§5.2)
 	"codex":    true, // Codex CLI: `codex exec resume <id>`; -c carries the foreman's MCP bridge
-	"opencode": true, // OpenCode CLI: `opencode run -s <id>` resumes headless; the
-	// bridge rides an adapter-written config in a directory OPENCODE_CONFIG_DIR
-	// names, the attach the TUI's own `-s <id>` (its session-id write-back
-	// through SessionWriteback).
+	"opencode": true, // OpenCode CLI: `opencode run --standalone -s <id>`
+	// resumes headless (a 1.x without --standalone); the bridge rides
+	// OPENCODE_CONFIG_CONTENT's mcp key, the attach the TUI's own
+	// `--standalone -s <id>` (its session-id write-back through
+	// SessionWriteback).
 	"qwen-code": true, // Qwen Code CLI: `qwen -p --resume <id>` resumes headless;
 	// the bridge rides --mcp-config with --strict-mcp-config, the attach the
 	// TUI forked onto the client-minted id (--resume --fork-session
@@ -287,9 +426,9 @@ var ResumeCapableHarnesses = map[string]bool{
 	// `brigada mcp` bridge (§12.2), and kimi has no MCP-config flag to
 	// offer it — its adapter refuses such jobs outright. A foreman cannot
 	// run on kimi until its CLI can carry the bridge.
-	// dsh is worker-only too: `dsh --session-id <id>` resumes headless,
-	// but no MCP-config flag is known to carry the bridge, so its adapter
-	// refuses MCP-config jobs.
+	// dsh is absent because its adapter refuses every job until a verified
+	// isolation mechanism exists, and no MCP-config flag is known to carry
+	// the bridge besides.
 }
 
 // CredentialEnv names the environment variable a harness's credential
@@ -331,6 +470,9 @@ type Event struct {
 	// LimitUntil is a limit error's reset time, RFC3339, when the CLI's
 	// text carried one machine-readably; empty when unknown (§4.4).
 	LimitUntil string
+	// LimitModel is the model line named by the limit phrase itself, empty
+	// for a session, weekly or general limit and for a spent balance.
+	LimitModel string
 	// Final marks an error event as the CLI's closing verdict on the run
 	// (codex's turn.failed): it names the failure over any earlier error
 	// event of the same stream.
@@ -344,6 +486,10 @@ type Event struct {
 	// tracks each job's turn through TurnMarker, downgrades it to a
 	// warning until then.
 	Notice bool
+	// RetryNote marks a mid-turn retry note (codex's "Reconnecting...
+	// n/m"): a warning anywhere, kept so a run that dies after it
+	// without naming a failure reports the note.
+	RetryNote bool
 }
 
 // OutputLimit is the spend of a model step cut off at its output limit.
@@ -359,6 +505,31 @@ type OutputLimit struct {
 type TurnMarker interface {
 	// StartsTurn reports whether the stdout line opens the turn.
 	StartsTurn(line []byte) bool
+}
+
+// FailureExplainer is the optional adapter interface for a CLI that
+// prints too little about a failed run and keeps the reason in files of
+// its own. The runner asks it once the CLI has exited, of each error
+// event parsed from that run, before anything judges the error.
+type FailureExplainer interface {
+	// ExplainFailure returns ev, or a better sorted one. A non-nil error
+	// says why the reason could not be read: ev comes back unchanged and
+	// the runner logs the error, so its text quotes nothing from the
+	// CLI's files.
+	ExplainFailure(run FailedRun, ev Event) (Event, error)
+}
+
+// FailedRun is the run a FailureExplainer looks into.
+type FailedRun struct {
+	// WorkDir is the folder the CLI ran in.
+	WorkDir string
+	// ResumeSessionID is the session the CLI was told to resume, empty
+	// on a fresh run.
+	ResumeSessionID string
+	// Started is the wall-clock time just before the CLI started.
+	Started time.Time
+	// Env is the command's final environment.
+	Env []string
 }
 
 // IsProgress reports whether the event is progress in the sense of

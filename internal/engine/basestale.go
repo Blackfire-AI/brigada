@@ -178,15 +178,14 @@ func (e *Engine) parkStaleBaseTx(tx *sql.Tx, project, taskID, dep int64, baseRef
 	} else if end != "" {
 		newBase, how = ref, end
 	}
-	if _, err := tx.Exec(`UPDATE tasks SET state = ?, land_env_cause = '', updated_at = ? WHERE id = ?`,
-		taskNeedsForeman, fmtTime(now), taskID); err != nil {
+	payload := eventPayload{Status: taskNeedsForeman, Branch: newBase,
+		Reason: boundNote(staleBaseReason(dep, baseRef, newBase, how, wants))}
+	if err := e.parkTaskTx(tx, taskID, noLandCause, evTaskBaseStale, payload, now); err != nil {
 		return fmt.Errorf("park task %d on its stale base: %w", taskID, err)
 	}
 	if _, err := tx.Exec(`DELETE FROM land_holds WHERE task_id = ? AND state = 'held'`, taskID); err != nil {
 		return fmt.Errorf("drop the land hold of task %d: %w", taskID, err)
 	}
-	payload := eventPayload{Status: taskNeedsForeman, Branch: newBase,
-		Reason: boundNote(staleBaseReason(dep, baseRef, newBase, how, wants))}
 	if inbox {
 		if err := inboxEventTx(tx, evTaskBaseStale, project, taskID, 0, payload, now); err != nil {
 			return err
@@ -199,8 +198,9 @@ func (e *Engine) parkStaleBaseTx(tx *sql.Tx, project, taskID, dep int64, baseRef
 
 // refuseStaleLandTx refuses a queued land job about to be leased whose
 // task stacks on a superseded round of its dependency (issue #124,
-// issue #205): the job is cancelled and the task parks through
-// parkStaleBaseTx, exactly as queueLandJobTx refuses such a landing.
+// issue #205) or has no commit message: the job is cancelled and the
+// task parks, exactly as queueLandJobTx refuses such a landing
+// (landRefusalTx).
 // The land rule checks only when it queues; a land_ready re-check or
 // not-ready retry is queued straight from the completion, and the sweep
 // leaves a dependent with a queued land job to this refusal, so the
@@ -220,14 +220,14 @@ func (e *Engine) refuseStaleLandTx(tx *sql.Tx, j *jobRow, now time.Time) (bool, 
 	if have > 0 {
 		return false, nil
 	}
-	dep, baseRef, depBranch, stale, err := staleBaseTx(tx, j.TaskID)
-	if err != nil || !stale {
+	park, why, err := e.landRefusalTx(tx, j.ProjectID, j.TaskID, now)
+	if err != nil || park == nil {
 		return false, err
 	}
-	if _, err := e.cancelTx(tx, j, "the base is stale", now); err != nil {
+	if _, err := e.cancelTx(tx, j, why, now); err != nil {
 		return false, err
 	}
-	if err := e.parkStaleBaseTx(tx, j.ProjectID, j.TaskID, dep, baseRef, depBranch, "the landing is refused", true, now); err != nil {
+	if err := park(); err != nil {
 		return false, err
 	}
 	// A batch the refusal cancelled releases its members, and those still

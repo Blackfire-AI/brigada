@@ -4,8 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
 const reviewRepo = "https://example.invalid/brigada.git"
@@ -34,8 +40,8 @@ func (e *env) reviewBranch(branch string) (ReviewBranchResult, error) {
 // a branch excludes the family of the agent of the branch's last work
 // job; a same-family reviewer never sees the job, another family's gets
 // a task-less grant that reads the branch against the project's default
-// branch, and its substantive approve lands on the outcome record and in
-// the history with the branch.
+// branch (its land target, none being set), and its substantive approve
+// lands on the outcome record and in the history with the branch.
 func TestReviewBranchTakesTheAuthorFamilyFromTheLastWorkJob(t *testing.T) {
 	e := newEnv(t)
 	author := e.agented("author", "anthropic", "implement")
@@ -47,8 +53,8 @@ func TestReviewBranchTakesTheAuthorFamilyFromTheLastWorkJob(t *testing.T) {
 	if err != nil {
 		t.Fatalf("review the branch: %v", err)
 	}
-	if res.Answer != AnsCreated || res.JobID == 0 || res.Family != "anthropic" || res.Source != reviewSourceJob {
-		t.Fatalf("result = %+v, want a created job excluding anthropic from the job record", res)
+	if res.Answer != AnsCreated || res.JobID == 0 || res.Family != "anthropic" || res.Source != reviewSourceJob || res.BaseRef != "main" {
+		t.Fatalf("result = %+v, want a created job excluding anthropic from the job record, based on main", res)
 	}
 	if got := e.str("SELECT exclude_family FROM jobs WHERE id = ?", res.JobID); got != "anthropic" {
 		t.Errorf("exclude_family = %q, want anthropic", got)
@@ -273,4 +279,173 @@ func TestReviewBranchWithoutRoleRows(t *testing.T) {
 	if meta.Instructions != instructionsDigest("") || meta.Reviewer != instructionsDigest("") {
 		t.Errorf("prompt metadata = %+v, want the digests of the empty texts", meta)
 	}
+}
+
+// TestReviewBranchUsesOneBaseEverywhere: a standalone review uses one
+// base wherever a base is used — the trailer read, the prompt, the
+// answer and the grant — and it is the project's land target when one
+// is set, its default branch when none is; a repeat that coalesces
+// behind the live review answers with the same base, and a trailer read
+// that fails is warned of with the base it read beyond.
+func TestReviewBranchUsesOneBaseEverywhere(t *testing.T) {
+	for _, tc := range []struct{ name, target, want string }{
+		{"unset", "", "main"},
+		{"set", "brigada/landed", "brigada/landed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked []string
+			var warns []string
+			unreadable := false
+			e := newEnvCfg(t, func(c *Config) {
+				c.BranchTrailers = func(_ context.Context, _, base, _ string) (string, error) {
+					asked = append(asked, base)
+					if unreadable {
+						return "", errors.New("no such ref on the remote")
+					}
+					return "Claude <noreply@anthropic.com>\n", nil
+				}
+				c.Warnf = func(format string, args ...any) { warns = append(warns, fmt.Sprintf(format, args...)) }
+			})
+			if tc.target != "" {
+				e.set(map[string]string{SettingLandTarget: tc.target})
+			}
+			e.agented("same", "claude", "review")
+			other := e.agented("other", "openai", "review")
+
+			res, err := e.reviewBranch("feature/x")
+			if err != nil {
+				t.Fatalf("review the branch: %v", err)
+			}
+			again, err := e.reviewBranch("feature/x")
+			if err != nil {
+				t.Fatalf("review again: %v", err)
+			}
+			if again.Answer != AnsPending || again.JobID != res.JobID || again.BaseRef != tc.want {
+				t.Errorf("repeat = %+v, want pending on job %d with base %q", again, res.JobID, tc.want)
+			}
+			if res.Answer != AnsCreated || res.BaseRef != tc.want || res.Family != "claude" || res.Source != reviewSourceTrailer {
+				t.Errorf("result = %+v, want the trailer's family and base %q", res, tc.want)
+			}
+			// Both asks read the trailers of the branch beyond the base.
+			if len(asked) != 2 {
+				t.Fatalf("trailers read %d times, want one per ask", len(asked))
+			}
+			for _, base := range asked {
+				if base != tc.want {
+					t.Errorf("trailers read beyond %q, want %q", base, tc.want)
+				}
+			}
+			p := e.jobPrompt(res.JobID)
+			if !strings.Contains(p, "git diff "+tc.want+"...feature/x") {
+				t.Errorf("prompt does not diff %s...feature/x: %q", tc.want, p)
+			}
+			if tc.want != "main" && strings.Contains(p, "git diff main...feature/x") {
+				t.Errorf("prompt diffs the branch against the default branch: %q", p)
+			}
+			g := e.leaseAny(other)
+			if g == nil || g.JobID != res.JobID {
+				t.Fatalf("the other family did not lease the review: %+v", g)
+			}
+			if g.BaseRef != tc.want || g.DefaultBranch != "main" || g.ReviewBranch != "feature/x" {
+				t.Errorf("grant base/default/branch = %q/%q/%q, want %s/main/feature/x", g.BaseRef, g.DefaultBranch, g.ReviewBranch, tc.want)
+			}
+
+			// A read that fails warns with the base it was reading
+			// beyond, and the review goes on without a trailer family.
+			unreadable = true
+			if _, err := e.reviewBranch("feature/y"); err != nil {
+				t.Fatalf("review a branch whose trailers cannot be read: %v", err)
+			}
+			if len(warns) != 1 || warns[0] != "read the Co-Authored-By trailers of feature/y beyond "+tc.want+": no such ref on the remote" {
+				t.Errorf("warnings = %q, want the failed read named with the base %s", warns, tc.want)
+			}
+		})
+	}
+}
+
+// TestReviewBranchTrailersStartAtTheLandTarget: with the real
+// gitBranchTrailers on a throwaway repository, a land target ahead of
+// the default branch holds a commit that carries another family's
+// trailer, and the reviewed branch is cut from that target. The author's
+// family comes from the branch's own commits alone: only the trailer
+// beyond the target is read. With no land target the default branch is
+// the base, and the landed commit's trailer is read with it.
+func TestReviewBranchTrailersStartAtTheLandTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, base, family string
+	}{
+		{"unset", "", "main", "openai"},
+		{"set", "brigada/landed", "brigada/landed", "claude"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote := testsupport.NewGitRemote(t)
+			// The landed commit's trailer names the longer openai name, so
+			// a read from the default branch — which holds it too — takes
+			// that family over the branch's own claude one.
+			pushCut(t, remote, "brigada/landed", "origin/main", "landed.txt", "landed by another author",
+				"Co-Authored-By: openai-codex-5 <noreply@openai.com>")
+			pushCut(t, remote, "feature/x", "origin/brigada/landed", "x.txt", "the branch's own work",
+				"Co-Authored-By: claude-1 <noreply@anthropic.com>")
+
+			e := newEnv(t)
+			if tc.target != "" {
+				e.set(map[string]string{SettingLandTarget: tc.target})
+			}
+			e.exec("UPDATE projects SET transport_url = ? WHERE id = ?", "file://"+remote, e.project)
+			claudeReviewer := e.agented("claude", "claude", "review")
+			openaiReviewer, err := e.eng.Register(e.ctx, "openai", 0, []AgentAdvert{{
+				Adapter: "fake", Harness: "codex", Model: "openai-codex-5",
+				Family: "openai", Account: "openai", Classes: []string{"review"},
+			}})
+			if err != nil {
+				t.Fatalf("register the openai reviewer: %v", err)
+			}
+
+			res, err := e.reviewBranch("feature/x")
+			if err != nil {
+				t.Fatalf("review the branch: %v", err)
+			}
+			if res.Answer != AnsCreated || res.Family != tc.family || res.Source != reviewSourceTrailer || res.BaseRef != tc.base {
+				t.Errorf("result = %+v, want family %s from the trailers beyond %s", res, tc.family, tc.base)
+			}
+			// The family the trailers named is the author's: the review
+			// goes to the other family's agent and never to its own.
+			authorSide, reviewerSide := claudeReviewer, openaiReviewer
+			if tc.family == "openai" {
+				authorSide, reviewerSide = openaiReviewer, claudeReviewer
+			}
+			if g := e.leaseAny(authorSide); g != nil {
+				t.Errorf("the author's own family leased the review: %+v", g)
+			}
+			g := e.leaseAny(reviewerSide)
+			if g == nil || g.JobID != res.JobID || g.BaseRef != tc.base || g.DefaultBranch != "main" {
+				t.Fatalf("the other family's grant = %+v, want job %d with base %s and default main", g, res.JobID, tc.base)
+			}
+		})
+	}
+}
+
+// pushCut adds one commit — the file, the subject and the trailer given
+// — on a new branch of the remote, cut from start, and pushes it.
+func pushCut(t *testing.T, remote, branch, start, file, subject, trailer string) {
+	t.Helper()
+	work := t.TempDir()
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "user.name=test", "-c", "user.email=test@brigada.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return string(out)
+	}
+	git("", "clone", "-q", "--no-tags", remote, work)
+	git(work, "checkout", "-q", "-b", branch, start)
+	if err := os.WriteFile(filepath.Join(work, file), []byte(file+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(work, "add", file)
+	git(work, "commit", "-q", "-m", subject, "-m", trailer)
+	git(work, "push", "-q", "origin", branch)
 }

@@ -38,14 +38,16 @@ type syncRecordJSON struct {
 	Pushed        string   `json:"pushed,omitempty"`
 	PushCmd       string   `json:"push_cmd,omitempty"`
 	ConflictFiles []string `json:"conflict_files,omitempty"`
+	WaitingHead   string   `json:"waiting_head,omitempty"`
 }
 
 // The sync's outcomes (§7.1), the engine's own words.
 const (
-	syncOutcomeCurrent     = "current"
-	syncOutcomeMerged      = "merged"
-	syncOutcomeConflict    = "conflict"
-	syncOutcomeBehindStack = "behind stack"
+	syncOutcomeCurrent       = "current"
+	syncOutcomeMerged        = "merged"
+	syncOutcomeFastForwarded = "fast_forwarded"
+	syncOutcomeConflict      = "conflict"
+	syncOutcomeBehindStack   = "behind stack"
 )
 
 // isSyncJob reports whether the grant is a sync job (§7.1): no worker
@@ -126,7 +128,7 @@ func (r *jobRun) runSyncAttempt(ctx context.Context) {
 		r.cfg.Log.WarnContext(ctx, "the sync push was rejected; retrying from a fresh fetch",
 			"job_id", grant.JobID, "attempt", attempt, "err", out.pushErr)
 		select {
-		case <-time.After(landRetryPause(attempt)):
+		case <-time.After(r.cfg.retryPause()(attempt)):
 		case <-ctx.Done():
 			r.gone(ctx, "waiting to retry the sync push")
 			r.finishWithError(ctx, "the run was no longer ours while the sync waited to retry its push")
@@ -146,6 +148,7 @@ type syncOutcome struct {
 	pushed       string
 	pushCmd      string
 	conflict     []string
+	waitingHead  string
 	pushRejected bool
 	pushErr      string
 }
@@ -160,6 +163,7 @@ func (o *syncOutcome) record() syncRecordJSON {
 		Pushed:        o.pushed,
 		PushCmd:       o.pushCmd,
 		ConflictFiles: o.conflict,
+		WaitingHead:   o.waitingHead,
 	}
 }
 
@@ -216,9 +220,29 @@ func (r *jobRun) syncAttempt(ctx context.Context, dir string) (*syncOutcome, err
 			return nil, fmt.Errorf("compare the waiting stack with %s: %v", target, err)
 		}
 		if !held {
+			head, err := r.landText(ctx, dir, "rev-parse", wait)
+			if err != nil {
+				return nil, fmt.Errorf("read the waiting stack's head: %v", err)
+			}
+			o.waitingHead = strings.TrimSpace(head)
 			o.outcome = syncOutcomeBehindStack
 			return o, nil
 		}
+	}
+	// A target whose head the default branch already holds, the state a
+	// release leaves, fast-forwards: the default head itself is taken, no
+	// merge commit, and the push gate applies as to a merge (§7.1).
+	ff, err := r.landIsAncestor(ctx, dir, "refs/heads/"+target, "refs/heads/"+defaultBranch)
+	if err != nil {
+		return nil, fmt.Errorf("compare %s with %s: %v", target, defaultBranch, err)
+	}
+	if ff {
+		if out, err := r.landGit(ctx, dir, "checkout", "--quiet", "--force", "--detach", "refs/heads/"+defaultBranch); err != nil {
+			return nil, fmt.Errorf("check out %s: %v", defaultBranch, trimCmdError(out, err))
+		}
+		o.mergeCommit = o.defaultHead
+		o.outcome = syncOutcomeFastForwarded
+		return r.syncGate(ctx, dir, o)
 	}
 	// Merge the default branch into the target — a true merge commit,
 	// never a squash or rebase (§7.1) — onto whatever head the target is at.
@@ -242,6 +266,14 @@ func (r *jobRun) syncAttempt(ctx context.Context, dir string) (*syncOutcome, err
 	}
 	o.mergeCommit = strings.TrimSpace(merge)
 	o.outcome = syncOutcomeMerged
+	return r.syncGate(ctx, dir, o)
+}
+
+// syncGate brings the clone's HEAD, the merge or the default head, to the
+// remote by the push gate (§7.1), never with force.
+func (r *jobRun) syncGate(ctx context.Context, dir string, o *syncOutcome) (*syncOutcome, error) {
+	grant := r.grant
+	target := grant.LandTarget
 	switch grant.GatePush {
 	case engine.GateAsk:
 		if err := r.landPushWaiting(ctx, dir, target); err != nil {

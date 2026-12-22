@@ -1,10 +1,13 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/Blackfire-AI/brigada/internal/engine"
 )
 
 // The round trip: the client role chooses the foreman's harness and
@@ -49,7 +52,15 @@ func TestProjectForemanRoundTrip(t *testing.T) {
 		t.Fatalf("a switch with no queued turn answered %s, want no moved_turns key", data)
 	}
 
-	turn, err := e.eng.SubmitForemanTurn(e.ctx, set.ProjectID, nil)
+	turn, err := e.eng.Submit(e.ctx, engine.SubmitParams{
+		Key:       fmt.Sprintf("foreman:%d", set.ProjectID),
+		ProjectID: set.ProjectID,
+		Kind:      engine.KindForeman,
+		Mode:      engine.ModeSession,
+		Prompt:    "wake up: events are waiting",
+		Harness:   "claude",
+		Model:     "sonnet",
+	})
 	if err != nil {
 		t.Fatalf("queue a foreman turn: %v", err)
 	}

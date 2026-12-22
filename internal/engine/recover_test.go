@@ -232,6 +232,52 @@ func TestRecoverCarriesIssueLines(t *testing.T) {
 	}
 }
 
+// TestRecoverCarriesCommitLines: a recovered task keeps its commit_lines,
+// a task with none keeps '[]', the mirror reads them back out, and a file
+// whose lines break the rules is refused as plan creation refuses it.
+func TestRecoverCarriesCommitLines(t *testing.T) {
+	t.Parallel()
+	r := newRecoverEnv(t)
+	stored := time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC)
+	lines := []string{"Refs org/private#6", "second"}
+	r.pushFile(planfile.Plan{
+		ID: 80, Title: "lines", State: "active",
+		Created: stored.Add(time.Hour), Updated: stored.Add(2 * time.Hour),
+		Tasks: []planfile.Task{
+			{ID: 801, Name: "a", Title: "a", Class: "implement", State: "ready", CommitLines: lines},
+			{ID: 802, Name: "b", Title: "b", Class: "implement", State: "ready"},
+		},
+	})
+	r.recoverPlans()
+	if got := r.str("SELECT commit_lines FROM tasks WHERE id = 801"); got != `["Refs org/private#6","second"]` {
+		t.Errorf("recovered commit_lines = %q", got)
+	}
+	if got := r.str("SELECT commit_lines FROM tasks WHERE id = 802"); got != "[]" {
+		t.Errorf("a task with none recovered %q, want []", got)
+	}
+	snap := r.planSnapshot(80)
+	if got := taskByName(t, snap, "a").CommitLines; !slices.Equal(got, lines) {
+		t.Errorf("mirrored commit_lines = %q, want %q", got, lines)
+	}
+	if got := taskByName(t, snap, "b").CommitLines; len(got) != 0 {
+		t.Errorf("mirrored commit_lines of a plain task = %q", got)
+	}
+
+	r.pushFile(planfile.Plan{
+		ID: 81, Title: "bad lines", State: "active",
+		Created: stored.Add(time.Hour), Updated: stored.Add(2 * time.Hour),
+		Tasks: []planfile.Task{{ID: 811, Name: "x", Title: "x", Class: "implement", State: "ready", CommitLines: []string{""}}},
+	})
+	for _, p := range r.recoverPlans() {
+		if p.PlanID == 81 && p.Action == PlanRebuilt {
+			t.Errorf("a plan with an empty commit line was rebuilt: %+v", p)
+		}
+	}
+	if got := r.int("SELECT COUNT(*) FROM tasks WHERE id = 811"); got != 0 {
+		t.Errorf("the refused plan's task was written")
+	}
+}
+
 // TestRecoverCarriesToolGrants: a recovered task keeps its grants — a
 // legacy prefix pattern a file written before issue #277 holds loads and
 // is recorded as its narrow form — and one with none keeps the empty
@@ -496,4 +542,85 @@ func taskByID(t *testing.T, p planfile.Plan, id int64) planfile.Task {
 	}
 	t.Fatalf("plan %d has no task %d", p.ID, id)
 	return planfile.Task{}
+}
+
+// TestRecoverPlanApprovedShapeBaseline (§6.3): recovery keeps a stored
+// approved-shape baseline verbatim, gives a plan restored active without
+// one the kept shape of its restored tasks, and leaves a plan restored in
+// any other state without one until it is activated. The kept shape's
+// three estimate highs are in the baseline when a cohort of five stands
+// behind each kept class, and left out when none does.
+func TestRecoverPlanApprovedShapeBaseline(t *testing.T) {
+	created := time.Date(2026, 10, 12, 13, 0, 0, 0, time.UTC) // past seedTS, so each file is newer
+	updated := created.Add(time.Hour)
+	file := func(id int64, state string, tasks ...planfile.Task) planfile.Plan {
+		return planfile.Plan{ID: id, Title: "a plan", State: state, Created: created, Updated: updated, Tasks: tasks}
+	}
+	task := func(id int64, class, state string) planfile.Task {
+		return planfile.Task{ID: id, Title: "t", Class: class, State: state}
+	}
+	recovered := func(r *recoverEnv, action string) {
+		r.t.Helper()
+		res := r.recoverPlans()
+		if len(res) != 1 || res[0].Action != action {
+			r.t.Fatalf("results = %+v, want one %s", res, action)
+		}
+	}
+
+	t.Run("a stored baseline is kept verbatim", func(t *testing.T) {
+		r := newRecoverEnv(t)
+		const stored = `{"tasks": 9, "verification_runs": 4, "est_tokens_high": 1200}`
+		r.exec("UPDATE plans SET approved_shape_json = ? WHERE id = ?", stored, r.plan)
+		r.pushFile(file(r.plan, "active", task(r.task, "implement", "done"), task(901, "review", "pending")))
+		recovered(r, PlanUpdated)
+		r.wantBaseline(r.plan, "after recovery", stored)
+	})
+
+	t.Run("an updated active plan without one", func(t *testing.T) {
+		r := newRecoverEnv(t)
+		r.pushFile(file(r.plan, "active", task(r.task, "implement", "done"), task(901, "review", "pending")))
+		recovered(r, PlanUpdated)
+		r.wantBaseline(r.plan, "after recovery", `{"tasks":2,"verification_runs":1}`)
+	})
+
+	t.Run("an updated active plan with history behind it", func(t *testing.T) {
+		// A cohort of five stands behind each of the plan's classes, so
+		// the kept shape's three highs are known and join the baseline:
+		// 500 tokens, 300 wall seconds and 1.25 dollars per task's p85.
+		r := newRecoverEnv(t)
+		f := newCohortFixture(r.env)
+		f.cohort(classImplement, "standard", 5, theLadder)
+		f.cohort(classReview, "standard", 5, theLadder)
+		r.pushFile(file(r.plan, "active", task(r.task, "implement", "done"), task(901, "review", "pending")))
+		recovered(r, PlanUpdated)
+		r.wantBaseline(r.plan, "after recovery", `{"tasks":2,"verification_runs":1,"est_tokens_high":1000,"est_usd_high":2.5,"est_wall_seconds_high":600}`)
+	})
+
+	t.Run("a rebuilt active plan", func(t *testing.T) {
+		r := newRecoverEnv(t)
+		barrier := task(604, "implement", "pending")
+		barrier.WaitLanded = true
+		r.pushFile(file(60, "active", task(601, "implement", "done"), task(602, "review", "cancelled"),
+			task(603, "implement", "retired"), barrier))
+		recovered(r, PlanRebuilt)
+		r.wantBaseline(60, "after recovery", `{"tasks":3,"verification_runs":1}`)
+	})
+
+	t.Run("a plan awaiting approval", func(t *testing.T) {
+		r := newRecoverEnv(t)
+		r.pushFile(file(61, planAwaitingApproval, task(611, "implement", "pending"), task(612, "implement", "pending")))
+		recovered(r, PlanRebuilt)
+		r.wantBaseline(61, "after recovery", "")
+		if _, err := r.eng.ApprovePlan(r.ctx, 0, 61); err != nil {
+			t.Fatalf("approve: %v", err)
+		}
+		r.wantBaseline(61, "after the approval", `{"tasks":2,"verification_runs":0}`)
+	})
+
+	t.Run("a finished plan", func(t *testing.T) {
+		r := newRecoverEnv(t)
+		r.pushFile(file(62, planDone, task(621, "implement", "done")))
+		recovered(r, PlanRebuilt)
+		r.wantBaseline(62, "after recovery", "")
+	})
 }

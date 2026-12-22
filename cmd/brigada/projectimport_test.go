@@ -186,7 +186,7 @@ func TestProjectImportGates(t *testing.T) {
 		return runWithStdin(t, ctx, state, stdin, args)
 	}
 
-	write(projectFile("gate_plan: ask\ngate_push: never\napproval_tiers: [heavy]\napproval_restarted: true\napproval_retro: true\nland_target: brigada/landed\nafter_land: make announce\nland_ready: .brigada/land-ready.sh\nretro_min_tasks: 6\n"))
+	write(projectFile("gate_plan: ask\ngate_push: never\napproval_tiers: [heavy]\napproval_restarted: true\napproval_retro: true\nland_target: brigada/landed\nafter_land: make announce\nland_ready: .brigada/land-ready.sh\nretro_min_tasks: 6\nrequester_approval_rules: [classes, retro]\n"))
 	code, stdout, stderr := do("", "project", "import")
 	if code != 0 || !strings.Contains(stdout, "imported .brigada/project.yaml") ||
 		!strings.Contains(stdout, "gate_plan: default -> ask") {
@@ -199,6 +199,7 @@ func TestProjectImportGates(t *testing.T) {
 	for _, want := range []string{
 		"gate_plan=ask (imported ", "gate_push=never (imported ",
 		"approval_tiers=heavy (imported ", "approval_restarted=true (imported ", "approval_retro=true (imported ",
+		"requester_approval_rules=classes+retro (imported ",
 		"land_target=brigada/landed (imported ", "after_land=make announce (imported ",
 		"land_ready=.brigada/land-ready.sh (imported ",
 		"retro_min_tasks=6 (imported ",
@@ -303,5 +304,37 @@ func TestProjectImportDefaultSkillsDir(t *testing.T) {
 	_, stdout, _ = do("", "project", "show")
 	if !strings.Contains(stdout, "skill other: an own skill, sha256 ") || strings.Contains(stdout, "skill bugfix: fix a bug") {
 		t.Fatalf("show = %q, want only the named directory's skill", stdout)
+	}
+}
+
+// TestProjectImportRequireIssue: an import carries require_issue
+// (§6.1), shows it as imported, and warns when it leaves the setting on
+// with no tracker to read; a file that names a tracker earns nothing.
+func TestProjectImportRequireIssue(t *testing.T) {
+	ctx, state := startSettingsEngine(t)
+	write := importRepo(t)
+	do := func(args ...string) (int, string, string) {
+		return runWithStdin(t, ctx, state, "", args)
+	}
+	const warning = "warning: every new implement task will be refused until a tracker is set"
+	write(projectFile("require_issue: true\n"))
+	code, stdout, stderr := do("project", "import")
+	if code != 0 || !strings.Contains(stdout, "require_issue: default -> true") || !strings.Contains(stderr, warning) {
+		t.Fatalf("import on, no tracker = %d %q (stderr %q)", code, stdout, stderr)
+	}
+	if code, stdout, _ = do("project", "show"); code != 0 || !strings.Contains(stdout, "require_issue=true (imported ") {
+		t.Fatalf("show = %d %q", code, stdout)
+	}
+	write(projectFile("require_issue: true\ntracker: gitea\ntracker_url: https://forge.example.invalid\n"))
+	if code, stdout, stderr = do("project", "import"); code != 0 || strings.Contains(stderr, warning) {
+		t.Fatalf("import with a tracker = %d %q (stderr %q)", code, stdout, stderr)
+	}
+	write(projectFile("require_issue: true\ntracker: none\n"))
+	if code, stdout, stderr = do("project", "import"); code != 0 || !strings.Contains(stderr, warning) {
+		t.Fatalf("import tracker none = %d %q (stderr %q)", code, stdout, stderr)
+	}
+	write(projectFile("require_issue: maybe\n"))
+	if code, _, stderr = do("project", "import"); code != 1 || !strings.Contains(stderr, "require_issue takes true or false") {
+		t.Fatalf("import maybe = %d %q", code, stderr)
 	}
 }

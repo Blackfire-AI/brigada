@@ -28,6 +28,7 @@ import (
 // whose reads name one project. Tests stub it.
 type topClient interface {
 	Status(ctx context.Context) (api.Status, error)
+	StatusWithAgents(ctx context.Context) (api.Status, error)
 	Capacity(ctx context.Context, projectID int64) (engine.CapacitySnapshot, error)
 	Projects(ctx context.Context) ([]engine.ProjectInfo, error)
 	History(ctx context.Context, q api.HistoryQuery) (history.Page, error)
@@ -216,9 +217,10 @@ func (m topModel) togglePause(now time.Time) topModel {
 // topFetch gathers one tick's model: the scope, the status, the capacity
 // snapshot and the newest history page, of the project the repo names, or
 // of the whole engine when the repo is empty. A project's status lists no
-// broken agent, since agents belong to no project, so a repo adds one
-// unscoped Status call and takes only that answer's agent entries, after
-// the project's own. A part that fails leaves its zero value and notes
+// broken agent, since agents belong to no project, so with a repo the one
+// status call asks for them too (StatusWithAgents) and they follow the
+// project's own entries: a tick makes one status call, never a second,
+// unscoped one only for the agents. A part that fails leaves its zero value and notes
 // the error; the first error comes back too, so the snapshot path can
 // fail while the loop shows the line and retries.
 func topFetch(ctx context.Context, client topClient, repo string) (topModel, error) {
@@ -243,17 +245,17 @@ func topFetch(ctx context.Context, client topClient, repo string) (topModel, err
 		model.scope = fmt.Sprintf("%d projects", len(projects))
 		model.tagPlans = len(projects) > 1
 	}
-	if st, err := reader.Status(ctx); err != nil {
+	read := reader.Status
+	if repo != "" {
+		read = reader.StatusWithAgents
+	}
+	if st, err := read(ctx); err != nil {
 		model.err = err
 	} else {
 		model.status = st
 		model.statusOK = true
 		if repo != "" {
-			if all, err := client.Status(ctx); err != nil {
-				model.err = err
-			} else {
-				model.status.NeedsYou = topWithAgents(st.NeedsYou, all.NeedsYou)
-			}
+			model.status.NeedsYou = topWithAgents(st.NeedsYou, st.NeedsYou)
 		}
 	}
 	if snap, err := reader.Capacity(ctx, projectID); err == nil {
@@ -280,11 +282,18 @@ func topRepoName(url string) string {
 	return name[strings.LastIndexAny(name, "/:")+1:]
 }
 
-// topWithAgents is a project's needs-you entries followed by the agent
-// entries of the unscoped queue, in the order they came.
-func topWithAgents(scoped, unscoped []engine.NeedsYouItem) []engine.NeedsYouItem {
-	merged := append([]engine.NeedsYouItem{}, scoped...)
-	for _, n := range unscoped {
+// topWithAgents is a project's needs-you entries, less any agent entry,
+// followed by the agent entries of agents, in the order they came: the
+// project's queue first and the broken agents after it, however the
+// answer carrying both ordered them.
+func topWithAgents(scoped, agents []engine.NeedsYouItem) []engine.NeedsYouItem {
+	merged := []engine.NeedsYouItem{}
+	for _, n := range scoped {
+		if n.Kind != "agent" {
+			merged = append(merged, n)
+		}
+	}
+	for _, n := range agents {
 		if n.Kind == "agent" {
 			merged = append(merged, n)
 		}
@@ -778,6 +787,9 @@ func topPauseBands(model topModel, now time.Time, style term.Style, width int) [
 		parts := []string{api.PauseScope(p), "since " + api.LocalClock(p.StartedAt, now)}
 		if p.Origin == engine.PauseOriginDrain {
 			parts = append(parts, "drain")
+			if p.Abandoned {
+				parts = append(parts, "abandoned")
+			}
 		}
 		if len(p.Draining) == 0 {
 			parts = append(parts, "drained")
@@ -1393,11 +1405,12 @@ func topLandReadyWords(ready string, now time.Time) string {
 }
 
 // topHeldRow is one held job, a column row with a Warn `?` and
-// `held: ...` in the kind column: the task it is for, or `job #N` in the
-// title column when it has none. title is the task's title, "" when unknown.
+// `held: ...` in the kind column: the task it is for, or `job #N` in
+// the title column when it has none. title is the task's title, "" when
+// unknown.
 func topHeldRow(h engine.HeldJob, title string, style term.Style) *topJobRow {
 	if h.TaskID == 0 {
-		title = fmt.Sprintf("job #%d", h.ID)
+		title = topJobTitle(h.ID)
 	}
 	return topWaitRow(style.Question(), topJobID(h.TaskID), title, "held: "+api.HeldWait(h), style.Warn)
 }
@@ -1566,6 +1579,11 @@ func topNeedsYouTail(n engine.NeedsYouItem, st api.Status, sole bool, style term
 		if n.State == "broken" && n.Title != "" {
 			return arrow + "brigada agent reset " + n.Title
 		}
+	case "release":
+		// A failed after_release is an entry of its own, with no command.
+		if n.State == "held" {
+			return fmt.Sprintf("%sbrigada release approve %d", arrow, n.ID)
+		}
 	case "task":
 		switch {
 		case n.State == "done" && strings.HasPrefix(n.Reason, "held by rule"):
@@ -1585,7 +1603,8 @@ func topNeedsYouTail(n engine.NeedsYouItem, st api.Status, sole bool, style term
 }
 
 // topNeedsYouShown chooses the three entries a longer queue shows: the
-// agent entries first, in queue order, the others filling the slots left.
+// agent entries and the engine's own entry first, in queue order, the
+// others filling the slots left. Both stop the whole engine.
 // The chosen entries keep their queue order.
 func topNeedsYouShown(queue []engine.NeedsYouItem) []engine.NeedsYouItem {
 	const limit = 3
@@ -1594,7 +1613,7 @@ func topNeedsYouShown(queue []engine.NeedsYouItem) []engine.NeedsYouItem {
 	}
 	agents := 0
 	for _, n := range queue {
-		if n.Kind == "agent" {
+		if topNeedsYouFirst(n) {
 			agents++
 		}
 	}
@@ -1603,7 +1622,7 @@ func topNeedsYouShown(queue []engine.NeedsYouItem) []engine.NeedsYouItem {
 	for _, n := range queue {
 		switch {
 		case len(shown) == limit:
-		case n.Kind == "agent":
+		case topNeedsYouFirst(n):
 			shown = append(shown, n)
 		case others > 0:
 			shown = append(shown, n)
@@ -1613,15 +1632,26 @@ func topNeedsYouShown(queue []engine.NeedsYouItem) []engine.NeedsYouItem {
 	return shown
 }
 
+// topNeedsYouFirst says whether a long queue shows the entry before the
+// others: a broken agent or an abandoned drain stops all work.
+func topNeedsYouFirst(n engine.NeedsYouItem) bool {
+	return n.Kind == "agent" || n.Kind == "engine"
+}
+
 // topNeedsYouLine is one needs-you entry as its compact line: the
 // entry's own fields decide the subject — a task or plan its id, an
 // agent its harness/model name (the name `brigada agent reset` takes),
 // a foreman or project entry its Title — then the reason, or the state
-// when the entry carries none.
+// when the entry carries none. A held release's reason names it, and is
+// cut before its commands: the tail shows the one.
 func topNeedsYouLine(n engine.NeedsYouItem) string {
+	if n.Kind == "release" {
+		line, _, _ := strings.Cut(n.Reason, "; release:")
+		return "! " + line
+	}
 	subject := fmt.Sprintf("#%d", n.ID)
 	switch n.Kind {
-	case "agent", "foreman", "project":
+	case "agent", "foreman", "project", "engine":
 		subject = n.Title
 	}
 	reason := n.Reason

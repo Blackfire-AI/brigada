@@ -48,7 +48,7 @@ func (h *foremanHolds) facts(tx *sql.Tx, project int64, now time.Time) (foremanF
 		}
 	}
 	var held int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM attach_holds WHERE project_id = ? AND state = 'live' AND expires_at > ?`,
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM attach_holds WHERE project_id = ? AND role_id IS NULL AND state = 'live' AND expires_at > ?`,
 		project, fmtTime(now)).Scan(&held); err != nil {
 		return f, fmt.Errorf("read the attach holds of project %d: %w", project, err)
 	}
@@ -64,7 +64,9 @@ func (h *foremanHolds) facts(tx *sql.Tx, project int64, now time.Time) (foremanF
 
 // task reports whether the foreman holds a task parked at needs_foreman
 // with no land-environment cause, whose latest parking event is event
-// (§10). It holds the task when the event has an inbox row, the foreman
+// (§10). A task whose link (§6.1) stands while the awaited task has not
+// ended is held whatever the turn or limit state. Else it holds the task
+// when the event has an inbox row, the foreman
 // is not limited, and either a live attach hold sits on the project —
 // whatever the row's state, since the chat's events tool consumes rows —
 // or the row is pending or delivered and a foreman turn is live. Every
@@ -72,7 +74,16 @@ func (h *foremanHolds) facts(tx *sql.Tx, project int64, now time.Time) (foremanF
 // plain stale-base park), a consumed row (a done turn left the task
 // parked), and the endings that leave no live turn — no harness, a spent
 // budget, a stalled wake, a spent outage, a cancelled turn.
-func (h *foremanHolds) task(tx *sql.Tx, project, event int64, now time.Time) (bool, error) {
+func (h *foremanHolds) task(tx *sql.Tx, project, task, event int64, now time.Time) (bool, error) {
+	if task != 0 {
+		awaited, err := waitingTx(tx, task)
+		if err != nil {
+			return false, err
+		}
+		if awaited != 0 {
+			return true, nil
+		}
+	}
 	if event == 0 {
 		return false, nil
 	}
@@ -107,7 +118,7 @@ func (h *foremanHolds) plan(tx *sql.Tx, project, plan int64, now time.Time) (boo
 	if err != nil {
 		return false, fmt.Errorf("read the review event of plan %d: %w", plan, err)
 	}
-	return h.task(tx, project, event, now)
+	return h.task(tx, project, 0, event, now)
 }
 
 // announceUnattendedTx names the tasks and plans the user must now look at because
@@ -121,7 +132,7 @@ func (h *foremanHolds) plan(tx *sql.Tx, project, plan int64, now time.Time) (boo
 // A parked plan with a review inbox row follows the same rule, with one
 // plan_unattended carrying the plan and its needs-you reason per park.
 func (e *Engine) announceUnattendedTx(tx *sql.Tx, project int64, now time.Time) error {
-	kinds := "'" + strings.Join(needsYouEventKinds, "', '") + "'"
+	kinds := "'" + strings.Join(heldEventKinds, "', '") + "'"
 	rows, err := tx.Query(fmt.Sprintf(`SELECT t.id, e.id, e.kind, e.payload
 		FROM tasks t
 		JOIN plans p ON p.id = t.plan_id
@@ -157,7 +168,7 @@ func (e *Engine) announceUnattendedTx(tx *sql.Tx, project int64, now time.Time) 
 	rows.Close()
 	holds := newForemanHolds()
 	for _, p := range found {
-		held, err := holds.task(tx, project, p.event, now)
+		held, err := holds.task(tx, project, p.task, p.event, now)
 		if err != nil {
 			return err
 		}

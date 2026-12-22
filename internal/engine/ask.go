@@ -41,6 +41,9 @@ type AskResult struct {
 	// (§4.4); empty when the outcome is limited and the time unknown, and
 	// for every other outcome.
 	LimitedUntil string `json:"limited_until,omitempty"`
+	// Held says why the foreman is held, and what ends the hold, when the
+	// outcome is prompt_too_big (§4.4); empty for every other outcome.
+	Held string `json:"held,omitempty"`
 }
 
 // AskForeman puts the user's message in the project's foreman inbox and
@@ -105,8 +108,17 @@ func (e *Engine) AskForeman(ctx context.Context, repoURL, text, source string) (
 				return err
 			}
 		}
+		if outcome == WakePromptTooBig {
+			holds, err := foremanPromptHoldsTx(tx, project)
+			if err != nil {
+				return err
+			}
+			if len(holds) > 0 {
+				res.Held = holds[0].text()
+			}
+		}
 		if outcome == WakeAttached {
-			if err := tx.QueryRow(`SELECT id FROM attach_holds WHERE project_id = ? AND state = 'live' ORDER BY id DESC LIMIT 1`,
+			if err := tx.QueryRow(`SELECT id FROM attach_holds WHERE project_id = ? AND role_id IS NULL AND state = 'live' ORDER BY id DESC LIMIT 1`,
 				project).Scan(&res.HoldID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("read the attach hold of project %d: %w", project, err)
 			}

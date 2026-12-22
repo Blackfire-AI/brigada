@@ -234,6 +234,38 @@ func TestReleaseExclusionAndLapse(t *testing.T) {
 	})
 }
 
+// TestReleaseCutHasNoExclusion: a job the runner's own shutdown cut is
+// given back with no exclusion window (§5.1): queued, its attempt
+// refunded, and the same runner — the one that starts next on its state
+// directory registers under the same id — leases it again at once.
+func TestReleaseCutHasNoExclusion(t *testing.T) {
+	e := newEnv(t)
+	r := e.submit(e.work())
+	g := e.leaseAny(e.runner1)
+	if g == nil {
+		t.Fatal("nothing to lease")
+	}
+	ans, err := e.eng.ReleaseCut(e.ctx, e.runner1, g.JobID, g.LeaseID, "runner shutting down")
+	if err != nil || ans != AnsOK {
+		t.Fatalf("release cut = %s, %v; want ok", ans, err)
+	}
+	if status := e.str("SELECT status FROM jobs WHERE id = ?", r.JobID); status != statusQueued {
+		t.Errorf("status = %q, want queued", status)
+	}
+	if attempts := e.int("SELECT attempts FROM jobs WHERE id = ?", r.JobID); attempts != 0 {
+		t.Errorf("attempts = %d, want 0: the release refunded it", attempts)
+	}
+	if by := e.int("SELECT COALESCE(released_by, 0) FROM jobs WHERE id = ?", r.JobID); by != 0 {
+		t.Errorf("released_by = %d, want none: a cut job excludes no runner", by)
+	}
+	if again, err := e.eng.ReleaseCut(e.ctx, e.runner1, g.JobID, g.LeaseID, ""); err != nil || again != AnsAlready {
+		t.Errorf("a second release cut = %s, %v; want already", again, err)
+	}
+	if g2 := e.leaseAny(e.runner1); g2 == nil || g2.JobID != r.JobID {
+		t.Fatalf("the releasing runner got %+v; want job %d back at once", g2, r.JobID)
+	}
+}
+
 // TestLeaseRecordsTheAgent covers what the caps layers count by (§8.1):
 // a lease sets the job's agent to the runner's first agent — by id —
 // matching the job's harness and offering the job kind's class, and to

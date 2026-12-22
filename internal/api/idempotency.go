@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -29,6 +30,16 @@ func nowText() string {
 // after it the key is swept and the next call acts again.
 const idempotencyTTL = 24 * time.Hour
 
+// idemBusyBudget is how long the key's lookup, and its store, each keep
+// retrying a busy store inside the request (§12.1). No attempt starts
+// after it, and the last may wait out the store's own busy timeout, so
+// the request spends about 30 s at the most.
+const idemBusyBudget = 25 * time.Second
+
+// busyRetryAfter is the Retry-After, in seconds, of the 503 a lookup
+// that gave up busy answers.
+const busyRetryAfter = "1"
+
 // storedResponse is one first response, as the store keeps it.
 type storedResponse struct {
 	requestSHA string
@@ -49,6 +60,14 @@ type storedResponse struct {
 // the handler. Only successes (2xx) are stored: an error says the call
 // did not take effect, and the corrected retry must be allowed to act,
 // not replayed for the TTL.
+//
+// A lookup still busy after its budget is a 503 with Retry-After: the
+// handler has not run, so the caller may safely repeat. A store still
+// busy after the handler acted is not: a retryable answer would have
+// the client's retry act a second time, so the handler's own success is
+// answered and the failure logged. The key is then not stored, and a
+// role reply has no other dedup, so a client that lost its connection
+// before that answer and repeats the same key could still act twice.
 func (s *Server) idempotent(h handler) handler {
 	return func(w http.ResponseWriter, r *http.Request, id identity) {
 		key := r.Header.Get("Idempotency-Key")
@@ -62,6 +81,13 @@ func (s *Server) idempotent(h handler) handler {
 			release := s.idemLocks.acquire(id.name + "\x00" + key)
 			defer release()
 			stored, found, err := s.lookupIdempotency(r, id.name, key)
+			if store.IsBusy(err) {
+				s.log.Warn("api: idempotency lookup gave up, the store is busy",
+					"method", r.Method, "path", r.URL.Path, "err", err)
+				w.Header().Set("Retry-After", busyRetryAfter)
+				writeError(w, http.StatusServiceUnavailable, codeBusy, "the store is busy; retry with the same key")
+				return
+			}
 			if err != nil {
 				s.writeInternal(w, r, "idempotency lookup", err)
 				return
@@ -86,7 +112,12 @@ func (s *Server) idempotent(h handler) handler {
 		rec := httptest.NewRecorder()
 		h(rec, r, id)
 		if key != "" && rec.Code/100 == 2 {
-			if err := s.storeIdempotency(r, id.name, key, requestSHA, rec.Code, rec.Body.String()); err != nil {
+			err := s.storeIdempotency(r, id.name, key, requestSHA, rec.Code, rec.Body.String())
+			switch {
+			case store.IsBusy(err):
+				s.log.Error("api: idempotency store failed, answering the success with the key unstored",
+					"method", r.Method, "path", r.URL.Path, "err", err)
+			case err != nil:
 				s.writeInternal(w, r, "idempotency store", err)
 				return
 			}
@@ -140,13 +171,23 @@ func (k *keyLocks) acquire(name string) func() {
 	}
 }
 
+// retryIdempotency runs one of the wrapper's transactions, waiting out
+// a busy store for the server's budget.
+func (s *Server) retryIdempotency(ctx context.Context, fn func() error) error {
+	budget := s.idemBusy
+	if budget == 0 {
+		budget = idemBusyBudget
+	}
+	return store.RetryBusyFor(ctx, budget, fn)
+}
+
 // lookupIdempotency sweeps keys past the TTL and reads one key back.
 // Sweeping on access keeps the table honest without a timer in the
 // engine (§12.1); found=false means the caller is first.
 func (s *Server) lookupIdempotency(r *http.Request, caller, key string) (storedResponse, bool, error) {
 	var stored storedResponse
 	found := false
-	err := store.RetryBusy(r.Context(), func() error {
+	err := s.retryIdempotency(r.Context(), func() error {
 		// A busy attempt may have read the row before failing; reset what
 		// it captured so only the committed attempt's values come back.
 		stored = storedResponse{}
@@ -180,8 +221,11 @@ func (s *Server) lookupIdempotency(r *http.Request, caller, key string) (storedR
 // lock already serializes same-key callers; ON CONFLICT DO NOTHING is
 // the belt under it.
 func (s *Server) storeIdempotency(r *http.Request, caller, key, requestSHA string, code int, body string) error {
-	return store.RetryBusy(r.Context(), func() error {
-		return s.st.Update(r.Context(), func(tx *sql.Tx) error {
+	// The handler has acted: a caller that hung up is the one that will
+	// repeat the key, so its leaving must not stop the store.
+	ctx := context.WithoutCancel(r.Context())
+	return s.retryIdempotency(ctx, func() error {
+		return s.st.Update(ctx, func(tx *sql.Tx) error {
 			if _, err := tx.Exec(`INSERT INTO idempotency (caller, key, request_sha, status_code, response, created_at)
 				VALUES (?, ?, ?, ?, ?, ?)
 				ON CONFLICT(caller, key) DO NOTHING`,

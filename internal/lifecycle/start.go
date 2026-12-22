@@ -14,8 +14,9 @@ import (
 )
 
 // startWait is how long a client starting the engine on demand waits for
-// it to answer /v1/health before giving up (§13).
-const startWait = 5 * time.Second
+// it to answer /v1/health before giving up (§13). It is generous: an
+// engine on a slow or loaded host can take several seconds to answer.
+const startWait = 20 * time.Second
 
 // startPoll is how often the on-demand starter re-probes health.
 const startPoll = 100 * time.Millisecond
@@ -31,7 +32,7 @@ type StartOptions struct {
 	ConfigPath string
 	// Binary is the brigada to start; empty means this executable.
 	Binary string
-	// Wait overrides the 5 s health wait; zero keeps it.
+	// Wait overrides the 20 s health wait; zero keeps it.
 	Wait time.Duration
 	// Log is where the starter's messages go; nil uses slog's default.
 	Log *slog.Logger

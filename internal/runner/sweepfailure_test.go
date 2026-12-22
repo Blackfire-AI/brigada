@@ -3,7 +3,6 @@ package runner
 import (
 	"database/sql"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -39,7 +38,7 @@ func TestRunnerTaskBranchSweepFailuresAreBestEffort(t *testing.T) {
 	}
 	hook := filepath.Join(strings.TrimPrefix(remote, "file://"), "hooks", "pre-receive")
 	script := fmt.Sprintf("#!/bin/sh\nwhile read old new ref; do\n  [ \"$ref\" = refs/heads/%s ] && exit 1\ndone\nexit 0\n", taskBranch(refused, 1))
-	if err := os.WriteFile(hook, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(hook, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 

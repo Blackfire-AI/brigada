@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -17,7 +18,7 @@ import (
 // selects an archive directory when it names one, and its digest verifies
 // the text found there; when no directory matches, [FindByDigest] finds
 // the text by digest alone.
-const Version = "1.9.0"
+const Version = "1.14.0"
 
 // Texts holds the role texts and skill files at their package-relative paths.
 //
@@ -98,8 +99,65 @@ func Versions() ([]string, error) {
 			out = append(out, e.Name())
 		}
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return compareVersions(out[i], out[j]) < 0 })
 	return out, nil
+}
+
+// compareVersions orders two version names: -1, 0 or 1. The dot-separated
+// parts compare as numbers and a missing part counts as 0, so 1.2.0 comes
+// before 1.10.0. Names equal as numbers (1.2 and 1.2.0) fall back to text
+// order, so the order is total. A name that is not a plain dotted number
+// (a test overlay can add one), or has a part too large to parse, never
+// panics: it sorts before every numbered version, such names among
+// themselves in text order, so one is never taken for the newest.
+func compareVersions(a, b string) int {
+	pa, oka := versionParts(a)
+	pb, okb := versionParts(b)
+	switch {
+	case !oka && !okb:
+		return strings.Compare(a, b)
+	case !oka:
+		return -1
+	case !okb:
+		return 1
+	}
+	for i := 0; i < len(pa) || i < len(pb); i++ {
+		var x, y uint64
+		if i < len(pa) {
+			x = pa[i]
+		}
+		if i < len(pb) {
+			y = pb[i]
+		}
+		if x != y {
+			if x < y {
+				return -1
+			}
+			return 1
+		}
+	}
+	return strings.Compare(a, b)
+}
+
+// versionParts parses a plain dotted number such as 1.10.0.
+func versionParts(v string) ([]uint64, bool) {
+	var parts []uint64
+	for _, p := range strings.Split(v, ".") {
+		if p == "" {
+			return nil, false
+		}
+		for _, c := range p {
+			if c < '0' || c > '9' {
+				return nil, false
+			}
+		}
+		n, err := strconv.ParseUint(p, 10, 64)
+		if err != nil {
+			return nil, false
+		}
+		parts = append(parts, n)
+	}
+	return parts, true
 }
 
 // overlay holds archive files a test adds on top of Archive; nil in

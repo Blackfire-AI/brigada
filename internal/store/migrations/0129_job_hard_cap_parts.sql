@@ -1,0 +1,16 @@
+-- 0129_job_hard_cap_parts: what a work or fix job's hard cap is made of
+-- (§5.6, §11), fixed when the job is leased, on the job's own row in jobs.
+--
+-- hard_cap_parts is a JSON object of durations in seconds: worker (the
+-- runner's cap on the worker) and margin, or worker_and_margin when the
+-- engine's config names no worker cap; setup (the limit of one run) with
+-- setup_runs; and check. A part the lease did not carry is absent. The cap
+-- is always their sum, never stored beside them, and it is measured from
+-- last_leased: no end time is stored, so a host sleep that shifts
+-- last_leased leaves this column alone. Every lease of a work or fix job
+-- writes it again, NULL when the lease carries neither a setup nor a check.
+--
+-- NULL is also every other kind's and every job's leased before this
+-- column: those keep their kind's cap, so an upgrade changes no running
+-- job's and there is nothing to backfill.
+ALTER TABLE jobs ADD COLUMN hard_cap_parts TEXT;

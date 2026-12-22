@@ -29,7 +29,7 @@ func runRemove(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	stderr = commandStderr(stderr, fs.Name())
 	common := addCommon(fs)
 	yes := fs.Bool("yes", false, "apply the displayed plan and stop an unused runner without prompting")
-	cancel := fs.Bool("cancel", false, "cancel live jobs and unfinished plans when removing the project")
+	cancel := fs.Bool("cancel", false, "cancel live jobs and unfinished plans and end a live release when removing the project")
 	deleteConfig := fs.Bool("delete-config", false, "also delete this repository's .brigada/project.yaml")
 	if code, stop := common.parse(stdout, stderr, args); stop {
 		return code
@@ -75,6 +75,7 @@ func runRemove(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 	}
 	live := 0
+	var releases []engine.StatusRelease
 	if project != 0 {
 		st, err := client.ProjectReader(project).Status(ctx)
 		if err != nil {
@@ -93,6 +94,9 @@ func runRemove(ctx context.Context, args []string, stdout, stderr io.Writer) int
 				live++
 			}
 		}
+		// A release waits for CI or for the user with no job and no plan.
+		releases = st.Releases
+		live += len(releases)
 	}
 	_, running, err := runnerstate.Running(runnerStateDir(rt))
 	if err != nil {
@@ -105,7 +109,7 @@ func runRemove(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		fmt.Fprintln(stdout, "\n  Codex (user-level fallback only): codex mcp remove brigada-foreman")
 	}
 	if live > 0 && !*cancel {
-		return failRemoval(stderr, errors.New("live work remains; wait for it to finish or pass --cancel"))
+		return failRemoval(stderr, errors.New(liveWorkRefusal(releases)))
 	}
 	input := bufio.NewReader(removeStdin)
 	confirm := func(prompt string, defaultYes bool) (bool, error) {
@@ -139,7 +143,8 @@ func runRemove(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	var se *api.StatusError
 	switch {
 	case errors.As(err, &se) && se.Status == http.StatusConflict:
-		return failRemoval(stderr, errors.New("live work remains; wait for it to finish or pass --cancel"))
+		// The engine's reason names what is live, a release by its id.
+		return failRemoval(stderr, fmt.Errorf("live work remains: %s; wait for it to finish or pass --cancel", se.Message))
 	case errors.As(err, &se) && se.Status == http.StatusNotFound:
 		// Unregistered repositories still have local wiring to remove.
 	case err != nil:
@@ -177,6 +182,24 @@ func runRemove(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		stopArgs = append(stopArgs, "--config", rt.configPath)
 	}
 	return runStop(ctx, stopArgs, stdout, stderr)
+}
+
+// liveWorkRefusal is the refusal of a removal whose plan counted live work.
+// It names each live release by its id and state, as the engine's own
+// refusal names it, and the two commands that decide a held one.
+func liveWorkRefusal(releases []engine.StatusRelease) string {
+	const advice = "; wait for it to finish or pass --cancel"
+	if len(releases) == 0 {
+		return "live work remains" + advice
+	}
+	var named, decide []string
+	for _, r := range releases {
+		named = append(named, fmt.Sprintf("the live release %d (%s)", r.ID, r.State))
+		if r.State == "held" {
+			decide = append(decide, fmt.Sprintf("; decide it with `brigada release approve %d` or `brigada release reject %d`", r.ID, r.ID))
+		}
+	}
+	return "live work remains: " + strings.Join(named, " and ") + strings.Join(decide, "") + advice
 }
 
 func printRemovalPlan(w io.Writer, repo string, files []wireFile, live int, cancel bool, others int, running bool) {
@@ -223,11 +246,14 @@ func printRemovalPlan(w io.Writer, repo string, files []wireFile, live int, canc
 	}
 	fmt.Fprintln(w, "  In brigada:")
 	printInitWrapped(w, "    ", "      ", "the project: no longer registered; plans, tasks and stats are kept as history (brigada history --all still shows them)")
-	if live == 0 {
-		fmt.Fprintln(w, "    live work: none")
-	} else if cancel {
-		fmt.Fprintln(w, "    live work: cancel live jobs and unfinished plans (--cancel)")
-	} else {
+	// live counts jobs, plans and live releases. The engine decides again in
+	// the removal itself, so one that arrives after the plan still stops it.
+	switch {
+	case cancel:
+		printInitWrapped(w, "    ", "      ", "live work: cancel live jobs and unfinished plans, end a live release (--cancel)")
+	case live == 0:
+		printInitWrapped(w, "    ", "      ", "live work: no live jobs or unfinished plans; a live release stops the removal unless you pass --cancel")
+	default:
 		fmt.Fprintln(w, "    live work: wait for it to finish or pass --cancel")
 	}
 	switch {

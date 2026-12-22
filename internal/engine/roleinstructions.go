@@ -419,40 +419,6 @@ func ValidateRoleText(role, text string) error {
 	return validateRoleText(role, text)
 }
 
-// RoleInstruction reads the repo's effective text for one role, with its
-// state, source, settings version, size and digest; nil when the repo
-// has no project.
-func (e *Engine) RoleInstruction(ctx context.Context, repoURL, role string) (*RoleInstruction, error) {
-	if repoURL == "" {
-		return nil, fmt.Errorf("repo URL is required (product §5 rule 4: repos are addressed by URL)")
-	}
-	if !validRole(role) {
-		return nil, fmt.Errorf("%w: unknown role %q; valid roles: %s", ErrInvalidSetting, role, strings.Join(RoleKeys, ", "))
-	}
-	var out *RoleInstruction
-	err := e.store.View(ctx, func(tx *sql.Tx) error {
-		var project int64
-		var repo string
-		err := lookupProjectTx(tx, repoURL, "id, repo_url", &project, &repo)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("read the project of %s: %w", RedactRepoURL(repoURL), err)
-		}
-		v, err := roleInstructionTx(tx, project, repo, role)
-		if err != nil {
-			return err
-		}
-		out = &v
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("read the %s instructions of the project of %s: %w", role, RedactRepoURL(repoURL), err)
-	}
-	return out, nil
-}
-
 // SetRoleInstruction sets the repo's text for one role, all or nothing.
 // The text is bounded at MaxRoleInstructionBytes, must be valid UTF-8
 // with no NUL, and is never truncated: a refusal names the role, the
@@ -475,6 +441,10 @@ func (e *Engine) SetRoleInstruction(ctx context.Context, repoURL, role, text str
 	if cerr != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidSetting, cerr)
 	}
+	branch, berr := createBranch(ctx, ErrInvalidSetting)
+	if berr != nil {
+		return nil, berr
+	}
 	var out *RoleInstruction
 	err := e.store.Update(ctx, func(tx *sql.Tx) error {
 		now := e.cfg.Now()
@@ -486,7 +456,7 @@ func (e *Engine) SetRoleInstruction(ctx context.Context, repoURL, role, text str
 		err := lookupProjectTx(tx, repoURL, "id, repo_url", &project, &shownRepo)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			project, err = createProjectTx(tx, repoURL, setupDefaultBranch, "", "", now)
+			project, err = createProjectTx(tx, repoURL, branch, "", "", now)
 			if err != nil {
 				return err
 			}
@@ -622,42 +592,23 @@ func (r RoleFileRemoval) Change() ConfigChange {
 	return ConfigChange{Key: "instructions." + r.Role, Old: old, New: RoleStateNotConfigured}
 }
 
-// UnimportRoleFiles moves to not configured (§5.9 'Three states, no
-// hidden fallback') every non-worker role whose key the request no
-// longer configures: configured holds the roles the request configures —
-// the keys project.yaml's instructions map still names — and any other
-// role's imported row is removed, so dropping a key reaches not
-// configured at the next import instead of pinning the last import's
-// text forever. The worker is not this function's: its text is the
-// instructions setting and imports with project.yaml itself
-// (ImportProjectConfigWith), which removes its imported row the same
-// way. A local override wins (§13.1): the row keeps its text and is
-// returned as Kept, the caller's conflict, as ErrRoleTextKept is for a
-// text the file still carries. The upgrade's seed of a default (source
-// generated) is no import: it stands until an import owns the role, so
-// a project that upgraded without rerunning init keeps its guidance.
-func (e *Engine) UnimportRoleFiles(ctx context.Context, repoURL string, configured map[string]bool) ([]RoleFileRemoval, error) {
-	if repoURL == "" {
-		return nil, fmt.Errorf("%w: repo URL is required (product §5 rule 4: repos are addressed by URL)", ErrInvalidSetting)
-	}
-	var out []RoleFileRemoval
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
-		var err error
-		out, err = e.unimportRoleFilesTx(tx, repoURL, configured)
-		return err
-	})
-	if err != nil {
-		if errors.Is(err, ErrInvalidSetting) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("unimport the role instructions of %s: %w", RedactRepoURL(repoURL), err)
-	}
-	return out, nil
-}
-
-// unimportRoleFilesTx is UnimportRoleFiles' store step inside one
+// unimportRoleFilesTx is the import's role-removal step inside one
 // transaction, so the whole-project import (ImportProject) shares the
-// transaction the removals ride and rolls back with it.
+// transaction the removals ride and rolls back with it. It moves to not
+// configured (§5.9 'Three states, no hidden fallback') every non-worker
+// role whose key the request no longer configures: configured holds the
+// roles the request configures — the keys project.yaml's instructions
+// map still names — and any other role's imported row is removed, so
+// dropping a key reaches not configured at the next import instead of
+// pinning the last import's text forever. The worker is not this
+// function's: its text is the instructions setting and imports with
+// project.yaml itself (ImportProjectConfigWith), which removes its
+// imported row the same way. A local override wins (§13.1): the row
+// keeps its text and is returned as Kept, the caller's conflict, as
+// ErrRoleTextKept is for a text the file still carries. The upgrade's
+// seed of a default (source generated) is no import: it stands until an
+// import owns the role, so a project that upgraded without rerunning
+// init keeps its guidance.
 func (e *Engine) unimportRoleFilesTx(tx *sql.Tx, repoURL string, configured map[string]bool) ([]RoleFileRemoval, error) {
 	var out []RoleFileRemoval
 	now := e.cfg.Now()
@@ -716,54 +667,21 @@ func roleImportVersion(role, text string) string {
 	return ConfigHash([]byte("\x00" + role + "\x00" + text))
 }
 
-// ImportRoleFile imports the text of a role file project.yaml's nested
-// instructions map names (§5.9), read and sent by the client, never a
-// path for the engine to read. It covers the foreman, plan_review and
-// reviewer roles; the worker's file is the instructions setting and
-// imports with project.yaml itself (ImportProjectConfigWith), so the
-// setting and the worker row stay one text. The text is bounded like a
-// set of it and never truncated. An applied import records the imported
-// source and its hash as the settings version; an empty file is the
-// empty-by-choice state, imported. A local override wins: the import is
-// refused with ErrRoleTextKept and the kept local record returned.
-func (e *Engine) ImportRoleFile(ctx context.Context, repoURL, role, text string) (*RoleInstruction, error) {
-	if repoURL == "" {
-		return nil, fmt.Errorf("%w: repo URL is required (product §5 rule 4: repos are addressed by URL)", ErrInvalidSetting)
-	}
-	if err := ValidateRoleText(role, text); err != nil {
-		return nil, err
-	}
-	if role == RoleWorker {
-		return nil, fmt.Errorf("%w: the worker file imports as the instructions setting, with project.yaml", ErrInvalidSetting)
-	}
-	canon, cerr := Canonicalize(repoURL)
-	if cerr != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidSetting, cerr)
-	}
-	var out *RoleInstruction
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
-		var err error
-		out, err = e.importRoleFileTx(tx, repoURL, canon, role, text)
-		return err
-	})
-	switch {
-	case errors.Is(err, ErrRoleTextKept):
-		return out, fmt.Errorf("%w: %s instructions keep the local text %s; resolve the two",
-			ErrRoleTextKept, role, instructionsSummary(out.Text))
-	case errors.Is(err, ErrInvalidSetting):
-		return nil, err
-	case err != nil:
-		return nil, fmt.Errorf("import the %s instructions of the project of %s: %w", role, RedactRepoURL(repoURL), err)
-	}
-	return out, nil
-}
-
-// importRoleFileTx is ImportRoleFile's store step inside one
+// importRoleFileTx is the import's role-file step inside one
 // transaction, so the whole-project import (ImportProject) shares the
-// transaction the role write rides and rolls back with it. ErrRoleTextKept
-// is its one non-error refusal: nothing was written and the kept local
-// record is returned beside it.
-func (e *Engine) importRoleFileTx(tx *sql.Tx, repoURL, canon, role, text string) (*RoleInstruction, error) {
+// transaction the role write rides and rolls back with it. It imports
+// the text of a role file project.yaml's nested instructions map names
+// (§5.9), read and sent by the client, never a path for the engine to
+// read: the foreman, plan_review and reviewer roles; the worker's file
+// is the instructions setting and imports with project.yaml itself
+// (ImportProjectConfigWith), so the setting and the worker row stay one
+// text. The text arrives validated, bounded like a set of it and never
+// truncated. An applied import records the imported source and its hash
+// as the settings version; an empty file is the empty-by-choice state,
+// imported. A local override wins: ErrRoleTextKept is the step's one
+// non-error refusal — nothing was written and the kept local record is
+// returned beside it.
+func (e *Engine) importRoleFileTx(tx *sql.Tx, repoURL, canon, branch, role, text string) (*RoleInstruction, error) {
 	now := e.cfg.Now()
 	if _, err := e.sweepTx(tx, now); err != nil {
 		return nil, err
@@ -773,7 +691,7 @@ func (e *Engine) importRoleFileTx(tx *sql.Tx, repoURL, canon, role, text string)
 	err := lookupProjectTx(tx, repoURL, "id, repo_url", &project, &shownRepo)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		project, err = createProjectTx(tx, repoURL, setupDefaultBranch, "", "", now)
+		project, err = createProjectTx(tx, repoURL, branch, "", "", now)
 		if err != nil {
 			return nil, err
 		}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -31,6 +32,20 @@ func TestStatusAndHistoryPlanScope(t *testing.T) {
 	if len(st.Jobs) != 0 || len(st.Skills) != 0 {
 		t.Errorf("global sections in the plan status: %+v", st)
 	}
+	// The remaining shape rides as plan_scope.shape (§6.2 "Plan shape"):
+	// the twelve keys in the design's order, an unknown estimate absent,
+	// never zero.
+	var scoped struct {
+		PlanScope *struct {
+			Shape json.RawMessage `json:"shape"`
+		} `json:"plan_scope"`
+	}
+	if err := json.Unmarshal(data, &scoped); err != nil || scoped.PlanScope == nil || len(scoped.PlanScope.Shape) == 0 {
+		t.Fatalf("plan status carries no plan_scope.shape: %v\n%s", err, data)
+	}
+	if want := `{"tasks":1,"critical_path":1,"expected_work":4,"expected_fix":8,"expected_review":8,"verification_runs":0}`; string(scoped.PlanScope.Shape) != want {
+		t.Errorf("plan_scope.shape = %s, want %s", scoped.PlanScope.Shape, want)
+	}
 	if code, _, _ := e.do(http.MethodGet, "/v1/status?plan=9999", "alice", "", nil); code != http.StatusNotFound {
 		t.Errorf("unknown plan status: %d, want 404", code)
 	}
@@ -56,9 +71,11 @@ func TestStatusAndHistoryPlanScope(t *testing.T) {
 }
 
 // TestPlanStatusSections renders the compact summary: counts, blockers,
-// land head, spend and recent transitions, with none of the global
-// sections.
+// land head, spend, the remaining shape, and recent transitions, with
+// none of the global sections.
 func TestPlanStatusSections(t *testing.T) {
+	tokensLow, tokensHigh := int64(1200), int64(5400)
+	wallLow, wallHigh := float64(300), float64(900)
 	st := Status{
 		Jobs: map[string]int{"queued": 3},
 		Plans: []engine.StatusPlan{{ID: 7, State: "active", Title: "ship it", Tasks: []engine.StatusTask{
@@ -69,6 +86,8 @@ func TestPlanStatusSections(t *testing.T) {
 		NeedsYou: []engine.NeedsYouItem{{Kind: "task", ID: 2, State: "needs_foreman", Reason: "which API?"}},
 		Skills:   []engine.StatusSkill{{Name: "cli-flag"}},
 		PlanScope: &engine.PlanScope{PlanID: 7, Tokens: 1200, CostUSD: 0.5, LandHead: "abc1234",
+			Shape: engine.PlanShape{Tasks: 3, CriticalPath: 2, ExpectedWork: 18, ExpectedFix: 36, ExpectedReview: 36, VerificationRuns: 1,
+				EstTokensLow: &tokensLow, EstTokensHigh: &tokensHigh, EstWallSecondsLow: &wallLow, EstWallSecondsHigh: &wallHigh},
 			Recent: []history.Item{{Type: history.TypeEvent, Kind: "plan_done", CreatedAt: "2026-11-09T10:00:00Z"}}},
 	}
 	out := PlanStatusSections(st, time.Now())
@@ -78,9 +97,70 @@ func TestPlanStatusSections(t *testing.T) {
 			t.Errorf("summary lacks %q:\n%s", want, out)
 		}
 	}
+	// The remaining shape (§6.2 "Plan shape"): its label line and the
+	// shape line, right after the spend line, once.
+	block := "spend: 1200 tokens, $0.50\nremaining shape (tasks not done, cancelled or retired):\n" +
+		"shape: tasks 3; critical_path 2; expected_work 18; expected_fix 36; expected_review 36; verification_runs 1; " +
+		"est_tokens 1200..5400; est_usd insufficient_history; est_wall_seconds 300..900"
+	if !strings.Contains(out, block) {
+		t.Errorf("summary lacks the remaining shape after the spend:\n%s", out)
+	}
+	if n := strings.Count(out, "\nshape: "); n != 1 {
+		t.Errorf("summary prints %d shape lines, want 1:\n%s", n, out)
+	}
 	for _, unwanted := range []string{"jobs:", "cli-flag", "foreman report"} {
 		if strings.Contains(out, unwanted) {
 			t.Errorf("summary holds the global %q:\n%s", unwanted, out)
 		}
+	}
+	// The unscoped sections print no shape, whatever the status carries.
+	if global := StatusSections(st); strings.Contains(global, "shape:") || strings.Contains(global, "remaining shape") {
+		t.Errorf("the unscoped sections print a shape:\n%s", global)
+	}
+}
+
+// TestStatusPlanScopeOmitsVersions pins that GET /v1/status?plan=N omits
+// engine_version and runner_versions from the wire answer while the
+// unscoped status reports both.
+func TestStatusPlanScopeOmitsVersions(t *testing.T) {
+	e := newEnv(t)
+	e.submitWork()
+	h := e.api.Handler()
+	registerRunnerVersion(t, h, "r1", e.secrets["r1"], strPtr("9.9.9-runner"))
+
+	code, raw := versionRequest(t, h, http.MethodGet, "/v1/status", e.secrets["alice"], nil, "")
+	if code != http.StatusOK {
+		t.Fatalf("unscoped status: %d %s", code, raw)
+	}
+	var global map[string]any
+	if err := json.Unmarshal(raw, &global); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := global["engine_version"].(string); !ok || v == "" {
+		t.Fatalf("unscoped engine_version = %v, want a non-empty version", global["engine_version"])
+	}
+	if list, ok := global["runner_versions"].([]any); !ok || len(list) == 0 {
+		t.Fatalf("unscoped runner_versions = %v, want one connected runner", global["runner_versions"])
+	}
+
+	code, raw = versionRequest(t, h, http.MethodGet, fmt.Sprintf("/v1/status?plan=%d", e.plan), e.secrets["alice"], nil, "")
+	if code != http.StatusOK {
+		t.Fatalf("plan status: %d %s", code, raw)
+	}
+	var scoped map[string]any
+	if err := json.Unmarshal(raw, &scoped); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := scoped["plan_scope"]; !ok {
+		t.Errorf("plan status lacks plan_scope: %s", raw)
+	}
+	for _, key := range []string{"engine_version", "runner_versions"} {
+		if _, ok := scoped[key]; ok {
+			t.Errorf("plan status carries %s: %s", key, raw)
+		}
+	}
+	st := decode[Status](t, raw)
+	if st.EngineVersion != "" || len(st.RunnerVersions) != 0 {
+		t.Errorf("decoded plan status versions = %q / %+v, want both empty", st.EngineVersion, st.RunnerVersions)
 	}
 }

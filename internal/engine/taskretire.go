@@ -199,6 +199,11 @@ func (e *Engine) retireTx(tx *sql.Tx, project int64, tasks []int64, reason, call
 			return RetireResult{}, err
 		}
 		res.Retired = append(res.Retired, t.id)
+		// A parked task that waits for the retired one learns it ended
+		// (§6.1).
+		if err := e.waitOverTx(tx, t.id, now); err != nil {
+			return RetireResult{}, err
+		}
 	}
 
 	// The plan closes by the usual rule: a retired task is settled, so

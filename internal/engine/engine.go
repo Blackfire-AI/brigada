@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -34,6 +35,8 @@ const (
 	KindPlanReview Kind = "plan_review" // a plan review (§6.2): no task, an agent of a family other than the foreman's
 	KindSweep      Kind = "sweep"       // dead task branches (§13.2): no task or worker, a runner with git
 	KindSync       Kind = "sync"        // the land-target sync (§7.1): no task or worker, a runner with git
+	KindRole       Kind = "role"        // legacy: a role's turn; submit refuses it, and the foreman's queued-turn query still covers legacy rows
+	KindRelease    Kind = "release"     // one phase of a release (§7.1): no task or worker, a runner with git that advertises release
 )
 
 // Mode is how the runner starts the job (§5.6): a fresh session, or a
@@ -57,6 +60,21 @@ const (
 	statusCancelled = "cancelled"
 	statusStalled   = "stalled"
 )
+
+// hardCap is the wall-time cap of a job kind (§5.6). ok is false for a
+// kind with no cap. For a work or fix job it is only the worker's part, the
+// runner's cap on the worker plus the margin: the setup and the check its
+// lease carries come on top, so the cap of a job is jobHardCap's answer.
+func (e *Engine) hardCap(kind Kind) (time.Duration, bool) {
+	limit, ok := e.cfg.HardCaps[kind]
+	return limit, ok
+}
+
+// classCap is the runner's effective wall-time cap of a job kind, which
+// a lease grant carries.
+func (e *Engine) classCap(kind Kind) time.Duration {
+	return e.cfg.ClassCaps[kind]
+}
 
 func isTerminal(status string) bool {
 	switch status {
@@ -169,12 +187,14 @@ type Config struct {
 	// fails, so it cannot wedge its key forever.
 	QueueTTL time.Duration
 	// HardCaps is the wall-time cap per job kind, measured from the
-	// job's current lease (§5.6). Entries here override the
-	// defaults for their kind only.
+	// job's current lease (§5.6). A work or fix job's own cap adds the
+	// limits of the setup and the check its lease carries to its kind's
+	// entry (jobHardCap). Entries here override the defaults for their
+	// kind only.
 	HardCaps map[Kind]time.Duration
 	// ClassCaps are the runner's effective wall-time caps per job kind
 	// (§5.6): what a runner stops a run at, one 5-minute margin under
-	// the engine's own hard cap so the runner saves the work first. A
+	// the kind's entry in HardCaps so the runner saves the work first. A
 	// job's lease grant carries its kind's entry, and the runner's stall
 	// policy takes it over its own default. Zero — the value for a kind
 	// with no runner cap, and the default when nothing sets the map —
@@ -203,8 +223,8 @@ type Config struct {
 	// ForemanWakeBudget is how many foreman turns a project may be woken
 	// into per UTC day (§4.3); zero — the default — keeps
 	// defaultForemanWakeBudget. The count is of the project's foreman
-	// jobs, every one of them: turns this engine wakes and turns a person
-	// submits by hand alike.
+	// jobs, turns this engine wakes and turns a person submits by hand
+	// alike, but not a turn woken with a user message.
 	ForemanWakeBudget int
 	// Caps are the layered concurrency caps and cost weights (§8.1),
 	// as the config named them; the zero value caps nothing. A runner's
@@ -215,6 +235,12 @@ type Config struct {
 	// derives the directory of the store file; a store with no file of
 	// its own keeps zero, and artifact uploads answer that plainly.
 	DataDir string
+	// StateDir is the engine's state directory, the base the lifecycle
+	// derives its store, socket and log paths from and hands the engine
+	// in EngineConfig. The engine's own code reads no path from it —
+	// artifacts go under DataDir, snapshots under SnapshotDir — so New
+	// only carries it as configured. Zero follows DataDir.
+	StateDir string
 	// MaxArtifactBytes caps one artifact upload (§9); zero keeps the
 	// 64 MiB default.
 	MaxArtifactBytes int64
@@ -232,13 +258,16 @@ type Config struct {
 	// ranking samples from (§8); tests inject it to pin the pick.
 	Rand func() float64
 	// LimitCooling is how long a task job's limit with no known reset
-	// cools its account (§8 "Quota"); zero keeps 30 minutes.
+	// cools its account (§8 "Quota"), and how long a foreman turn
+	// recorded on kimi is held at its five-hour window message, which
+	// supplies no reset time (§4.4); zero keeps 30 minutes.
 	LimitCooling time.Duration
 	// CoolingWait is how long a queued task job waits for its cooling
 	// agents to reset before the sweep parks it with a needs-you line
 	// naming the agent, its reset and the bound (§8.1); zero keeps the
 	// default. It bounds a cooling hold, so a job never waits silently
-	// on a quota reset days away.
+	// on a quota reset days away: a task job whose reset already lies
+	// beyond the bound is parked at once.
 	CoolingWait time.Duration
 	// FailureStreak is how many consecutive failed completions by one
 	// agent mark it broken (§8 "Health"); zero keeps 2.
@@ -305,10 +334,10 @@ type Config struct {
 	// request alone: never to a job's environment, the store, a log or an
 	// error.
 	TrackerToken func(host string) (token string, ok bool, err error)
-	// TrackerHTTP is the client a gitea tracker is read with (§12.2), GET
-	// requests alone. Nil keeps a plain client with a 30 s timeout; tests
-	// inject one, and point tracker_url at a local test server, so no
-	// test reaches the network.
+	// TrackerHTTP is the HTTP client a gitea tracker is reached with: the
+	// reads of issue_read (§12.2), GET requests alone. Nil keeps a plain
+	// client with a 30 s timeout; tests inject one, and point tracker_url
+	// at a local test server, so no test reaches the network.
 	TrackerHTTP *http.Client
 	// Warnf logs the warnings of work the engine does best-effort, the
 	// plan-file mirror's failed pushes among them; nil logs to the
@@ -318,8 +347,9 @@ type Config struct {
 
 // DefaultConfig returns the shipped settings (design §5.6 and §6.1): a
 // 90 s lease, a 120 s release exclusion, three lost attempts, a 10 m
-// queue TTL, hard caps of 45 m for work and fix, 25 m for review and
-// 30 m for a foreman turn, round caps of fix 2 and review 2 (§7's
+// queue TTL, hard caps of 45 m for work and fix (the limits of a lease's
+// setup and check come on top), 25 m for review and 30 m for a foreman
+// turn, round caps of fix 2 and review 2 (§7's
 // default), restart 3, and artifact uploads capped at 64 MiB each.
 // Retention keeps everything (§9); DataDir follows the store file.
 func DefaultConfig() Config {
@@ -424,6 +454,28 @@ type Engine struct {
 	// racing for it.
 	afterTxCommit func()
 
+	// The issue requirement's test hooks (§6.1): issueBeforeTx runs
+	// between the view that read require_issue and the call's first
+	// transaction, issueBeforePass2 between the forge check and the
+	// second pass, so a test flips the setting or a task in the window;
+	// issueBound, when not zero, replaces the check's 30 second bound.
+	issueBeforeTx    func()
+	issueBeforePass2 func()
+	issueBound       time.Duration
+
+	// releaseBeforeWrite, set by tests, runs between a release request's
+	// issue read and its write transaction (§7.1); issueBound bounds that
+	// read too.
+	releaseBeforeWrite func()
+
+	// ci is the CI wait's background reads (§7.1 "The CI wait").
+	ci releaseCIPoller
+
+	// updates counts the write transactions the engine opened
+	// (mirroredStore.Update), so a test can tell a read that stayed on
+	// the read-only snapshot from one that took the write lock.
+	updates atomic.Int64
+
 	// sweepMu guards lastSweep, the wall-clock time of the previous sweep
 	// tick (§13): the suspension check reads the gap from it, and engine
 	// calls may sweep concurrently. It guards the staged tick too: the
@@ -454,6 +506,21 @@ type Engine struct {
 	// mark — the fresh runner is up — and the engine's death clears all.
 	drainMu  sync.Mutex
 	draining map[int64]bool
+
+	// runnerVersionMu guards runnerVersions, the version each runner last
+	// sent in X-Brigada-Version (§12.3). Like the drain mark it is memory
+	// alone: a runner the engine has not heard from has no entry, and a
+	// call without the header records "".
+	runnerVersionMu sync.Mutex
+	runnerVersions  map[int64]string
+
+	// signMu guards signed, each attach hold's sign level (signCreated on).
+	// It is memory alone: a hold from before an engine restart has no entry
+	// until a request comes, and its rows may be shown twice — in doubt,
+	// give them back. An entry outlives its hold's expiry, for a late
+	// release.
+	signMu sync.Mutex
+	signed map[int64]int
 }
 
 // New returns an engine over s. Zero fields of cfg keep their defaults.
@@ -526,6 +593,10 @@ func New(s *store.Store, cfg Config) *Engine {
 	} else if p := s.Path(); p != "" && p != ":memory:" {
 		def.DataDir = filepath.Dir(p)
 	}
+	def.StateDir = def.DataDir
+	if cfg.StateDir != "" {
+		def.StateDir = cfg.StateDir
+	}
 	if cfg.MaxArtifactBytes > 0 {
 		def.MaxArtifactBytes = cfg.MaxArtifactBytes
 	}
@@ -593,6 +664,8 @@ func New(s *store.Store, cfg Config) *Engine {
 	}
 	e := &Engine{cfg: def}
 	e.sweepTxSem = make(chan struct{}, 1)
+	e.ci.ctx, e.ci.stop = context.WithCancel(context.Background())
+	e.ci.running, e.ci.last = map[int64]bool{}, map[int64]time.Time{}
 	e.store = mirroredStore{Store: s, e: e}
 	return e
 }
@@ -621,11 +694,6 @@ func parseTime(s string) (time.Time, error) {
 // capText renders a cap for the error that names it: "45m", not "45m0s".
 func capText(d time.Duration) string {
 	return strings.TrimSuffix(d.String(), "0s")
-}
-
-// capError is the failure a hard cap writes, naming the cap (§5.6).
-func capError(kind Kind, limit time.Duration) string {
-	return fmt.Sprintf("hard cap exceeded: %s jobs are capped at %s", kind, capText(limit))
 }
 
 // noteBound is the most bytes a release reason keeps.

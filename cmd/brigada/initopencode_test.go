@@ -36,7 +36,7 @@ func TestInitOpenCodeSignInCheck(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := fakeInitPATH(t, "opencode")
 			script := fmt.Sprintf("#!/bin/sh\nprintf '%%s %%s\\n' \"${0##*/}\" \"$*\" >> \"$INIT_CALLS\"\ncase \"$*\" in\n --help) printf '  opencode models [provider]\\n%s\\n' ;;\n models) printf 'fixture/gpt-5\\n' ;;\n '%s list') printf '%s'; exit %d ;;\n *) exit 89 ;;\nesac\n", tc.help, tc.command, tc.list, tc.listExit)
-			if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script), 0755); err != nil {
+			if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script)); err != nil {
 				t.Fatal(err)
 			}
 			source := initOpenCodeModels(context.Background())
@@ -66,7 +66,7 @@ func TestInitOpenCodeNoStoredCredentialsAsksUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	script = bytes.ReplaceAll(script, []byte(`● Provider one oauth\n● Provider two api\n└ 2 credentials\n`), []byte(`└ 0 credentials\n`))
-	if err := os.WriteFile(path, script, 0755); err != nil {
+	if err := testsupport.WriteExecutable(path, script); err != nil {
 		t.Fatal(err)
 	}
 	code, out, errOut := initFixedParallel(t, testsupport.ShortStateDir(t), "\n\n\n\n\n\nn\n", "--signed-in", "claude,codex", "--accept-limited", "--check", "true", "--tools", "none", "--no-wiring")

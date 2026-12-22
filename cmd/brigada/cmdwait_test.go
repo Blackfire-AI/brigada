@@ -176,6 +176,55 @@ func TestWaitTaskDone(t *testing.T) {
 	}
 }
 
+// TestWaitWaitOver: a parked task's awaited task ended (§6.1) — the
+// status carries the link's wait_over — and wait reports it once, naming
+// both tasks and how the awaited one ended; it is in scope for the parked
+// task and for the awaited one, and the cursor keeps it from repeating.
+func TestWaitWaitOver(t *testing.T) {
+	parked := func(over *engine.StatusWaitOver) api.Status {
+		a := task(7, "needs_foreman")
+		a.WaitsOn, a.WaitOver = 8, over
+		return api.Status{Plans: []engine.StatusPlan{plan(1, "active", a, task(8, "running")), plan(2, "active", task(9, "running"))}}
+	}
+	waiting, over := parked(nil), parked(&engine.StatusWaitOver{Event: 40, Ended: "landed"})
+	over.Plans[0].Tasks[1].State = "done"
+	for _, sc := range []waitScope{{task: 7}, {task: 8}, {plan: 1}, {}} {
+		sc.events = allEvents(t)
+		r := &fakeWaitReader{polls: []api.Status{waiting, waiting, over}}
+		out, code, err := testLoop(r, sc, cursorOf(t, waitOutput{Cursor: encodeCursor(newWaitView(waiting, "up").state())}), 0).run(context.Background())
+		if err != nil || code != 0 {
+			t.Fatalf("scope %+v: run = %d, %v", sc, code, err)
+		}
+		if out.Event != waitWaitOver || r.calls != 3 {
+			t.Fatalf("scope %+v: events %+v after %d polls, want wait_over on the third", sc, out.Events, r.calls)
+		}
+		want := waitEvent{Event: waitWaitOver, Task: 7, Plan: 1, State: "needs_foreman", Title: "task", WaitsOn: 8, Ended: "landed",
+			Reason: "task 7 waited for task 8, which landed", Command: "brigada history --task 7"}
+		if out.Events[0] != want {
+			t.Errorf("scope %+v: event = %+v, want %+v", sc, out.Events[0], want)
+		}
+		// The cursor carries it: the same status reports nothing more.
+		r2 := &fakeWaitReader{polls: []api.Status{over}}
+		out2, code, _ := testLoop(r2, sc, cursorOf(t, out), 10*time.Second).run(context.Background())
+		if code != waitExitTimeout {
+			t.Errorf("scope %+v: second wait = %d %+v, want the timeout", sc, code, out2.Events)
+		}
+	}
+	// Another task's scope does not hear it.
+	r := &fakeWaitReader{polls: []api.Status{waiting, over}}
+	out, code, _ := testLoop(r, waitScope{task: 9, events: allEvents(t)}, cursorOf(t, waitOutput{Cursor: encodeCursor(newWaitView(waiting, "up").state())}), 10*time.Second).run(context.Background())
+	if code != waitExitTimeout {
+		t.Errorf("task 9's wait = %d %+v, want the timeout", code, out.Events)
+	}
+	// --for task selects it; --for report does not.
+	if ev, _ := parseWaitFor("task"); !ev[waitWaitOver] {
+		t.Error("--for task does not select wait_over")
+	}
+	if ev, _ := parseWaitFor("report"); ev[waitWaitOver] {
+		t.Error("--for report selects wait_over")
+	}
+}
+
 func TestWaitReportArrived(t *testing.T) {
 	text := "Plan 39 is done.\n\nDecisions for you:\n1. a\n2. b\n3. c\nline 7\nline 8\nline 9\nline 10"
 	before := api.Status{Report: &engine.StatusReport{EventID: 10, JobID: 40}}
@@ -199,6 +248,86 @@ func TestWaitReportArrived(t *testing.T) {
 	}
 	if got := cursorOf(t, out).Report; got != 11 {
 		t.Errorf("cursor report = %d, want 11", got)
+	}
+}
+
+// TestWaitVeryLongReportCarriesHeadAndCommand pins wait's own preview
+// form for a very long report: the first reportHeadLines lines of the
+// whole report (not the status's five-line preview), marked truncated,
+// with wait's own pointer command naming the job.
+func TestWaitVeryLongReportCarriesHeadAndCommand(t *testing.T) {
+	lines := make([]string, 200)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("line %d", i+1)
+	}
+	whole := strings.Join(lines, "\n")
+	before := api.Status{Report: &engine.StatusReport{EventID: 6, JobID: 40}}
+	after := api.Status{
+		Report:  &engine.StatusReport{EventID: 7, JobID: 41, Text: "line 1\nline 2\nline 3\nline 4\nline 5… (full: brigada history --job 41)"},
+		Reports: []engine.StatusReport{{EventID: 7, JobID: 41, ProjectID: 1, Text: whole}},
+	}
+	r := &fakeWaitReader{polls: []api.Status{before, after}}
+	out, code, err := testLoop(r, waitScope{events: allEvents(t)}, nil, 0).run(context.Background())
+	if err != nil || code != 0 {
+		t.Fatalf("run = %d, %v", code, err)
+	}
+	want := waitEvent{Event: waitReport, Job: 41, Project: 1,
+		Head: strings.Join(lines[:reportHeadLines], "\n"), Truncated: true,
+		Command: "brigada report --job 41"}
+	if len(out.Events) != 1 || out.Events[0] != want {
+		t.Fatalf("events = %+v, want %+v", out.Events, want)
+	}
+}
+
+// TestWaitReportBehindStatusNotRepeated covers a report that lands
+// between the engine's status read and its reports read: it is only among
+// the reports, and the cursor must still move past it.
+func TestWaitReportBehindStatusNotRepeated(t *testing.T) {
+	torn := api.Status{
+		Report:  &engine.StatusReport{EventID: 10, JobID: 40},
+		Reports: []engine.StatusReport{{EventID: 11, JobID: 99, Text: "turn"}},
+	}
+	r := &fakeWaitReader{polls: []api.Status{torn}}
+	out, code, err := testLoop(r, waitScope{events: allEvents(t)}, &waitState{Report: 10}, 0).run(context.Background())
+	if err != nil || code != 0 || len(out.Events) != 1 || out.Events[0].Job != 99 {
+		t.Fatalf("code %d err %v events %+v, want report 11", code, err, out.Events)
+	}
+	if got := cursorOf(t, out).Report; got != 11 {
+		t.Errorf("cursor report = %d, want the delivered 11", got)
+	}
+	r2 := &fakeWaitReader{polls: []api.Status{torn}}
+	out2, code, err := testLoop(r2, waitScope{events: allEvents(t)}, cursorOf(t, out), time.Minute).run(context.Background())
+	if err != nil || code != waitExitTimeout {
+		t.Fatalf("code %d err %v events %+v, want a timeout: report 11 was delivered", code, err, out2.Events)
+	}
+}
+
+// TestWaitReportAfterReadsDeliveredOnce covers a report that lands after a
+// wait's reads: the next wait with the cursor delivers it, and only it.
+func TestWaitReportAfterReadsDeliveredOnce(t *testing.T) {
+	first := engine.StatusReport{EventID: 11, JobID: 99, Text: "turn"}
+	later := engine.StatusReport{EventID: 12, JobID: 100, Text: "next turn"}
+	r := &fakeWaitReader{polls: []api.Status{{
+		Report:  &engine.StatusReport{EventID: 10, JobID: 40},
+		Reports: []engine.StatusReport{first},
+	}}}
+	out, code, err := testLoop(r, waitScope{events: allEvents(t)}, &waitState{Report: 10}, 0).run(context.Background())
+	if err != nil || code != 0 || len(out.Events) != 1 || out.Events[0].Job != 99 {
+		t.Fatalf("code %d err %v events %+v, want report 11 alone", code, err, out.Events)
+	}
+	after := api.Status{
+		Report:  &engine.StatusReport{EventID: 12, JobID: 100},
+		Reports: []engine.StatusReport{first, later},
+	}
+	r2 := &fakeWaitReader{polls: []api.Status{after}}
+	out2, code, err := testLoop(r2, waitScope{events: allEvents(t)}, cursorOf(t, out), 0).run(context.Background())
+	if err != nil || code != 0 || len(out2.Events) != 1 || out2.Events[0].Job != 100 {
+		t.Fatalf("code %d err %v events %+v, want report 12 alone", code, err, out2.Events)
+	}
+	r3 := &fakeWaitReader{polls: []api.Status{after}}
+	out3, code, err := testLoop(r3, waitScope{events: allEvents(t)}, cursorOf(t, out2), time.Minute).run(context.Background())
+	if err != nil || code != waitExitTimeout {
+		t.Fatalf("code %d err %v events %+v, want a timeout: both reports were delivered", code, err, out3.Events)
 	}
 }
 
@@ -277,6 +406,196 @@ func TestWaitCoolingBlocksPlan(t *testing.T) {
 	}
 }
 
+func heldCooling(id, taskID int64, agent, until string) engine.HeldJob {
+	return engine.HeldJob{ID: id, TaskID: taskID, Kind: "work", Layer: "cooling", Agent: agent, Until: until}
+}
+
+func coolingEvent(agent string, task, plan, job int64, until string) waitEvent {
+	return waitEvent{Event: waitCooling, Agent: agent, Task: task, Plan: plan, Job: job, Until: until, Reason: "a queued job waits for this cooling agent"}
+}
+
+// TestWaitCoolingAnotherPlansOlderJobDoesNotHideWatchedWork: plan 2's
+// job is held on the cooling agent first and plan 1's starts waiting
+// later; `wait --plan 1` (and `--task 4`) names plan 1's own job, not
+// the older out-of-scope one the status lists first.
+func TestWaitCoolingAnotherPlansOlderJobDoesNotHideWatchedWork(t *testing.T) {
+	plans := []engine.StatusPlan{plan(1, "active", task(4, "ready")), plan(2, "active", task(5, "ready"))}
+	other := heldCooling(70, 5, "claude/opus", "2026-12-02T11:00:00Z")
+	own := heldCooling(71, 4, "claude/opus", "2026-12-02T11:00:00Z")
+	blocked := api.Status{Plans: plans, Held: []engine.HeldJob{other, own}}
+	want := coolingEvent("claude/opus", 4, 1, 71, "2026-12-02T11:00:00Z")
+	for _, sc := range []waitScope{{plan: 1}, {task: 4}} {
+		sc.events = allEvents(t)
+		r := &fakeWaitReader{polls: []api.Status{{Plans: plans, Held: []engine.HeldJob{other}}, blocked}}
+		out, code, _ := testLoop(r, sc, nil, 10*time.Second).run(context.Background())
+		if code != 0 || len(out.Events) != 1 || out.Events[0] != want {
+			t.Fatalf("scope %+v: code %d, events %+v, want %+v", sc, code, out.Events, want)
+		}
+		// One wait period is reported once: the cursor the wait printed
+		// does not repeat the event.
+		r2 := &fakeWaitReader{polls: []api.Status{blocked}}
+		if out2, code, _ := testLoop(r2, sc, cursorOf(t, out), 10*time.Second).run(context.Background()); code != waitExitTimeout {
+			t.Fatalf("scope %+v: second wait = %d %+v, want a timeout", sc, code, out2.Events)
+		}
+	}
+}
+
+// TestWaitCoolingForemanTurnDoesNotHideWatchedWork: the same, with the
+// older held job a foreman turn — a job with no task.
+func TestWaitCoolingForemanTurnDoesNotHideWatchedWork(t *testing.T) {
+	plans := []engine.StatusPlan{plan(1, "active", task(4, "ready"))}
+	foreman := engine.HeldJob{ID: 70, Kind: "foreman", Layer: "cooling", Agent: "claude/opus", Until: "2026-12-02T11:00:00Z"}
+	own := heldCooling(71, 4, "claude/opus", "2026-12-02T11:00:00Z")
+	blocked := api.Status{Plans: plans, Held: []engine.HeldJob{foreman, own}}
+	r := &fakeWaitReader{polls: []api.Status{{Plans: plans, Held: []engine.HeldJob{foreman}}, blocked}}
+	out, code, _ := testLoop(r, waitScope{plan: 1, events: allEvents(t)}, nil, 10*time.Second).run(context.Background())
+	want := coolingEvent("claude/opus", 4, 1, 71, "2026-12-02T11:00:00Z")
+	if code != 0 || len(out.Events) != 1 || out.Events[0] != want {
+		t.Fatalf("code %d, events %+v, want %+v", code, out.Events, want)
+	}
+}
+
+// TestWaitCoolingWatchedWorkWaitingAtTheStartIsTheBaseline: without a
+// cursor, another plan's job already waiting for the agent is part of
+// the baseline; plan 1's job starting to wait later is reported.
+func TestWaitCoolingWatchedWorkWaitingAtTheStartIsTheBaseline(t *testing.T) {
+	plans := []engine.StatusPlan{plan(1, "active", task(4, "ready")), plan(2, "active", task(5, "ready"))}
+	other := heldCooling(70, 5, "claude/opus", "2026-12-02T11:00:00Z")
+	own := heldCooling(71, 4, "claude/opus", "2026-12-02T11:00:00Z")
+	r := &fakeWaitReader{polls: []api.Status{
+		{Plans: plans, Held: []engine.HeldJob{other}},
+		{Plans: plans, Held: []engine.HeldJob{other, own}},
+	}}
+	out, code, _ := testLoop(r, waitScope{plan: 1, events: allEvents(t)}, nil, 10*time.Second).run(context.Background())
+	want := coolingEvent("claude/opus", 4, 1, 71, "2026-12-02T11:00:00Z")
+	if code != 0 || len(out.Events) != 1 || out.Events[0] != want {
+		t.Fatalf("code %d, events %+v, want %+v", code, out.Events, want)
+	}
+}
+
+// TestWaitCoolingWatchedWorkAcrossCursorWaits: the same, over two waits
+// joined by --cursor: the first wait's cursor holds the other plan's
+// waiting task, and the second wait reports plan 1's job that started
+// waiting in between.
+func TestWaitCoolingWatchedWorkAcrossCursorWaits(t *testing.T) {
+	plans := []engine.StatusPlan{plan(1, "active", task(4, "ready")), plan(2, "active", task(5, "ready"))}
+	other := heldCooling(70, 5, "claude/opus", "2026-12-02T11:00:00Z")
+	own := heldCooling(71, 4, "claude/opus", "2026-12-02T11:00:00Z")
+	sc := waitScope{plan: 1, events: allEvents(t)}
+	r1 := &fakeWaitReader{polls: []api.Status{{Plans: plans, Held: []engine.HeldJob{other}}}}
+	out1, code1, _ := testLoop(r1, sc, nil, 10*time.Second).run(context.Background())
+	if code1 != waitExitTimeout {
+		t.Fatalf("first wait = %d %+v, want a timeout: only another plan's job waits", code1, out1.Events)
+	}
+	blocked := api.Status{Plans: plans, Held: []engine.HeldJob{other, own}}
+	r2 := &fakeWaitReader{polls: []api.Status{blocked}}
+	out2, code2, _ := testLoop(r2, sc, cursorOf(t, out1), 10*time.Second).run(context.Background())
+	want := coolingEvent("claude/opus", 4, 1, 71, "2026-12-02T11:00:00Z")
+	if code2 != 0 || len(out2.Events) != 1 || out2.Events[0] != want {
+		t.Fatalf("second wait = %d %+v, want %+v", code2, out2.Events, want)
+	}
+}
+
+// TestWaitCoolingOutOfScopeHeldGivesNoEvent: only a job of another plan
+// waits for the agent; the scoped wait has nothing to say.
+func TestWaitCoolingOutOfScopeHeldGivesNoEvent(t *testing.T) {
+	plans := []engine.StatusPlan{plan(1, "active", task(4, "ready")), plan(2, "active", task(5, "ready"))}
+	other := heldCooling(70, 5, "claude/opus", "2026-12-02T11:00:00Z")
+	blocked := api.Status{Plans: plans, Held: []engine.HeldJob{other}}
+	for _, sc := range []waitScope{{plan: 1}, {task: 4}} {
+		sc.events = allEvents(t)
+		r := &fakeWaitReader{polls: []api.Status{blocked}}
+		out, code, _ := testLoop(r, sc, nil, 10*time.Second).run(context.Background())
+		if code != waitExitTimeout || out.Event != waitTimeout {
+			t.Fatalf("scope %+v: code %d, events %+v, want a timeout with no event", sc, code, out.Events)
+		}
+	}
+}
+
+// TestWaitCoolingUnscopedOneEventPerAgent: without --plan or --task,
+// one event per agent for its first held job, and a cursor that saw it
+// does not repeat it.
+func TestWaitCoolingUnscopedOneEventPerAgent(t *testing.T) {
+	plans := []engine.StatusPlan{plan(1, "active", task(4, "ready")), plan(2, "active", task(6, "ready"))}
+	own := heldCooling(71, 4, "claude/opus", "2026-12-02T11:00:00Z")
+	other := heldCooling(72, 6, "codex/gpt-5", "2026-12-02T12:00:00Z")
+	blocked := api.Status{Plans: plans, Held: []engine.HeldJob{own, other}}
+	sc := waitScope{events: allEvents(t)}
+	r := &fakeWaitReader{polls: []api.Status{{Plans: plans}, blocked}}
+	out, code, _ := testLoop(r, sc, nil, 0).run(context.Background())
+	want := []waitEvent{
+		coolingEvent("claude/opus", 4, 1, 71, "2026-12-02T11:00:00Z"),
+		coolingEvent("codex/gpt-5", 6, 2, 72, "2026-12-02T12:00:00Z"),
+	}
+	if code != 0 || !reflect.DeepEqual(out.Events, want) {
+		t.Fatalf("code %d, events %+v, want %+v", code, out.Events, want)
+	}
+	r2 := &fakeWaitReader{polls: []api.Status{blocked}}
+	if out2, code, _ := testLoop(r2, sc, cursorOf(t, out), 10*time.Second).run(context.Background()); code != waitExitTimeout {
+		t.Fatalf("second wait = %d %+v, want a timeout", code, out2.Events)
+	}
+}
+
+// TestWaitCoolingOldCursorWithAgentNamesOnly: a cursor an older version
+// wrote names the agent without the waiting task ids; the watched work
+// still waiting is reported once more, and the new cursor it prints
+// carries the ids, so nothing repeats.
+func TestWaitCoolingOldCursorWithAgentNamesOnly(t *testing.T) {
+	plans := []engine.StatusPlan{plan(1, "active", task(4, "ready"))}
+	own := heldCooling(71, 4, "claude/opus", "2026-12-02T11:00:00Z")
+	blocked := api.Status{Plans: plans, Held: []engine.HeldJob{own}}
+	sc := waitScope{plan: 1, events: allEvents(t)}
+	old := &waitState{Cooling: []string{"claude/opus"}}
+	r := &fakeWaitReader{polls: []api.Status{blocked}}
+	out, code, _ := testLoop(r, sc, old, 10*time.Second).run(context.Background())
+	want := coolingEvent("claude/opus", 4, 1, 71, "2026-12-02T11:00:00Z")
+	if code != 0 || len(out.Events) != 1 || out.Events[0] != want {
+		t.Fatalf("code %d, events %+v, want %+v", code, out.Events, want)
+	}
+	r2 := &fakeWaitReader{polls: []api.Status{blocked}}
+	if out2, code, _ := testLoop(r2, sc, cursorOf(t, out), 10*time.Second).run(context.Background()); code != waitExitTimeout {
+		t.Fatalf("second wait = %d %+v, want a timeout", code, out2.Events)
+	}
+}
+
+// TestWaitCoolingTwoTasksOneEventNamesLowestJob: two of the watched
+// plan's tasks start waiting for the same agent in the same read; one
+// event names the held job with the lowest id, whatever order the
+// status listed them in.
+func TestWaitCoolingTwoTasksOneEventNamesLowestJob(t *testing.T) {
+	plans := []engine.StatusPlan{plan(1, "active", task(7, "ready"), task(8, "ready"))}
+	high := heldCooling(72, 8, "claude/opus", "2026-12-02T11:00:00Z")
+	low := heldCooling(71, 7, "claude/opus", "2026-12-02T11:00:00Z")
+	blocked := api.Status{Plans: plans, Held: []engine.HeldJob{high, low}}
+	r := &fakeWaitReader{polls: []api.Status{{Plans: plans}, blocked}}
+	out, code, _ := testLoop(r, waitScope{plan: 1, events: allEvents(t)}, nil, 10*time.Second).run(context.Background())
+	want := coolingEvent("claude/opus", 7, 1, 71, "2026-12-02T11:00:00Z")
+	if code != 0 || len(out.Events) != 1 || out.Events[0] != want {
+		t.Fatalf("code %d, events %+v, want the one event %+v", code, out.Events, want)
+	}
+}
+
+// TestWaitCoolingCursorCarriesAcrossPlans: the cursor a --plan 1 wait
+// wrote records every scope's waiting task ids, so a --plan 2 wait with
+// it still hears plan 2's work that started waiting in between.
+func TestWaitCoolingCursorCarriesAcrossPlans(t *testing.T) {
+	plans := []engine.StatusPlan{plan(1, "active", task(4, "ready")), plan(2, "active", task(5, "ready"))}
+	own1 := heldCooling(71, 4, "claude/opus", "2026-12-02T11:00:00Z")
+	own2 := heldCooling(80, 5, "claude/opus", "2026-12-02T11:00:00Z")
+	r1 := &fakeWaitReader{polls: []api.Status{{Plans: plans, Held: []engine.HeldJob{own1}}}}
+	out1, code1, _ := testLoop(r1, waitScope{plan: 1, events: allEvents(t)}, nil, 10*time.Second).run(context.Background())
+	if code1 != waitExitTimeout {
+		t.Fatalf("first wait = %d %+v, want a timeout: plan 1's job is the baseline", code1, out1.Events)
+	}
+	blocked := api.Status{Plans: plans, Held: []engine.HeldJob{own1, own2}}
+	r2 := &fakeWaitReader{polls: []api.Status{blocked}}
+	out2, code2, _ := testLoop(r2, waitScope{plan: 2, events: allEvents(t)}, cursorOf(t, out1), 10*time.Second).run(context.Background())
+	want := coolingEvent("claude/opus", 5, 2, 80, "2026-12-02T11:00:00Z")
+	if code2 != 0 || len(out2.Events) != 1 || out2.Events[0] != want {
+		t.Fatalf("second wait = %d %+v, want %+v", code2, out2.Events, want)
+	}
+}
+
 // --for selects events: a report wanted alone lets a task finishing pass.
 func TestWaitFor(t *testing.T) {
 	ev, err := parseWaitFor("report")
@@ -301,7 +620,7 @@ func TestWaitFor(t *testing.T) {
 func TestWaitSchema(t *testing.T) {
 	out := waitOutput{Event: waitReport, At: "2026-12-02T10:00:00Z", Cursor: "c",
 		Events: []waitEvent{{Event: waitReport, Plan: 1, Task: 2, Job: 3, Project: 4, Kind: "task", State: "done", From: "running",
-			Title: "t", Reason: "r", Agent: "a/b", Until: "u", Head: "h", Truncated: true, Command: "brigada report --job 3"}},
+			Title: "t", Reason: "r", Agent: "a/b", Until: "u", WaitsOn: 5, Ended: "landed", Head: "h", Truncated: true, Command: "brigada report --job 3"}},
 		NeedsYou: []engine.NeedsYouItem{{Kind: "plan", ID: 1, State: "pending_approval", Title: "t"}}}
 	b, err := json.Marshal(out)
 	if err != nil {
@@ -317,13 +636,13 @@ func TestWaitSchema(t *testing.T) {
 		}
 	}
 	got := m["events"].([]any)[0].(map[string]any)
-	for _, k := range []string{"event", "plan", "task", "job", "project", "kind", "state", "from", "title", "reason", "agent", "until", "head", "truncated", "command"} {
+	for _, k := range []string{"event", "plan", "task", "job", "project", "kind", "state", "from", "title", "reason", "agent", "until", "waits_on", "ended", "head", "truncated", "command"} {
 		if _, ok := got[k]; !ok {
 			t.Errorf("event lacks %q: %s", k, b)
 		}
 	}
-	if len(got) != 15 {
-		t.Errorf("event has %d fields, want the 15 documented: %v", len(got), got)
+	if len(got) != 17 {
+		t.Errorf("event has %d fields, want the 17 documented: %v", len(got), got)
 	}
 	ny := m["needs_you"].([]any)[0].(map[string]any)
 	for _, k := range []string{"kind", "id", "state", "title"} {
@@ -332,13 +651,10 @@ func TestWaitSchema(t *testing.T) {
 		}
 	}
 	// Every event name is one the guide lists.
-	guide, err := os.ReadFile(docPath("docs/GUIDE.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{waitPlanAwaitingApproval, waitPlanFinished, waitTaskFinished, waitTaskNeedsHelp, waitReport,
+	guide := guideCorpus(t)
+	for _, name := range []string{waitPlanAwaitingApproval, waitPlanFinished, waitTaskFinished, waitTaskNeedsHelp, waitWaitOver, waitReport,
 		waitNeedsYou, waitRunnerDown, waitCooling, waitEngineDown, waitTimeout} {
-		if !strings.Contains(string(guide), "`"+name+"`") {
+		if !strings.Contains(guide, "`"+name+"`") {
 			t.Errorf("GUIDE.md does not document the event %q", name)
 		}
 	}
@@ -508,6 +824,9 @@ func TestWaitAndReportOverTheAPI(t *testing.T) {
 	if len(sj.Reports) != 1 || sj.Reports[0].Text != report || sj.Reports[0].JobID != 41 || sj.Report == nil || sj.Report.EventID != sj.Reports[0].EventID {
 		t.Errorf("status --json reports = %+v, report = %+v; want the whole report, its event id on both", sj.Reports, sj.Report)
 	}
+	if wantPreview := "Plan 1 is done.\nline 2\nline 3\nline 4\nline 5… (full: brigada history --job 41)"; sj.Report.Text != wantPreview {
+		t.Errorf("status --json report.text = %q, want the five-line preview with the exact pointer:\n%q", sj.Report.Text, wantPreview)
+	}
 	if sj.NeedsYou == nil {
 		t.Error("status --json has no needs_you list")
 	}
@@ -563,7 +882,7 @@ func TestWaitScopedPlanFinishedLongAgo(t *testing.T) {
 	windowed := api.Status{Plans: []engine.StatusPlan{plan(5, "done"), plan(6, "done"), plan(7, "done")},
 		Report: &engine.StatusReport{EventID: 30}}
 	full := api.Status{Plans: append([]engine.StatusPlan{plan(1, "cancelled")}, windowed.Plans...),
-		Reports: []engine.StatusReport{{EventID: 31, JobID: 9, Text: "not news"}}}
+		Reports: []engine.StatusReport{{EventID: 30, JobID: 9, Text: "not news"}}}
 	r := &fakeWaitReader{polls: []api.Status{windowed, full}}
 	out, code, err := testLoop(r, waitScope{plan: 1, events: allEvents(t)}, nil, 0).run(context.Background())
 	if err != nil || code != 0 {
@@ -574,6 +893,34 @@ func TestWaitScopedPlanFinishedLongAgo(t *testing.T) {
 	}
 	if len(out.Events) != 1 || out.Events[0].Event != waitPlanFinished || out.Events[0].Plan != 1 {
 		t.Fatalf("events = %+v, want plan 1 finished alone", out.Events)
+	}
+}
+
+// TestWaitReportDuringFullReadDelivered covers a report that lands between
+// a cursorless wait's first status read and its full read: it is after the
+// baseline, so this wait delivers it and the next does not.
+func TestWaitReportDuringFullReadDelivered(t *testing.T) {
+	windowed := api.Status{Plans: []engine.StatusPlan{plan(5, "done"), plan(6, "done"), plan(7, "done")},
+		Report: &engine.StatusReport{EventID: 30, JobID: 8}}
+	full := api.Status{Plans: append([]engine.StatusPlan{plan(1, "cancelled")}, windowed.Plans...),
+		Report:  &engine.StatusReport{EventID: 31, JobID: 9},
+		Reports: []engine.StatusReport{{EventID: 31, JobID: 9, Text: "turn"}}}
+	sc := waitScope{plan: 1, events: allEvents(t)}
+	r := &fakeWaitReader{polls: []api.Status{windowed, full}}
+	out, code, err := testLoop(r, sc, nil, 0).run(context.Background())
+	if err != nil || code != 0 {
+		t.Fatalf("run = %d, %v", code, err)
+	}
+	if len(out.Events) != 2 || out.Events[0].Event != waitPlanFinished || out.Events[1].Event != waitReport || out.Events[1].Job != 9 {
+		t.Fatalf("events = %+v, want plan 1 finished and report 31", out.Events)
+	}
+	if got := cursorOf(t, out).Report; got != 31 {
+		t.Errorf("cursor report = %d, want the delivered 31", got)
+	}
+	r2 := &fakeWaitReader{polls: []api.Status{windowed, full}}
+	out2, code, err := testLoop(r2, sc, cursorOf(t, out), time.Minute).run(context.Background())
+	if err != nil || code != waitExitTimeout {
+		t.Fatalf("code %d err %v events %+v, want a timeout: report 31 was delivered", code, err, out2.Events)
 	}
 }
 
@@ -642,5 +989,56 @@ func TestWaitFullReadFailure(t *testing.T) {
 	out2, code, _ := testLoop(r2, waitScope{events: allEvents(t)}, cursorOf(t, out), 0).run(context.Background())
 	if code != 0 || len(out2.Events) != 1 || out2.Events[0].Event != waitPlanFinished || out2.Events[0].Plan != 1 {
 		t.Fatalf("code %d events %+v, want plan 1 finished", code, out2.Events)
+	}
+}
+
+// TestWaitReportsAHeldRelease: the entry is a needs-you event naming the
+// release, with its whole line, and the cursor reports it once.
+func TestWaitReportsAHeldRelease(t *testing.T) {
+	entry := engine.NeedsYouItem{Kind: "release", ID: 5, State: "held", Title: "https://example.invalid/r.git",
+		Reason: "release 5: staging@0123456789ab -> main, CI green, requested by the user; release: brigada release approve 5; reject: brigada release reject 5"}
+	held := api.Status{NeedsYou: []engine.NeedsYouItem{entry}}
+	sc := waitScope{events: allEvents(t)}
+	r := &fakeWaitReader{polls: []api.Status{{}, held}}
+	out, code, err := testLoop(r, sc, nil, time.Minute).run(context.Background())
+	want := waitEvent{Event: waitNeedsYou, Kind: "release", State: "held", Title: entry.Title, Reason: entry.Reason, Release: 5}
+	if err != nil || code != 0 || len(out.Events) != 1 || out.Events[0] != want {
+		t.Fatalf("code %d err %v events %+v, want %+v", code, err, out.Events, want)
+	}
+	again := &fakeWaitReader{polls: []api.Status{held}}
+	if out, code, _ := testLoop(again, sc, cursorOf(t, out), time.Minute).run(context.Background()); code != waitExitTimeout || len(out.NeedsYou) != 1 {
+		t.Fatalf("code %d out %+v, want a timeout listing the standing entry", code, out)
+	}
+}
+
+// TestWaitReportsTheAbandonedDrain: the engine's entry is a new needs-you
+// event under every scope, as a broken agent's is, with its whole reason;
+// a cursor that has seen it does not report it again.
+func TestWaitReportsTheAbandonedDrain(t *testing.T) {
+	entry := engine.NeedsYouItem{Kind: "engine", ID: 12, State: "abandoned_drain", Title: "the engine",
+		Reason: "a drain paused the engine at 2026-12-02T09:00:00.000000000Z and never stopped it; 2 queued jobs held: `brigada start` or `brigada resume`"}
+	quiet := api.Status{Plans: []engine.StatusPlan{plan(1, "active", task(3, "running"))}}
+	raised := quiet
+	raised.NeedsYou = []engine.NeedsYouItem{entry}
+	want := waitEvent{Event: waitNeedsYou, Kind: "engine", State: "abandoned_drain", Title: "the engine", Reason: entry.Reason}
+	for name, sc := range map[string]waitScope{
+		"unscoped":    {events: allEvents(t)},
+		"plan scoped": {events: allEvents(t), plan: 1},
+		"task scoped": {events: allEvents(t), task: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// New while waiting: a quiet status, then the entry.
+			r := &fakeWaitReader{polls: []api.Status{quiet, raised}}
+			out, code, err := testLoop(r, sc, nil, time.Minute).run(context.Background())
+			if err != nil || code != 0 || len(out.Events) != 1 || out.Events[0] != want {
+				t.Fatalf("code %d err %v events %+v, want %+v", code, err, out.Events, want)
+			}
+			// Seen: the cursor holds it and the wait times out.
+			r2 := &fakeWaitReader{polls: []api.Status{raised}}
+			out2, code, _ := testLoop(r2, sc, cursorOf(t, out), time.Minute).run(context.Background())
+			if code != waitExitTimeout || len(out2.NeedsYou) != 1 {
+				t.Fatalf("code %d out %+v, want a timeout listing the standing entry", code, out2)
+			}
+		})
 	}
 }

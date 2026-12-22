@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +21,33 @@ func column(row, sub string) int {
 		return -1
 	}
 	return utf8.RuneCountInString(row[:i])
+}
+
+// TestTopJobRowsDoNotNameTheRole: a job without a task keeps `job #N`
+// in the title cell even when its JSON carries a role name.
+func TestTopJobRowsDoNotNameTheRole(t *testing.T) {
+	plain := term.New(logo.Caps{UTF8: true})
+	var j engine.StatusJob
+	if err := json.Unmarshal([]byte(`{"id":60,"kind":"role","role":"product","status":"running"}`), &j); err != nil {
+		t.Fatalf("unmarshal the running job: %v", err)
+	}
+	if row := topRunningRow(j, "", topNow, plain, "▸"); row.title != fmt.Sprintf("job #%d", 60) {
+		t.Errorf("running row title = %q, want job #60 without the role", row.title)
+	}
+	var h engine.HeldJob
+	if err := json.Unmarshal([]byte(`{"id":61,"kind":"role","role":"product","layer":"runner"}`), &h); err != nil {
+		t.Fatalf("unmarshal the held job: %v", err)
+	}
+	if row := topHeldRow(h, "", plain); row.title != fmt.Sprintf("job #%d", 61) {
+		t.Errorf("held row title = %q, want job #61 without the role", row.title)
+	}
+	var f engine.StatusJob
+	if err := json.Unmarshal([]byte(`{"id":62,"kind":"foreman","status":"running"}`), &f); err != nil {
+		t.Fatalf("unmarshal the foreman job: %v", err)
+	}
+	if row := topRunningRow(f, "", topNow, plain, "▸"); row.title != fmt.Sprintf("job #%d", 62) {
+		t.Errorf("foreman row title = %q, want it unchanged", row.title)
+	}
 }
 
 // TestTopJobColumnsLineUp: the running rows of a box share their columns —

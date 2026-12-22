@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -18,6 +19,13 @@ func TestMessage(t *testing.T) {
 			ev:    Event{Kind: KindPlanAwaitingApproval, PlanID: 9, Reason: "6 tasks, over the limit of 5"},
 			title: "brigada",
 			body:  "plan #9 needs your approval: 6 tasks, over the limit of 5: `brigada plan approve 9` or `brigada plan reject 9`",
+			ok:    true,
+		},
+		{
+			name:  "an abandoned drain speaks with the entry's text",
+			ev:    Event{Kind: KindDrainAbandoned, Reason: "a drain paused the engine at 2026-11-09T10:00:00.000000000Z and never stopped it; 2 queued jobs held: `brigada start` or `brigada resume`"},
+			title: "brigada",
+			body:  "a drain paused the engine at 2026-11-09T10:00:00.000000000Z and never stopped it; 2 queued jobs held: `brigada start` or `brigada resume`",
 			ok:    true,
 		},
 		{
@@ -128,6 +136,20 @@ func TestMessage(t *testing.T) {
 			ev:    Event{Kind: KindTaskOutOfRounds, Parked: true, ParkedAtUser: true, TaskID: 8, Reason: "fix rounds spent"},
 			title: "brigada",
 			body:  "task #8 needs you: fix rounds spent",
+			ok:    true,
+		},
+		{
+			name:  "foreman limited, reset time known",
+			ev:    Event{Kind: KindForemanLimited, Reason: "2026-10-21T18:00:00Z"},
+			title: "brigada",
+			body:  "the foreman hit its limit (until 2026-10-21T18:00:00Z): wait, or switch it with `brigada project foreman`",
+			ok:    true,
+		},
+		{
+			name:  "foreman limited, no reset time known",
+			ev:    Event{Kind: KindForemanLimited},
+			title: "brigada",
+			body:  "the foreman hit its limit (reset time unknown): its work does not resume by itself; switch it with `brigada project foreman`",
 			ok:    true,
 		},
 		{
@@ -309,6 +331,8 @@ func TestReasonOf(t *testing.T) {
 		{"the budget spent without a count keeps the window", KindForemanWakeBudgetSpent,
 			`{"until":"2026-10-17T00:00:00.000000000Z"}`, "resets 2026-10-17T00:00:00.000000000Z"},
 		{"the budget spent that names nothing yields nothing", KindForemanWakeBudgetSpent, `{"reason":"tail"}`, ""},
+		{"an abandoned drain reads the entry's text", KindDrainAbandoned,
+			"{\"since\":\"2026-11-09T10:00:00.000000000Z\",\"count\":2,\"reason\":\"a drain paused the engine at 2026-11-09T10:00:00.000000000Z and never stopped it; 2 queued jobs held: `brigada start` or `brigada resume`\"}", "a drain paused the engine at 2026-11-09T10:00:00.000000000Z and never stopped it; 2 queued jobs held: `brigada start` or `brigada resume`"},
 		{"reason for the rest", KindTaskCheckFailed,
 			`{"reason":"exit 3\nboom"}`, "exit 3 boom"},
 		{"status-only payload yields nothing", KindTaskFailed, `{"status":"needs_foreman"}`, ""},
@@ -321,5 +345,108 @@ func TestReasonOf(t *testing.T) {
 				t.Errorf("reasonOf = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestMessageReleaseHeldText: every hold notifies, whoever asked — the
+// line names the release, the branches and both commands, with the
+// changed gate's reason and an unclear push's words when they stand,
+// and never the CI page. Long branch names give way to the limit; the
+// id and both commands stay whole, also with a four-digit id.
+func TestMessageReleaseHeldText(t *testing.T) {
+	held := func(payload string) (string, string, bool) {
+		return Message(Event{Kind: KindReleaseHeld, Reason: reasonOf(KindReleaseHeld, payload)})
+	}
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	payload := func(id int64, land, def, reason string, unclear bool) string {
+		return fmt.Sprintf(`{"release":%d,"sha":%q,"commit":"fedcba9876543210fedcba9876543210fedcba98","land_target":%q,"default_branch":%q,"ci_url":"https://ci.example.invalid/1","reason":%q,"push_unclear":%v}`,
+			id, sha, land, def, reason, unclear)
+	}
+	commands := func(id int64) string {
+		return fmt.Sprintf("`brigada release approve %d` or `brigada release reject %d`", id, id)
+	}
+	ask := "release 5 needs your approval: staging@0123456789ab -> main: " + commands(5)
+	for _, c := range []struct{ name, payload, want string }{
+		{"ask", payload(5, "staging", "main", "gate_release is ask", false), ask},
+		{"never", payload(5, "staging", "main", "gate_release is now never", false), ask + "; gate_release is now never"},
+		{"never with an unclear push", payload(5, "staging", "main", "gate_release is now never", true),
+			ask + "; gate_release is now never; an earlier push may have gone through"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			title, body, ok := held(c.payload)
+			if !ok || title != "brigada" || body != c.want {
+				t.Errorf("Message = %q, %q, %v, want %q, %q, true", title, body, ok, "brigada", c.want)
+			}
+			if strings.Contains(body, "ci.example.invalid") {
+				t.Errorf("body = %q, want the CI page left out", body)
+			}
+		})
+	}
+	for _, id := range []int64{5, 1234} {
+		t.Run(fmt.Sprintf("long names, id %d", id), func(t *testing.T) {
+			long := strings.Repeat("a-very-long-branch-name/", 10)
+			_, body, ok := held(payload(id, long, long, "gate_release is now never", true))
+			if !ok {
+				t.Fatal("a hold with long names must still notify")
+			}
+			if len(body) > bodyLimit {
+				t.Errorf("body is %d bytes, want at most %d: %q", len(body), bodyLimit, body)
+			}
+			if !strings.HasPrefix(body, fmt.Sprintf("release %d needs your approval: ", id)) ||
+				!strings.Contains(body, commands(id)) ||
+				!strings.Contains(body, "@"+sha[:12]+" -> ") ||
+				!strings.HasSuffix(body, "; gate_release is now never; an earlier push may have gone through") {
+				t.Errorf("body = %q, want the id, the sha, both commands and the fixed words whole", body)
+			}
+		})
+	}
+}
+
+// TestMessagePlanAwaitingApprovalLongReason: a long reason is cut to the
+// room the fixed words and both commands leave, so the commands stay
+// whole within the limit; a short reason reads byte for byte as before.
+func TestMessagePlanAwaitingApprovalLongReason(t *testing.T) {
+	long := "6 tasks, over the limit of 5; protected paths: " + strings.Repeat("protected/path ", 40)
+	_, body, ok := Message(Event{Kind: KindPlanAwaitingApproval, PlanID: 9, Reason: long})
+	if !ok {
+		t.Fatal("a long reason must still notify")
+	}
+	if len(body) > bodyLimit {
+		t.Errorf("body is %d bytes, want at most %d: %q", len(body), bodyLimit, body)
+	}
+	if !strings.HasPrefix(body, "plan #9 needs your approval: ") ||
+		!strings.HasSuffix(body, "`brigada plan approve 9` or `brigada plan reject 9`") {
+		t.Errorf("body = %q, want both commands whole at the end", body)
+	}
+	_, short, ok := Message(Event{Kind: KindPlanAwaitingApproval, PlanID: 9, Reason: "6 tasks, over the limit of 5"})
+	if !ok || short != "plan #9 needs your approval: 6 tasks, over the limit of 5: `brigada plan approve 9` or `brigada plan reject 9`" {
+		t.Errorf("short reason = %q, %v, want today's text", short, ok)
+	}
+}
+
+// TestMessageAgentBrokenLongReason: a broken reason without its own
+// reset command is cut to the room the whole real-name command leaves;
+// a reason that ends in its own command keeps today's text byte for
+// byte.
+func TestMessageAgentBrokenLongReason(t *testing.T) {
+	long := strings.Repeat("provider error: 529 overloaded, try again later; ", 10)
+	payload := fmt.Sprintf(`{"harness":"claude","model":"sonnet","reason":%q}`, long)
+	ev := Event{Kind: KindAgentBroken, Reason: reasonOf(KindAgentBroken, payload), Harness: "claude", Model: "sonnet"}
+	_, body, ok := Message(ev)
+	if !ok {
+		t.Fatal("a long reason must still notify")
+	}
+	if len(body) > bodyLimit {
+		t.Errorf("body is %d bytes, want at most %d: %q", len(body), bodyLimit, body)
+	}
+	if !strings.HasPrefix(body, "agent broken, claude/sonnet: ") ||
+		!strings.HasSuffix(body, ": fix it, then `brigada agent reset claude/sonnet`") {
+		t.Errorf("body = %q, want the whole real-name command at the end", body)
+	}
+	setting := "unusable setting OPENCODE_CONFIG_CONTENT: not JSON; fix it, then `brigada agents reset opencode/m`"
+	payload = fmt.Sprintf(`{"harness":"opencode","model":"m","reason":%q}`, setting)
+	_, body, ok = Message(Event{Kind: KindAgentBroken, Reason: reasonOf(KindAgentBroken, payload)})
+	if !ok || body != "agent broken, "+setting {
+		t.Errorf("own-command reason = %q, %v, want today's text", body, ok)
 	}
 }

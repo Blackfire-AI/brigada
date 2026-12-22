@@ -310,3 +310,31 @@ func TestRetroLineRoundTripsAndStaysOptional(t *testing.T) {
 		t.Error("parse took retro: false")
 	}
 }
+
+// TestCommitLinesRoundTripAndStayOptional: commit_lines holds the lines
+// in order, quoted; a task with none writes no line and an empty list is
+// refused (§6.4).
+func TestCommitLinesRoundTripAndStayOptional(t *testing.T) {
+	p := goldenPlan()
+	p.Tasks[0].CommitLines = []string{"Refs o/r#6", `say "a, b" [c]`}
+	data, err := Render(p)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	back, err := Parse(data)
+	if err != nil || !reflect.DeepEqual(back.Tasks[0].CommitLines, p.Tasks[0].CommitLines) {
+		t.Errorf("parsed commit_lines = %q, %v", back.Tasks[0].CommitLines, err)
+	}
+	plain, err := Render(goldenPlan())
+	if err != nil || strings.Contains(string(plain), "    commit_lines:") {
+		t.Errorf("a plan with no commit lines renders one (err %v):\n%s", err, plain)
+	}
+	p.Tasks[0].CommitLines = []string{"x"}
+	data, err = Render(p)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if _, err := Parse([]byte(strings.Replace(string(data), `commit_lines: ["x"]`, "commit_lines: []", 1))); err == nil {
+		t.Error("parse took an empty commit_lines list")
+	}
+}

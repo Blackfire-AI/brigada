@@ -38,7 +38,7 @@ func seedLandRejected(t *testing.T, e *env, plan int64) int64 {
 		t.Fatalf("encode the stored verdict: %v", err)
 	}
 	for _, kind := range []string{"work", "review"} {
-		result := `{"result":"{}"}`
+		result := `{"result":"{\"status\":\"done\",\"commit_message\":\"feat: add the thing\"}"}`
 		if kind == "review" {
 			result = string(stored)
 		}
@@ -173,5 +173,36 @@ func TestTaskLandRetryRefused(t *testing.T) {
 	}
 	if code, _, _ = e.do(http.MethodPost, "/v1/tasks/99999/land-retry", "foreman1", "", []byte(`{}`)); code != http.StatusNotFound {
 		t.Errorf("retry a missing task: %d, want 404", code)
+	}
+}
+
+// TestTaskCommitMessage: /v1/tasks/{id}/commit-message records the
+// message of a task parked for a missing one and queues its landing; any
+// other park is refused (§7.1).
+func TestTaskCommitMessage(t *testing.T) {
+	e := newEnv(t)
+	post := func(task int64) (int, string) {
+		code, _, data := e.do(http.MethodPost, fmt.Sprintf("/v1/tasks/%d/commit-message", task), "foreman1", "",
+			[]byte(`{"message":"feat: by hand"}`))
+		return code, string(data)
+	}
+	other := seedParked(t, e, e.plan, "task_out_of_rounds", `{"reason":"spent"}`)
+	if code, data := post(other); code != http.StatusBadRequest || !strings.Contains(data, "needs_foreman") {
+		t.Errorf("another park: %d %s, want 400 naming the state", code, data)
+	}
+	task := seedLandRejected(t, e, e.plan)
+	e.exec(`UPDATE jobs SET result = '{"result":"{}"}' WHERE task_id = ? AND kind = 'work'`, task)
+	e.exec(`INSERT INTO events (kind, project_id, task_id, payload, created_at)
+		VALUES ('task_no_commit_message', (SELECT project_id FROM plans WHERE id = ?), ?, '{}', ?)`, e.plan, task, seedTS)
+	e.exec(`UPDATE tasks SET commit_lines = '["Refs org/r#6"]' WHERE id = ?`, task)
+	if code, data := post(task); code != http.StatusBadRequest || !strings.Contains(data, `Refs org/r#6`) {
+		t.Errorf("message without the line: %d %s, want 400 naming it", code, data)
+	}
+	e.exec(`UPDATE tasks SET commit_lines = '[]' WHERE id = ?`, task)
+	if code, data := post(task); code != http.StatusOK || !strings.Contains(data, `"queued"`) {
+		t.Fatalf("commit message: %d %s, want 200 queued", code, data)
+	}
+	if n := countJobs(t, e, task); n != 3 {
+		t.Errorf("jobs = %d, want the seeded two and the land job", n)
 	}
 }

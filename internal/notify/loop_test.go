@@ -3,10 +3,14 @@ package notify
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Blackfire-AI/brigada/internal/store"
 )
@@ -124,6 +128,134 @@ func TestLoopFailingNotifierDoesNotStall(t *testing.T) {
 	notes := fake.Notes()
 	if len(notes) != 4 || notes[3] != (Note{"brigada", "task #1 needs you: still down"}) {
 		t.Fatalf("notes %v, want only the new event after the cursor", notes)
+	}
+}
+
+// TestLoopRefusedSettingKeepsItsResetCommand: the banner of an agent
+// broken for a setting names the variable and ends with the whole reset
+// command, however long the text and with a long model name; only the text
+// between them is cut. Every other broken reason keeps its old banner.
+func TestLoopRefusedSettingKeepsItsResetCommand(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t, ctx, filepath.Join(t.TempDir(), "store.db"))
+	defer st.Close()
+	seedProject(t, ctx, st)
+	fake := &Fake{}
+	loop := NewLoop(st, fake, nil)
+	banner := func(model, reason string) string {
+		t.Helper()
+		payload, err := json.Marshal(map[string]string{"harness": "opencode", "model": model, "reason": reason})
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendEvent(t, ctx, st, KindAgentBroken, 0, 0, string(payload))
+		if err := loop.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		notes := fake.Notes()
+		return notes[len(notes)-1].Body
+	}
+	const start = "agent broken, unusable setting OPENCODE_CONFIG_CONTENT: "
+	for _, model := range []string{"m", "opencode-go/glm-5.3", "a-vendor/" + strings.Repeat("long-model-", 7) + "name"} {
+		end := "; fix it, then `brigada agents reset opencode/" + model + "`"
+		for _, text := range []string{"not JSON", strings.Repeat("not valid JSON ", 40), strings.Repeat("кривой JSON ", 40)} {
+			body := banner(model, "unusable setting OPENCODE_CONFIG_CONTENT: "+text+end)
+			if !strings.HasPrefix(body, strings.TrimSpace(start)) || !strings.HasSuffix(body, end) || len(body) > bodyLimit || !utf8.ValidString(body) {
+				t.Errorf("body (%d bytes) = %q\nwant %q first, %q last, at most %d bytes", len(body), body, start, end, bodyLimit)
+			}
+		}
+		if len(start)+len("not JSON")+len(end) <= bodyLimit {
+			if got, want := banner(model, "unusable setting OPENCODE_CONFIG_CONTENT: not JSON"+end), start+"not JSON"+end; got != want {
+				t.Errorf("body = %q\nwant   %q", got, want)
+			}
+		}
+	}
+	if got, want := banner("m", "auth"), "agent broken, opencode/m: auth: fix it, then `brigada agent reset opencode/m`"; got != want {
+		t.Errorf("body = %q\nwant   %q", got, want)
+	}
+	// The adapter's own Text for an unreadable OPENCODE_CONFIG_CONTENT
+	// (internal/adapter/opencode), with the agent opencode/opencode-go/
+	// glm-5.3: the restart stays named and the body ends with the whole
+	// reset command. This case passes on the old code too — nothing of
+	// this package changes with the adapter's wording.
+	const opencodeText = "correct it and restart brigada; not valid JSON (comments and trailing commas are not accepted), from the environment"
+	end := "; fix it, then `brigada agents reset opencode/opencode-go/glm-5.3`"
+	body := banner("opencode-go/glm-5.3", "unusable setting OPENCODE_CONFIG_CONTENT: "+opencodeText+end)
+	if !strings.Contains(body, "correct it and restart brigada") || !strings.HasSuffix(body, end) || len(body) > bodyLimit {
+		t.Errorf("body (%d bytes) = %q\nwant the restart kept and %q last, at most %d bytes", len(body), body, end, bodyLimit)
+	}
+}
+
+// TestLoopCLITooOldKeepsItsResetCommand: the banner of an agent broken
+// because Claude Code is too old names the pair and ends with the whole
+// update-and-reset command, without a second command or a pair prefix.
+func TestLoopCLITooOldKeepsItsResetCommand(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t, ctx, filepath.Join(t.TempDir(), "store.db"))
+	defer st.Close()
+	seedProject(t, ctx, st)
+	fake := &Fake{}
+	loop := NewLoop(st, fake, nil)
+	for _, model := range []string{"opus", "a-vendor/" + strings.Repeat("long-model-", 7) + "name"} {
+		reason := "CLI too old: Claude Code has no `--tools`, which limits a turn's tools; update it, then `brigada agents reset claude/" + model + "`"
+		payload, err := json.Marshal(map[string]string{"harness": "claude", "model": model, "reason": reason})
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendEvent(t, ctx, st, KindAgentBroken, 0, 0, string(payload))
+		if err := loop.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		notes := fake.Notes()
+		body := notes[len(notes)-1].Body
+		end := "; update it, then `brigada agents reset claude/" + model + "`"
+		if !strings.HasPrefix(body, "agent broken, CLI too old:") || !strings.HasSuffix(body, end) || len(body) > bodyLimit {
+			t.Errorf("body (%d bytes) = %q, want the update-and-reset command whole and once", len(body), body)
+		}
+	}
+}
+
+// TestLoopRefusedHarnessKeepsItsResetCommand: the banner of an agent
+// broken for a harness brigada refuses whole starts with the adapter's
+// words and ends with the whole way back, for a short and a long model
+// name; it says "fix it" nowhere, and carries exactly one reset command.
+// The text is the dsh adapter's own (internal/adapter/dsh) and the ending
+// the engine's (internal/engine): the literals are copied, as neither
+// package is imported here.
+func TestLoopRefusedHarnessKeepsItsResetCommand(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t, ctx, filepath.Join(t.TempDir(), "store.db"))
+	defer st.Close()
+	seedProject(t, ctx, st)
+	fake := &Fake{}
+	loop := NewLoop(st, fake, nil)
+	const text = "unusable setting harness=dsh: run this agent on another harness (claude, codex, kimi, opencode or qwen-code); brigada refuses every dsh job until a verified isolation mechanism exists, because it cannot isolate the dsh CLI from the user's own dsh configuration and an unisolated job never runs"
+	const middle = "; the agent stays out of rotation until brigada can isolate this harness"
+	const start = "agent broken, unusable setting harness=dsh:"
+	for _, model := range []string{"deepseek-flash", "a-vendor/" + strings.Repeat("long-model-", 7) + "name"} {
+		end := "; once one exists, bring it back with `brigada agents reset dsh/" + model + "`"
+		reason := text + middle + end
+		payload, err := json.Marshal(map[string]string{"harness": "dsh", "model": model, "reason": reason})
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendEvent(t, ctx, st, KindAgentBroken, 0, 0, string(payload))
+		if err := loop.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		notes := fake.Notes()
+		body := notes[len(notes)-1].Body
+		// The adapter's words are cut to the room the ending leaves, so
+		// only their start is pinned; the ending is pinned whole.
+		if !strings.HasPrefix(body, start) || !strings.HasSuffix(body, end) {
+			t.Errorf("body (%d bytes) = %q\nwant %q first, %q last", len(body), body, start, end)
+		}
+		if strings.Contains(body, "fix it") || strings.Count(body, "`brigada agent") != 1 {
+			t.Errorf("body = %q\nwant no \"fix it\" and exactly one reset command", body)
+		}
+		if !utf8.ValidString(body) || len(body) > bodyLimit {
+			t.Errorf("body (%d bytes, valid UTF-8 %t) is not valid UTF-8 within %d bytes: %q", len(body), utf8.ValidString(body), bodyLimit, body)
+		}
 	}
 }
 
@@ -445,5 +577,113 @@ func TestLoopPlanUnattendedDelivery(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("note %d = %+v, want %+v", i, got[i], want[i])
 		}
+	}
+}
+
+// TestLoopReleaseHeldOnce: a held release raises one banner and one
+// webhook post per hold; a second hold after an approval raises a
+// second, and a later flush or a fresh loop over the same store (an
+// engine restart) repeats nothing.
+func TestLoopReleaseHeldOnce(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "store.db")
+	st := openStore(t, ctx, path)
+	seedProject(t, ctx, st)
+	r := newRelay(t)
+	fake := &Fake{}
+	loop := NewLoop(st, fake, nil).WithWebhook(r.hook())
+	payload := `{"release":5,"sha":"0123456789abcdef0123456789abcdef01234567","commit":"fedcba9876543210fedcba9876543210fedcba98","land_target":"staging","default_branch":"main","reason":"gate_release is ask"}`
+	want := "release 5 needs your approval: staging@0123456789ab -> main: `brigada release approve 5` or `brigada release reject 5`"
+	appendEvent(t, ctx, st, KindReleaseHeld, 1, 0, payload)
+	if err := loop.Flush(ctx); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if notes := fake.Notes(); len(notes) != 1 || notes[0] != (Note{"brigada", want}) {
+		t.Fatalf("notes = %v, want one hold banner", notes)
+	}
+	waitFor(t, "the hold's one post", func() bool { return len(r.received()) >= 1 })
+	if posts := r.received(); len(posts) != 1 || posts[0].Body.Kind != "release_held" || posts[0].Body.Text != want {
+		t.Fatalf("posts = %+v, want one post of the banner's line", posts)
+	}
+
+	// A later flush repeats nothing.
+	if err := loop.Flush(ctx); err != nil {
+		t.Fatalf("second flush: %v", err)
+	}
+	if n := fake.Notes(); len(n) != 1 {
+		t.Fatalf("second flush delivered %d more: %v", len(n)-1, n)
+	}
+
+	// A fresh loop over the same store repeats nothing.
+	st.Close()
+	st = openStore(t, ctx, path)
+	defer st.Close()
+	fresh := &Fake{}
+	loop = NewLoop(st, fresh, nil).WithWebhook(r.hook())
+	if err := loop.Flush(ctx); err != nil {
+		t.Fatalf("flush after restart: %v", err)
+	}
+	if n := fresh.Notes(); len(n) != 0 {
+		t.Fatalf("restart re-notified %v, want nothing old", n)
+	}
+	if p := r.received(); len(p) != 1 {
+		t.Fatalf("restart re-posted %d, want nothing old", len(p)-1)
+	}
+
+	// A second hold after an approval notifies again.
+	appendEvent(t, ctx, st, "release_approved", 1, 0, `{"release":5}`)
+	appendEvent(t, ctx, st, KindReleaseHeld, 1, 0, strings.Replace(payload, `"gate_release is ask"`, `"gate_release is now never"`, 1))
+	if err := loop.Flush(ctx); err != nil {
+		t.Fatalf("flush the second hold: %v", err)
+	}
+	want2 := want + "; gate_release is now never"
+	if notes := fresh.Notes(); len(notes) != 1 || notes[0] != (Note{"brigada", want2}) {
+		t.Fatalf("notes = %v, want the second hold's banner alone", notes)
+	}
+	waitFor(t, "the second hold's post", func() bool { return len(r.received()) >= 2 })
+	if posts := r.received(); len(posts) != 2 || posts[1].Body.Text != want2 {
+		t.Fatalf("posts = %+v, want the second hold's one post", posts)
+	}
+}
+
+// TestLoopReleaseSettled: a release the user asked for raises one banner
+// saying how it ended, naming the commit; one a role asked for raises none.
+// After a push with no clear answer the banner says where the candidate may
+// be, whole, and an after_release command's output stays out of it.
+func TestLoopReleaseSettled(t *testing.T) {
+	ctx := context.Background()
+	long := strings.Repeat("long words ", 100)
+	for _, c := range []struct{ name, payload, want string }{
+		{"released", `{"caller":"user","release":5,"sha":"0123456789abcdef","commit":"fedcba9876543210","default_branch":"main","outcome":"released","reason":"` + long + `"}`,
+			"release 5: released 0123456789ab to main"},
+		{"never resolved", `{"caller":"user","release":5,"sha":"0123abc","default_branch":"main","outcome":"not_on_target","reason":"no such\ncommit"}`,
+			"release 5: not on target 0123abc: no such commit"},
+		{"after failed", `{"caller":"user","release":5,"sha":"0123abc","default_branch":"main","outcome":"released","after_release":"failed: exit 3: secret"}`,
+			"release 5: released 0123abc to main; after_release failed"},
+		{"after not run", `{"caller":"user","release":5,"sha":"0123abc","default_branch":"main","outcome":"released","after_release":"not run (after_release is no longer set)"}`,
+			"release 5: released 0123abc to main; after_release not run (after_release is no longer set)"},
+		{"unclear", `{"caller":"user","release":5,"sha":"0123abc","commit":"fedcba9876543210","default_branch":"main","outcome":"error","push_unclear":true,"reason":"the remote is away"}`,
+			"release 5: error 0123abc: main may already hold fedcba987654, look at that branch: the remote is away"},
+		{"unclear and gone", `{"caller":"user","release":5,"sha":"0123abc","commit":"fedcba9876543210","default_branch":"main","outcome":"push_refused","push_unclear":true,"reason":"` + long + `"}`,
+			"release 5: push refused 0123abc: main is not on the remote; an earlier push may have reached it with fedcba987654"},
+		{"a role's", `{"caller":"role","from":"a/lead","release":5,"sha":"0123abc","default_branch":"main","outcome":"red","reason":"why"}`, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st := openStore(t, ctx, filepath.Join(t.TempDir(), "store.db"))
+			defer st.Close()
+			seedProject(t, ctx, st)
+			appendEvent(t, ctx, st, KindReleaseSettled, 1, 0, c.payload)
+			fake := &Fake{}
+			if err := NewLoop(st, fake, nil).Flush(ctx); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			var want []Note
+			if c.want != "" {
+				want = []Note{{"brigada", c.want}}
+			}
+			if notes := fake.Notes(); !slices.Equal(notes, want) {
+				t.Errorf("notes = %v, want %v", notes, want)
+			}
+		})
 	}
 }

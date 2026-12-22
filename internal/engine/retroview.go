@@ -269,14 +269,9 @@ func (e *Engine) Retro(ctx context.Context, project, task int64) (RetroDetail, e
 				return err
 			}
 		}
-		var author string
-		err = tx.QueryRow(`SELECT COALESCE(result, '') FROM jobs
-			WHERE task_id = ? AND kind IN ('work', 'fix') AND status = ? ORDER BY id DESC LIMIT 1`, task, statusDone).Scan(&author)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("read the last author job of task %d: %w", task, err)
-		}
-		if wr, ok := parseWorkerResult(jobResultText(author)); ok {
-			out.CommitMessage = wr.CommitMessage
+		// The message that lands, read as the landing reads it (§7.1).
+		if out.CommitMessage, _, err = commitMessageTx(tx, task); err != nil {
+			return err
 		}
 		if out.Reviews, err = retroViewReviewsTx(tx, task); err != nil {
 			return err

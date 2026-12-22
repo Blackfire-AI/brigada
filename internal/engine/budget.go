@@ -12,7 +12,8 @@ import (
 // wakeDayBounds returns the UTC day window the wake budget counts in
 // (§4.3): its start — UTC midnight, the moment the count resets — and
 // its end, the reset time the event, the notification and the needs-you
-// entry carry.
+// entry carry, at which the sweep's resume round (resumeForemen) wakes
+// the foreman for the events that waited.
 func wakeDayBounds(now time.Time) (start, end time.Time) {
 	start = now.Truncate(24 * time.Hour)
 	return start, start.Add(24 * time.Hour)
@@ -41,6 +42,22 @@ func (e *Engine) foremanWakeBudgetTx(tx *sql.Tx, project int64) (budget int, set
 	return e.cfg.ForemanWakeBudget, false, nil
 }
 
+// countedForemanTurnsTx counts the project's foreman jobs created since
+// dayStart that the day's wake budget is charged for (§4.3): every one
+// but a turn the wake submitted with a user message in its prompt, which
+// its foreman_woken event records. foreman_inbox cannot tell later: a
+// row's job_id moves on redelivery and an attach clears it.
+func countedForemanTurnsTx(tx *sql.Tx, project int64, dayStart time.Time) (int, error) {
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs j WHERE j.project_id = ? AND j.kind = ? AND j.created_at >= ?
+		AND NOT EXISTS (SELECT 1 FROM events e WHERE e.job_id = j.id AND e.kind = ?
+			AND json_extract(e.payload, '$.carries_user') = 1)`,
+		project, KindForeman, fmtTime(dayStart), evForemanWoken).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count the day's foreman turns of project %d: %w", project, err)
+	}
+	return n, nil
+}
+
 // WakeBudgetInfo is one project's foreman wake budget (§4.3) as
 // `brigada budget` shows it: the effective daily budget, today's use
 // since UTC midnight, the window's end and how many inbox rows wait.
@@ -61,10 +78,11 @@ type WakeBudgetInfo struct {
 func (e *Engine) wakeBudgetTx(tx *sql.Tx, project int64, repo string, now time.Time) (WakeBudgetInfo, error) {
 	dayStart, dayEnd := wakeDayBounds(now)
 	info := WakeBudgetInfo{ProjectID: project, RepoURL: repo, ResetsAt: fmtTime(dayEnd)}
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs WHERE project_id = ? AND kind = ? AND created_at >= ?`,
-		project, KindForeman, fmtTime(dayStart)).Scan(&info.Wakes); err != nil {
-		return WakeBudgetInfo{}, fmt.Errorf("count the day's foreman turns of project %d: %w", project, err)
+	wakes, err := countedForemanTurnsTx(tx, project, dayStart)
+	if err != nil {
+		return WakeBudgetInfo{}, err
 	}
+	info.Wakes = wakes
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM foreman_inbox WHERE project_id = ? AND state = ?`,
 		project, inboxPending).Scan(&info.Waiting); err != nil {
 		return WakeBudgetInfo{}, fmt.Errorf("count the pending events of project %d: %w", project, err)
@@ -83,11 +101,8 @@ func (e *Engine) wakeBudgetTx(tx *sql.Tx, project int64, repo string, now time.T
 // `brigada ask` resolves a project. ErrNoProject when none matches.
 func (e *Engine) WakeBudget(ctx context.Context, repoURL string) (*WakeBudgetInfo, error) {
 	var out *WakeBudgetInfo
-	err := e.store.Update(ctx, func(tx *sql.Tx) error {
+	err := e.sweptView(ctx, func(tx *sql.Tx) error {
 		now := e.cfg.Now()
-		if _, err := e.sweepTx(tx, now); err != nil {
-			return err
-		}
 		project, err := askProjectTx(tx, repoURL)
 		if err != nil {
 			return err
@@ -112,7 +127,7 @@ func (e *Engine) WakeBudget(ctx context.Context, repoURL string) (*WakeBudgetInf
 // SetWakeBudget sets the project's daily foreman wake budget (§4.3)
 // through the settings path, then re-evaluates the waiting wake at
 // once, in the raise's own transaction: events parked by the spent
-// budget reach a turn now, not at the next judgment event. A budget
+// budget reach a turn now, not at the next UTC day. A budget
 // lower than today's use parks the next wake instead. The project is
 // found by URL — empty names the engine's only project — and born by
 // the set when the repo has none.
@@ -210,10 +225,9 @@ func (e *Engine) statusWakeBudgetTx(tx *sql.Tx, project int64, now time.Time) ([
 	rows.Close()
 	items := []NeedsYouItem{}
 	for _, w := range pend {
-		var wakes int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs WHERE project_id = ? AND kind = ? AND created_at >= ?`,
-			w.project, KindForeman, fmtTime(dayStart)).Scan(&wakes); err != nil {
-			return nil, fmt.Errorf("count the day's foreman turns of project %d: %w", w.project, err)
+		wakes, err := countedForemanTurnsTx(tx, w.project, dayStart)
+		if err != nil {
+			return nil, err
 		}
 		budget, _, err := e.foremanWakeBudgetTx(tx, w.project)
 		if err != nil {
@@ -226,7 +240,7 @@ func (e *Engine) statusWakeBudgetTx(tx *sql.Tx, project int64, now time.Time) ([
 		// holds the foreman's slot, its chat reads the waiting events
 		// with `events` and nothing waits on the budget.
 		var held int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM attach_holds WHERE project_id = ? AND state = 'live' AND expires_at > ?`,
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM attach_holds WHERE project_id = ? AND role_id IS NULL AND state = 'live' AND expires_at > ?`,
 			w.project, fmtTime(now)).Scan(&held); err != nil {
 			return nil, fmt.Errorf("read the attach holds of project %d: %w", w.project, err)
 		}

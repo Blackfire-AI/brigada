@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -21,6 +22,10 @@ const (
 	// SettingTrackerURL is the forge's base URL, http or https, with no
 	// user name, password, query or fragment. tracker gitea needs it.
 	SettingTrackerURL = "tracker_url"
+	// SettingTrackerPublic is the user's marking that a gitea tracker is
+	// public, false by default. It is ignored for tracker github, which is
+	// always public.
+	SettingTrackerPublic = "tracker_public"
 )
 
 // The values tracker takes.
@@ -29,6 +34,18 @@ const (
 	TrackerGitHub = "github"
 	TrackerGitea  = "gitea"
 )
+
+// forgeUserForm is the form of a forge login, at most forgeUserMax characters.
+var forgeUserForm = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$`)
+
+const forgeUserMax = 40
+
+// ValidForgeUser reports whether login has the form of a forge_user and
+// of the <login> of a tracker.<host>.write_token.<login> key, in any
+// case.
+func ValidForgeUser(login string) bool {
+	return len(login) <= forgeUserMax && forgeUserForm.MatchString(login)
+}
 
 // trackerUnsetShown is what show prints for an unset tracker: no value of
 // the setting, the name of the behaviour an unset one keeps.
@@ -105,6 +122,9 @@ func checkTrackerRow(row map[string]json.RawMessage) error {
 type trackerSetting struct {
 	Kind string
 	URL  string
+	// Public is tracker_public as stored; trackerIsPublic is the question
+	// to ask.
+	Public bool
 }
 
 // Host is the host[:port] the tracker's token is configured under.
@@ -126,7 +146,53 @@ func projectTrackerTx(tx *sql.Tx, project int64) (trackerSetting, error) {
 	var t trackerSetting
 	t.Kind, _ = rawString(present[SettingTracker])
 	t.URL, _ = rawString(present[SettingTrackerURL])
+	if raw, ok := present[SettingTrackerPublic]; ok {
+		if err := json.Unmarshal(raw, &t.Public); err != nil {
+			return trackerSetting{}, fmt.Errorf("parse %s of project %d: %w", SettingTrackerPublic, project, err)
+		}
+	}
 	return t, nil
+}
+
+// trackerIsPublic reports whether the tracker is public: github, unset
+// on a repository on github.com, or gitea marked tracker_public. A
+// tracker none, and an unset one off GitHub, name no forge and are not
+// public: trackerRefusal refuses them.
+func trackerIsPublic(t trackerSetting, onGitHub bool) bool {
+	switch t.Kind {
+	case TrackerGitHub:
+		return true
+	case "":
+		return onGitHub
+	case TrackerGitea:
+		return t.Public
+	}
+	return false
+}
+
+// repoOnGitHub reports whether the repository at repoURL is on
+// github.com.
+func repoOnGitHub(repoURL string) bool {
+	parts, err := parseRepo(repoURL)
+	if err != nil {
+		return false
+	}
+	host, _, _ := strings.Cut(parts.Canon, "/")
+	return host == "github.com"
+}
+
+// publicTrackerTx reads the project's tracker settings and reports
+// whether the tracker is public.
+func publicTrackerTx(tx *sql.Tx, project int64) (trackerSetting, bool, error) {
+	t, err := projectTrackerTx(tx, project)
+	if err != nil {
+		return trackerSetting{}, false, err
+	}
+	var repo string
+	if err := tx.QueryRow("SELECT repo_url FROM projects WHERE id = ?", project).Scan(&repo); err != nil {
+		return trackerSetting{}, false, fmt.Errorf("read the repository of project %d: %w", project, err)
+	}
+	return t, trackerIsPublic(t, repoOnGitHub(repo)), nil
 }
 
 // trackerRefusal is why issue_read reads nothing for a tracker setting

@@ -1,0 +1,10 @@
+-- 0112_role_attach_projectless: a role bound to no project can be
+-- attached to (roles.md §5), and its attach hold then names no
+-- project: attach_holds.project_id becomes nullable. A foreman's hold
+-- still names its project, and a role's hold names its role's project
+-- when it has one; the engine writes NULL only for a role's hold
+-- (role_id set). SQLite cannot drop NOT NULL in place; Go edits the
+-- table's stored definition in the migration's transaction
+-- (allowProjectlessAttachHolds), leaving every row, index and foreign key
+-- reference untouched, as 0106 did for jobs. Every hold a store holds
+-- before this migration names a project, so no row changes.

@@ -172,6 +172,10 @@ func TestSubmitValidatesKindAndTask(t *testing.T) {
 	if _, err := e.eng.Submit(e.ctx, f); err == nil {
 		t.Error("foreman turn with a task succeeded; want refusal")
 	}
+	role := SubmitParams{Key: "role:1", ProjectID: e.project, Kind: KindRole}
+	if _, err := e.eng.Submit(e.ctx, role); err == nil {
+		t.Error("role turn without a task succeeded; want refusal")
+	}
 	noKey := e.work()
 	noKey.Key = ""
 	if _, err := e.eng.Submit(e.ctx, noKey); err == nil {

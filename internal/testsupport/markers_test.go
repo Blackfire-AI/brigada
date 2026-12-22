@@ -21,7 +21,7 @@ func awaitScript(t *testing.T) (script, markers string) {
 		t.Fatal(err)
 	}
 	script = filepath.Join(dir, "await.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+AwaitRelease+"\n"), 0o755); err != nil {
+	if err := WriteExecutable(script, []byte("#!/bin/sh\n"+AwaitRelease+"\n")); err != nil {
 		t.Fatal(err)
 	}
 	return script, markers

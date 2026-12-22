@@ -166,8 +166,9 @@ func initResolveForeman(candidates []initForemanChoice, sources map[string]initM
 }
 
 // printInitForemanMenu prints the foreman's numbered models. The row for the
-// default model is selected, and the saved foreman's is marked current.
-func printInitForemanMenu(w io.Writer, candidates []initForemanChoice, defaultChoice int, saved agentSpec) {
+// default model is selected, and the project's stored foreman's row, when the
+// engine has one, is marked current.
+func printInitForemanMenu(w io.Writer, candidates []initForemanChoice, defaultChoice int, current agentSpec) {
 	width := 0
 	for _, c := range candidates {
 		width = max(width, term.VisibleWidth(c.name()))
@@ -184,7 +185,7 @@ func printInitForemanMenu(w io.Writer, candidates []initForemanChoice, defaultCh
 				tags = "your " + c.harness + " default"
 			}
 		}
-		if saved.harness != "" && c.matches(saved.harness, saved.model) {
+		if current.harness != "" && c.matches(current.harness, current.model) {
 			tags = "current"
 		}
 		prefix := initMenuPrefix(w, "     ", i+1, c.name(), width, i+1 == defaultChoice)
@@ -199,10 +200,15 @@ func printInitForemanMenu(w io.Writer, candidates []initForemanChoice, defaultCh
 
 // initPickEffort asks how hard the foreman thinks. The model's own default
 // level comes first, the rest in source order; Enter picks the first, or the
-// saved level on a rerun, and records that level. A model with fewer than two
-// levels is not asked.
+// given level, and records that level. A model with fewer than two levels is
+// not asked.
 func initPickEffort(w io.Writer, harness string, entry initModelEntry,
 	ask func(string, string) (string, error), saved ...string) (string, error) {
+	return initPickEffortWithCurrent(w, harness, entry, ask, true, saved...)
+}
+
+func initPickEffortWithCurrent(w io.Writer, harness string, entry initModelEntry,
+	ask func(string, string) (string, error), markCurrent bool, saved ...string) (string, error) {
 	if !adapter.ResumeCapable(harness) {
 		return "", nil // only a foreman is asked how hard to think
 	}
@@ -228,10 +234,10 @@ func initPickEffort(w io.Writer, harness string, entry initModelEntry,
 		}
 		return "", nil
 	}
-	pickIndex, hasSaved := 0, false
+	pickIndex, hasCurrent := 0, false
 	if len(saved) > 0 && saved[0] != "" {
 		if i := slices.Index(levels, saved[0]); i >= 0 {
-			pickIndex, hasSaved = i, true
+			pickIndex, hasCurrent = i, markCurrent
 		}
 	}
 	printInitWrapped(w, "    ", "    ", initDim(w, "How hard should the foreman think? Higher means better plans and decisions, and slower turns that use more of the plan's limits."))
@@ -244,7 +250,7 @@ func initPickEffort(w io.Writer, harness string, entry initModelEntry,
 		if i == 0 {
 			rowNote, rowTag = note, tag
 		}
-		if hasSaved && i == pickIndex {
+		if hasCurrent && i == pickIndex {
 			rowTag = "current"
 		}
 		prefix := initMenuPrefix(w, "     ", i+1, level, width, i == pickIndex)

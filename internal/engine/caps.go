@@ -1,32 +1,12 @@
 package engine
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"slices"
 
 	"github.com/Blackfire-AI/brigada/internal/caps"
 )
-
-// CapsUsage builds the caps model's usage view (§8.1) in one read-only
-// transaction: the live jobs — leased or running, not queued, which
-// hold no runner, no agent and no slot — counted per runner (the lease's
-// holder), per account and per model (the agent the lease recorded),
-// per plan (the task's) and globally. The lease gate reads the same
-// view beside the configured limits; nothing here changes the store.
-func (e *Engine) CapsUsage(ctx context.Context) (caps.Usage, error) {
-	var usage caps.Usage
-	err := e.store.View(ctx, func(tx *sql.Tx) error {
-		var err error
-		usage, err = capsUsageTx(tx)
-		return err
-	})
-	if err != nil {
-		return caps.Usage{}, fmt.Errorf("caps usage: %w", err)
-	}
-	return usage, nil
-}
 
 // capsUsageTx counts the live jobs into the caps model's usage view
 // (§8.1) inside the caller's transaction: the lease gate builds it once

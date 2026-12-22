@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
 // releaseWorkflow is the workflow that builds and publishes release files.
@@ -73,10 +75,11 @@ func TestReleaseWorkflowAttestsArtifacts(t *testing.T) {
 	if !strings.Contains(release, "subject-checksums: dist/SHA256SUMS") {
 		t.Errorf("attest step must set `subject-checksums: dist/SHA256SUMS`")
 	}
-	// The checksum file names every release artifact — tarballs, binaries and
-	// the packages — and is written after nfpm so they are all attested.
-	if !strings.Contains(release, "sha256sum brigada-* brigada_*.deb > SHA256SUMS") {
-		t.Errorf("checksums step must write SHA256SUMS over the tarballs, binaries and packages")
+	// The checksum file names every release artifact — tarballs, binaries,
+	// the packages and the licence files — and is written after nfpm so they
+	// are all attested.
+	if !strings.Contains(release, "sha256sum brigada-* brigada_*.deb LICENSE NOTICE THIRD_PARTY_NOTICES.md > SHA256SUMS") {
+		t.Errorf("checksums step must write SHA256SUMS over the tarballs, binaries, packages and licence files")
 	}
 
 	build := strings.Index(release, "- name: build")
@@ -198,6 +201,43 @@ func TestReleaseWorkflowPackagesBeforeSums(t *testing.T) {
 	}
 }
 
+// TestBuildStepCarriesLicenceFiles pins the licence files in the build step:
+// staged once with fixed modes before the build loop, the binary's mode fixed
+// after each build, every tarball listing them beside the binary under the
+// reproducibility flags, and a copy in dist/ so the release attaches them.
+func TestBuildStepCarriesLicenceFiles(t *testing.T) {
+	build := stepRun(t, readRelease(t), "build")
+	loop := strings.Index(build, "for target in ")
+	if loop < 0 {
+		t.Fatal("build step has no target loop")
+	}
+	for _, want := range []string{
+		"install -m 0644 LICENSE NOTICE THIRD_PARTY_NOTICES.md stage/",
+		"install -m 0644 LICENSE NOTICE THIRD_PARTY_NOTICES.md dist/",
+	} {
+		i := strings.Index(build, want)
+		if i < 0 {
+			t.Errorf("build step missing %q", want)
+		} else if i > loop {
+			t.Errorf("%q must run once before the build loop", want)
+		}
+	}
+	gobuild := strings.Index(build, `-o "stage/brigada" ./cmd/brigada`)
+	chmod := strings.Index(build, "chmod 0755 stage/brigada")
+	if gobuild < 0 || chmod < 0 || !(loop < gobuild && gobuild < chmod) {
+		t.Error("chmod 0755 stage/brigada must follow each build inside the loop")
+	}
+	for _, want := range []string{
+		"--sort=name --owner=0 --group=0 --numeric-owner",
+		"--mtime=@0 -cf - brigada LICENSE NOTICE THIRD_PARTY_NOTICES.md",
+		"| gzip -n > ",
+	} {
+		if !strings.Contains(build, want) {
+			t.Errorf("tar line missing %q", want)
+		}
+	}
+}
+
 // TestNfpmConfig pins the package metadata.
 func TestNfpmConfig(t *testing.T) {
 	raw, err := os.ReadFile(nfpmConfig)
@@ -223,6 +263,14 @@ func TestNfpmConfig(t *testing.T) {
 			t.Errorf(".nfpm.yaml missing %q", want)
 		}
 	}
+	// The licence files install under /usr/share/doc/brigada as plain
+	// entries, mode 0644: nfpm's deb packager drops type: doc content.
+	for _, f := range []string{"LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"} {
+		entry := "  - src: " + f + "\n    dst: /usr/share/doc/brigada/" + f + "\n    file_info:\n      mode: 0644\n"
+		if !strings.Contains(cfg, entry) {
+			t.Errorf(".nfpm.yaml missing the licence entry for %s", f)
+		}
+	}
 	if strings.Contains(cfg, "version_schema") {
 		t.Errorf(".nfpm.yaml must keep nfpm's default semver schema, which renders the deb tilde")
 	}
@@ -239,7 +287,7 @@ func TestPackagesStepSplitsTag(t *testing.T) {
 			t.Fatal(err)
 		}
 		stub := "#!/bin/sh\necho \"$ARCH $VERSION [$PRERELEASE] $*\" >> \"" + filepath.Join(dir, "calls") + "\"\n"
-		if err := os.WriteFile(filepath.Join(bin, "nfpm"), []byte(stub), 0o755); err != nil {
+		if err := testsupport.WriteExecutable(filepath.Join(bin, "nfpm"), []byte(stub)); err != nil {
 			t.Fatal(err)
 		}
 		cmd := exec.Command("bash", "-c", script)
@@ -264,8 +312,9 @@ func TestPackagesStepSplitsTag(t *testing.T) {
 }
 
 // TestChecksumsListPackages runs the checksums step over a dist/ holding the
-// tarballs, binaries and the packages nfpm names, and requires every package
-// in SHA256SUMS: the sums write has to follow nfpm or they are not attested.
+// tarballs, binaries, the packages nfpm names and the licence files, and
+// requires every one of them in SHA256SUMS: the sums write has to follow
+// nfpm or the packages are not attested.
 func TestChecksumsListPackages(t *testing.T) {
 	script := stepRun(t, readRelease(t), "checksums")
 	for _, c := range packageNames {
@@ -275,6 +324,7 @@ func TestChecksumsListPackages(t *testing.T) {
 			t.Fatal(err)
 		}
 		files := append([]string{}, c.files...)
+		files = append(files, "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")
 		for _, arch := range []string{"darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64"} {
 			files = append(files, "brigada-"+arch, "brigada-"+arch+".tar.gz")
 		}
@@ -322,13 +372,27 @@ func TestNfpmRendersPackageNames(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, arch := range []string{"amd64", "arm64"} {
-			if err := os.WriteFile(filepath.Join(dist, "brigada-linux-"+arch), []byte("x"), 0o755); err != nil {
+			if err := testsupport.WriteExecutable(filepath.Join(dist, "brigada-linux-"+arch), []byte("x")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, f := range []string{"LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"} {
+			raw, err := os.ReadFile(filepath.Join("..", "..", f))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, f), raw, 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if err := os.WriteFile(filepath.Join(root, ".nfpm.yaml"), cfg, 0o644); err != nil {
 			t.Fatal(err)
 		}
+		// The step before this one stages the deb's copyright file.
+		if err := os.Mkdir(filepath.Join(root, "stage"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(root, "stage", "copyright"), "x\n")
 		cmd := exec.Command("bash", "-c", script)
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(), "PATH="+filepath.Dir(nfpm)+":"+os.Getenv("PATH"), "GITHUB_REF_NAME="+c.tag)
@@ -373,7 +437,7 @@ func jobSection(t *testing.T, wf, start, end string) string {
 // TestInstallJobChecksPackagesInContainers pins the container install check:
 // it needs the release, runs in the three distro images, installs git and curl
 // before using them, verifies checksums before installing, and runs
-// brigada version last.
+// brigada version and then brigada licenses with the packaged licence files.
 func TestInstallJobChecksPackagesInContainers(t *testing.T) {
 	raw, err := os.ReadFile(releaseWorkflow)
 	if err != nil {
@@ -427,7 +491,84 @@ func TestInstallJobChecksPackagesInContainers(t *testing.T) {
 	}
 	boot, curl := idx("- name: bootstrap"), idx("curl --fail")
 	sums, inst, ver := idx("sha256sum -c"), idx("${{ matrix.install }}"), idx("run: brigada version")
-	if !(boot < curl && curl < sums && sums < inst && inst < ver) {
-		t.Errorf("order must be bootstrap < download < checksum < install < version: %d %d %d %d %d", boot, curl, sums, inst, ver)
+	lic := idx("- name: brigada licenses")
+	if !(boot < curl && curl < sums && sums < inst && inst < ver && ver < lic) {
+		t.Errorf("order must be bootstrap < download < checksum < install < version < licenses: %d %d %d %d %d %d", boot, curl, sums, inst, ver, lic)
+	}
+	script := stepRun(t, job, "brigada licenses")
+	for _, want := range []string{
+		"brigada licenses\n",
+		"for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do",
+		`test -f "/usr/share/doc/brigada/$f"`,
+		"if [ \"${{ matrix.asset }}\" = deb ]; then\n",
+		"test -f /usr/share/doc/brigada/copyright\n",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("licenses step lacks %q", want)
+		}
+	}
+}
+
+// TestReleaseWorkflowStagesDebCopyright pins the generated file: it is made
+// before the packages, outside dist/, whose files are all published, and is the
+// source of the deb's copyright entry.
+func TestReleaseWorkflowStagesDebCopyright(t *testing.T) {
+	release := readRelease(t)
+	i, j := strings.Index(release, "- name: debian copyright\n"), strings.Index(release, "- name: packages\n")
+	if i < 0 || j < 0 || i > j {
+		t.Fatalf("the copyright file must be generated before the packages (indexes %d, %d)", i, j)
+	}
+	const run = "go run ./internal/tools/debcopyright -o stage/copyright LICENSE NOTICE"
+	if !strings.Contains(release[i:j], run) {
+		t.Errorf("debian copyright step lacks %q", run)
+	}
+	cfg, err := os.ReadFile(nfpmConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const entry = "- src: stage/copyright\n    dst: /usr/share/doc/brigada/copyright\n    packager: deb\n    file_info:\n      mode: 0644\n"
+	if !strings.Contains(string(cfg), entry) {
+		t.Errorf(".nfpm.yaml lacks the entry %q", entry)
+	}
+}
+
+// TestInstallJobAllowsDocFilesOnDeb pins the dpkg-exclude removal: the
+// debian and ubuntu images exclude /usr/share/doc, so a step running for
+// the deb rows only removes the exclude config files before the install
+// command, keeping the packaged licence files. The rpm row needs none.
+func TestInstallJobAllowsDocFilesOnDeb(t *testing.T) {
+	raw, err := os.ReadFile(releaseWorkflow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := jobSection(t, string(raw), "\n  install:\n", "\n  \x00")
+	if n := strings.Count(job, "asset: deb"); n != 2 {
+		t.Errorf("want two deb rows, found %d", n)
+	}
+	if n := strings.Count(job, "asset: rpm"); n != 1 {
+		t.Errorf("want one rpm row, found %d", n)
+	}
+	step := strings.Index(job, "- name: allow doc files")
+	inst := strings.Index(job, "${{ matrix.install }}")
+	if step < 0 || inst < 0 {
+		t.Fatalf("install job lacks the doc-exclude step or the install command (indexes %d, %d)", step, inst)
+	}
+	if step > inst {
+		t.Error("the dpkg exclude config must be removed before the install command runs")
+	}
+	if !strings.Contains(job, "if: ${{ matrix.asset == 'deb' }}") {
+		t.Error("the doc-exclude step must run for the deb rows only")
+	}
+	script := stepRun(t, job, "allow doc files")
+	// Both dpkg config syntaxes: debian writes `path-exclude /usr/share/doc/*`,
+	// ubuntu `path-exclude=/usr/share/doc/*`.
+	for _, want := range []string{
+		"/etc/dpkg/dpkg.cfg.d/",
+		"path-exclude[[:space:]]*=?[[:space:]]*/usr/share/doc",
+		"rm -f",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("doc-exclude step lacks %q", want)
+		}
 	}
 }

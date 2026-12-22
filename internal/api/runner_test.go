@@ -205,17 +205,29 @@ func TestRunnerFlow(t *testing.T) {
 	}](t, data).Job; job != nil {
 		t.Errorf("the releaser leased its own released job back: %+v", job)
 	}
-	// The turn is session-mode and its session sits on r1 (§8), so r2
-	// cannot take it either; once the exclusion lapses, r1 can.
+	// The turn is session-mode but its key holds no session id — it was
+	// released before any completion — so nothing ties it to r1 (§8): r2,
+	// offering the same pair, takes it and resumes nothing.
 	code, _, data = e.do(http.MethodPost, "/v1/runner/lease", "r2", "",
 		[]byte(`{"wait":0,"harnesses":["claude"]}`))
 	if code != http.StatusOK {
 		t.Fatalf("lease by r2: %d %s, want ok", code, data)
 	}
-	if job := decode[struct {
+	g2b := decode[struct {
 		Job *jobGrant `json:"job"`
-	}](t, data).Job; job != nil {
-		t.Errorf("another runner leased a session pinned elsewhere: %+v", job)
+	}](t, data).Job
+	if g2b == nil || g2b.JobID != g2.JobID {
+		t.Fatalf("r2 leased %+v; want the released turn %d", g2b, g2.JobID)
+	}
+	if g2b.ResumeSessionID != "" {
+		t.Errorf("r2's lease resumes %q; want nothing to resume", g2b.ResumeSessionID)
+	}
+	// r2 releases it too; once both exclusions lapse, r1 can lease the
+	// job again.
+	code, _, data = e.do(http.MethodPost, "/v1/runner/release", "r2", "",
+		[]byte(fmt.Sprintf(`{"job_id":%d,"lease_id":%q,"reason":"wrong repo"}`, g2b.JobID, g2b.LeaseID)))
+	if code != http.StatusOK || decode[answerBody](t, data).Answer != "ok" {
+		t.Fatalf("release by r2 = %d %s, want ok", code, data)
 	}
 	e.clock.Advance(2*time.Minute + time.Second)
 	code, _, data = e.do(http.MethodPost, "/v1/runner/lease", "r1", "",
@@ -226,8 +238,27 @@ func TestRunnerFlow(t *testing.T) {
 	g3 := decode[struct {
 		Job *jobGrant `json:"job"`
 	}](t, data).Job
-	if g3 == nil || g3.JobID != g2.JobID || g3.LeaseID == g2.LeaseID {
-		t.Errorf("the session's runner after the exclusion = %+v, want the same job under a fresh lease", g3)
+	if g3 == nil || g3.JobID != g2.JobID || g3.LeaseID == g2.LeaseID || g3.LeaseID == g2b.LeaseID {
+		t.Fatalf("the session's runner after the exclusions = %+v, want the same job under a fresh lease", g3)
+	}
+
+	// A cut release (§5.1): the runner's shutdown gave the job back, and
+	// the same runner — the next process on its state directory — leases
+	// it again at once, with no exclusion to wait out.
+	code, _, data = e.do(http.MethodPost, "/v1/runner/release", "r1", "",
+		[]byte(fmt.Sprintf(`{"job_id":%d,"lease_id":%q,"reason":"runner shutting down","cut":true}`, g3.JobID, g3.LeaseID)))
+	if code != http.StatusOK || decode[answerBody](t, data).Answer != "ok" {
+		t.Fatalf("cut release = %d %s, want ok", code, data)
+	}
+	code, _, data = e.do(http.MethodPost, "/v1/runner/lease", "r1", "",
+		[]byte(`{"wait":0,"harnesses":["claude"]}`))
+	if code != http.StatusOK {
+		t.Fatalf("lease by r1 after the cut release: %d %s, want ok", code, data)
+	}
+	if g4 := decode[struct {
+		Job *jobGrant `json:"job"`
+	}](t, data).Job; g4 == nil || g4.JobID != g3.JobID || g4.LeaseID == g3.LeaseID {
+		t.Errorf("the releaser after a cut release = %+v, want the same job under a fresh lease at once", g4)
 	}
 }
 
@@ -470,5 +501,65 @@ func TestClientRunnerProtocol(t *testing.T) {
 	// A wrong token is an error, not an answer.
 	if err := NewClient(e.srv.Listener.Addr().String(), "not-the-secret").Register(e.ctx, nil, 0); err == nil {
 		t.Error("an unknown token was accepted, want an error")
+	}
+}
+
+// TestIdleLeasePollArrivesOnce covers an idle runner's long poll
+// (§12.3): the poll records the runner's arrival and sweeps once, and
+// its retries only walk the queue again. The arrival is what stamps the
+// runner seen, so a clock moved on during the retries leaves the stamp
+// at the arrival's time.
+func TestIdleLeasePollArrivesOnce(t *testing.T) {
+	e := newEnv(t)
+	runner := e.register("r1")
+	e.clock.Advance(time.Hour)
+	arrived := e.clock.Now()
+	lastSeen := func() time.Time {
+		t.Helper()
+		var at string
+		if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+			return tx.QueryRow("SELECT last_seen_at FROM runners WHERE id = ?", runner).Scan(&at)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ts, err := time.Parse(time.RFC3339Nano, at)
+		if err != nil {
+			t.Fatalf("last_seen_at %q: %v", at, err)
+		}
+		return ts
+	}
+
+	done := make(chan []byte, 1)
+	go func() {
+		_, _, data := e.do(http.MethodPost, "/v1/runner/lease", "r1", "", []byte(`{"wait":1}`))
+		done <- data
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for !lastSeen().Equal(arrived) {
+		if time.Now().After(deadline) {
+			t.Fatal("the poll never recorded the runner's arrival")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The retries run every pollInterval for the rest of the wait; each
+	// would stamp the runner seen at the moved clock if it redid the
+	// arrival.
+	var data []byte
+wait:
+	for {
+		select {
+		case data = <-done:
+			break wait
+		case <-time.After(20 * time.Millisecond):
+			e.clock.Advance(time.Second)
+		}
+	}
+	if got := decode[struct {
+		Job *jobGrant `json:"job"`
+	}](t, data); got.Job != nil {
+		t.Fatalf("lease = %s, want none from an empty queue", data)
+	}
+	if got := lastSeen(); !got.Equal(arrived) {
+		t.Errorf("runner last seen at %s, want the arrival's %s: a retry redid the arrival", got, arrived)
 	}
 }

@@ -179,10 +179,11 @@ func TestEventsTraceTheFailuresAndTheFence(t *testing.T) {
 	t.Run("hard cap", func(t *testing.T) {
 		e := newEnvCfg(t, func(c *Config) {
 			c.HardCaps = map[Kind]time.Duration{KindWork: time.Minute}
-			c.LeaseTTL = 10 * time.Minute // the cap fires, not the expiry
+			c.LeaseTTL = time.Hour // the cap fires, not the expiry
 		})
 		e.submit(e.work())
 		e.leaseAny(e.runner2)
+		e.elapse(fixtureCheck)
 		e.clock.Advance(2 * time.Minute)
 		if rep := e.mustSweep(); len(rep.HardCapped) != 1 {
 			t.Fatalf("the sweep hard-capped nothing: %+v", rep)
@@ -345,7 +346,7 @@ func TestEventsShareTheChangeTransaction(t *testing.T) {
 				return e.leaseAny(e.runner1)
 			},
 			run: func(e *env, tx *sql.Tx, g *LeaseGrant) error {
-				_, err := e.eng.releaseTx(tx, g.LeaseOwner, g.JobID, g.LeaseID, "transient", e.clock.Now())
+				_, err := e.eng.releaseTx(tx, g.LeaseOwner, g.JobID, g.LeaseID, "transient", true, e.clock.Now())
 				return err
 			},
 		},

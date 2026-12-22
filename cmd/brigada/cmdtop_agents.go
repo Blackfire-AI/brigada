@@ -176,7 +176,11 @@ func topAgentCell(a engine.CapacityAgent, g *int, name string, nameW int, tag st
 		quota, quotaFn = reason, style.Bad
 	case "cooling":
 		mark, markFn = style.Again(), style.Warn
-		quota, quotaFn = "until "+api.LocalClock(a.CoolingUntil, now), style.Warn
+		quota = "until " + api.LocalClock(a.CoolingUntil, now)
+		if a.CoolingModel != "" {
+			quota = a.CoolingModel + " " + quota
+		}
+		quotaFn = style.Warn
 	}
 	put(mark, markFn)
 	put(strings.Repeat(" ", topAgentMarkW(style)-term.CellWidth(mark)+1), nil)

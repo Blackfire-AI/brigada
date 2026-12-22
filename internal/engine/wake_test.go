@@ -629,7 +629,7 @@ func TestRetroOfferedWakeLineSaysHowToAnswer(t *testing.T) {
 	if !strings.HasPrefix(got, "t1 first task\nt2 second task") {
 		t.Errorf("retro_offered line = %q, want the task lines first", got)
 	}
-	for _, w := range []string{"plan_create", "retro_decline", "exactly one task with retro set", "only a spec", "lapses at the next plan's close"} {
+	for _, w := range []string{"plan_create", "retro_decline", "exactly one task with retro set", "retro set and a spec", "it may carry refs", "closes never", "lapses at the next plan's close"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("retro_offered line = %q, missing %q", got, w)
 		}

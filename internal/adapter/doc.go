@@ -10,4 +10,8 @@
 // be found before any JSON, a limit or an auth message — and must still
 // become error events. A line with nothing to act on returns false from
 // either method; only the CLI's own errors are errors.
+//
+// HarnessNames lists the production harness names, and the guard tests
+// (TestHarnessGuard) fail when a place that must know every harness misses
+// one.
 package adapter

@@ -787,3 +787,42 @@ func TestRunnerStopRunningPushesAndSeedsTheRestart(t *testing.T) {
 		t.Errorf("the fresh attempt's branch = %q (%v), want the stopped work carried on", data, err)
 	}
 }
+
+// TestRunnerCleanExitEndsWhatTheWorkerLeftRunning covers a worker that
+// completes on its own with a child still running in the background
+// (§5.1): the job is done, and the child, which holds none of the
+// worker's pipes, dies with the worker's group instead of outliving it.
+func TestRunnerCleanExitEndsWhatTheWorkerLeftRunning(t *testing.T) {
+	remote := newRemote(t)
+	e := newTestEnv(t, engine.Config{})
+	e.seedProject(remote)
+	task := e.seedTask("", `test "$(cat work.txt)" = hello`)
+	job := e.submitWork(task, prompt.ComposeWorkerPrompt("Add work.txt with hello in it.", "", ""))
+	markers := markerDir(t)
+
+	worker := `sh -c 'echo $$ > "$BRIGADA_TEST_MARKERS/child"; sleep 60' >/dev/null 2>&1 </dev/null &
+while [ ! -s "$BRIGADA_TEST_MARKERS/child" ]; do sleep 0.01; done
+` + happyWorker
+	p := e.startRunner(writeWorkerScript(t, worker), 100*time.Millisecond,
+		func(c *Config) { c.KillGrace = 400 * time.Millisecond })
+	defer p.stop(t)
+
+	done := e.waitJob(job, func(j *engine.JobInfo) bool { return j.Status == "done" })
+	if res := e.workerResult(done); res.Status != "done" {
+		t.Fatalf("worker result = %+v, want done", res)
+	}
+	waitProcGone(t, readMarkerPID(t, markers, "child"), "the worker's background child")
+}
+
+// waitProcGone waits for pid to be gone, failing the test if it is
+// still alive after a bound well past the kill grace.
+func waitProcGone(t *testing.T, pid int, what string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !testsupport.ProcGone(pid) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s (pid %d) outlived its run", what, pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

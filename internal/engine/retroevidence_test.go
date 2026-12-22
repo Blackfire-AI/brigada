@@ -163,6 +163,42 @@ func TestRetroPromptsCarryTheEvidence(t *testing.T) {
 	}
 }
 
+// TestRetroEvidenceRestartClasses: a restart's class comes from the
+// record — the class a new event names, or what one emitter alone left
+// behind an older one — and is otherwise unclassified (§14.2).
+func TestRetroEvidenceRestartClasses(t *testing.T) {
+	e := newEnv(t)
+	auto := func(p eventPayload) seedEvent {
+		p.Caller = RestartAuto
+		return seedEvent{evTaskRestarted, p}
+	}
+	id := e.seedSettled(taskRetired, e.clock.Now(),
+		auto(eventPayload{Reason: "a setup note", RestartClass: restartSetupRetry}),
+		auto(eventPayload{Reason: "limit: quota", RestartClass: restartTransientCLI, ErrorKind: "limit"}),
+		auto(eventPayload{Reason: "an old note"}),
+		auto(eventPayload{Reason: "other: old server error", Agent: 7}),
+		seedEvent{evTaskEffortBumped, eventPayload{Reason: "failed"}},
+		auto(eventPayload{Reason: "failed"}),
+		auto(eventPayload{Reason: "heavy at high spent", RestartClass: restartHeavyRetry}),
+		seedEvent{evTaskRestarted, eventPayload{Reason: "mine", Caller: RestartByUser}},
+		seedEvent{evTaskRestarted, eventPayload{Caller: RestartByForeman}})
+	var got []string
+	if err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		share, _, err := retroShareTx(tx, retroOfferTask{TaskID: id})
+		for _, r := range share.Reasons {
+			got = append(got, r.Class)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"setup retry", "transient CLI failure (limit)", "auto, unclassified",
+		"transient CLI failure (other)", "escalation step", "heavy retry", "user", "foreman"}
+	if strings.Join(got, "; ") != strings.Join(want, "; ") {
+		t.Errorf("classes = %q, want %q", got, want)
+	}
+}
+
 // comparedSeed is one task the comparison tests seed: when it was
 // created, how it ended, the worker text and skills it recorded, and the
 // events of its record.

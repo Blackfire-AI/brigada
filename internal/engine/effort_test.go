@@ -92,7 +92,7 @@ func TestForemanTurnGrantCarriesTheProjectEffort(t *testing.T) {
 			if _, err := e.eng.SetProjectForemanEffort(e.ctx, effortRepo, "claude", "sonnet", effort); err != nil {
 				t.Fatalf("set the foreman: %v", err)
 			}
-			res, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents)
+			res, err := e.submitForemanTurn(e.project, wakeEvents)
 			if err != nil {
 				t.Fatalf("submit the turn: %v", err)
 			}
@@ -122,7 +122,7 @@ func TestQueuedTurnTakesEffortOfSwitchedHarness(t *testing.T) {
 	if _, err := e.eng.SetProjectForemanEffort(e.ctx, effortRepo, "claude", "sonnet", "high"); err != nil {
 		t.Fatalf("set the foreman: %v", err)
 	}
-	res, err := e.eng.SubmitForemanTurn(e.ctx, e.project, wakeEvents)
+	res, err := e.submitForemanTurn(e.project, wakeEvents)
 	if err != nil {
 		t.Fatalf("submit the turn: %v", err)
 	}

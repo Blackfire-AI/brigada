@@ -3,7 +3,6 @@ package engine
 import (
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -18,7 +17,9 @@ const defaultForemanRotateTokens = 400000
 
 // The digest's bounds (§4.2): a fresh session's first prompt says where
 // the project stands in about 3k tokens at most, and a list cut short
-// says how much it left out.
+// says how much it left out. digestMaxBytes bounds the plans list, the
+// needs-you list and the history together; the rotation line comes before
+// them and is not counted in it.
 const (
 	digestMaxPlans     = 8
 	digestMaxTasks     = 20 // per plan
@@ -60,98 +61,25 @@ func foremanRotateTokensTx(tx *sql.Tx, project int64) (int64, error) {
 // Never while a turn is live or a chat is attached, never on unknown
 // usage, never with the setting at 0. Reports whether it rotated.
 func (e *Engine) rotateForemanSessionTx(tx *sql.Tx, project int64, now time.Time) (bool, error) {
-	threshold, err := foremanRotateTokensTx(tx, project)
-	if err != nil || threshold <= 0 {
-		return false, err
-	}
-	key := fmt.Sprintf("foreman:%d", project)
-	live, err := liveJobTx(tx, key)
-	if err != nil || live != nil {
-		return false, err
-	}
-	var held int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM attach_holds WHERE project_id = ? AND state = 'live' AND expires_at > ?`,
-		project, fmtTime(now)).Scan(&held); err != nil {
-		return false, fmt.Errorf("read the attach holds of project %d: %w", project, err)
-	}
-	if held > 0 {
-		return false, nil
-	}
-	var gen int64
-	if err := tx.QueryRow("SELECT foreman_session_gen FROM projects WHERE id = ?", project).Scan(&gen); err != nil {
-		return false, fmt.Errorf("read the foreman session generation of project %d: %w", project, err)
-	}
-	// Only a turn of the current generation speaks for the session: the
-	// turn that crossed the threshold belongs to the generation it ended,
-	// so it rotates once.
-	var in, cached sql.NullInt64
-	err = tx.QueryRow(`SELECT input_tokens, cached_input_tokens FROM jobs
-		WHERE project_id = ? AND kind = ? AND session_gen = ? AND status IN (?, ?, ?)
-		ORDER BY id DESC LIMIT 1`, project, KindForeman, gen, statusDone, statusFailed, statusStalled).Scan(&in, &cached)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("read the last foreman turn's usage of project %d: %w", project, err)
-	}
-	if !in.Valid && !cached.Valid {
-		return false, nil // the adapter reported no usage
-	}
-	// The turn's whole input, cached reads included: a reported input
-	// count already holds them (adapter.Usage), so cached input stands in
-	// only when the input count itself is unknown.
-	tokens := in.Int64
-	if !in.Valid {
-		tokens = cached.Int64
-	}
-	if tokens <= threshold {
-		return false, nil
-	}
-	if _, err := tx.Exec("UPDATE sessions SET harness_session_id = NULL WHERE key = ?", key); err != nil {
-		return false, fmt.Errorf("drop the foreman session of project %d: %w", project, err)
-	}
-	if _, err := tx.Exec("UPDATE projects SET foreman_session_gen = foreman_session_gen + 1 WHERE id = ?", project); err != nil {
-		return false, fmt.Errorf("bump the foreman session generation of project %d: %w", project, err)
-	}
-	if _, err := appendEventTx(tx, evForemanSessionRotated, project, 0, 0,
-		eventPayload{Tokens: tokens, Threshold: threshold, Gen: gen + 1}, now); err != nil {
-		return false, err
-	}
-	return true, nil
+	return rotateSessionTx(tx, foremanSession(e.cfg.Review.Family, project, ForemanInbox{}), now)
 }
 
 // foremanDigestDueTx reports whether the foreman's next prompt opens a
-// rotated session (§4.2): the latest rotation opened the current
-// generation and no turn or chat of it has left a session id yet. Once
-// one has, the session holds what the digest said, and later turns of
-// the generation do not repeat it.
+// fresh session (§4.2): no turn or chat has left a session id on the
+// key, whether a rotation, a harness switch, a crash or a cleared id
+// took it. Once one has, the session holds what the digest said, and
+// later turns do not repeat it — unless the CLI refuses the stored id,
+// when the lease's second prompt brings the digest to the fresh rerun.
 func foremanDigestDueTx(tx *sql.Tx, project int64) (bool, error) {
-	var payload string
-	err := tx.QueryRow(`SELECT payload FROM events WHERE kind = ? AND project_id = ? ORDER BY id DESC LIMIT 1`,
-		evForemanSessionRotated, project).Scan(&payload)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("read the last foreman rotation of project %d: %w", project, err)
-	}
-	var p eventPayload
-	if err := json.Unmarshal([]byte(payload), &p); err != nil {
-		return false, nil
-	}
-	var gen int64
-	if err := tx.QueryRow("SELECT foreman_session_gen FROM projects WHERE id = ?", project).Scan(&gen); err != nil {
-		return false, fmt.Errorf("read the foreman session generation of project %d: %w", project, err)
-	}
-	if p.Gen != gen {
-		return false, nil
-	}
-	var sid sql.NullString
-	err = tx.QueryRow("SELECT harness_session_id FROM sessions WHERE key = ?", fmt.Sprintf("foreman:%d", project)).Scan(&sid)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, fmt.Errorf("read the foreman session of project %d: %w", project, err)
-	}
-	return !sid.Valid || sid.String == "", nil
+	return sessionDigestDueTx(tx, foremanSession("", project, ForemanInbox{}))
+}
+
+// freshForemanPromptTx composes a foreman turn's prompt with the digest
+// from the inbox rows it carries: at the lease for a turn that resumes a
+// session (the runner's fallback when the CLI refuses the id), and for a
+// queued turn recomposed after a harness switch.
+func (e *Engine) freshForemanPromptTx(tx *sql.Tx, project int64, inbox ForemanInbox, now time.Time) (string, error) {
+	return composeForemanPromptTx(tx, e.cfg.Review.Family, project, inbox, true, now)
 }
 
 // foremanPromptTx composes a foreman prompt, a headless turn's or an
@@ -159,15 +87,22 @@ func foremanDigestDueTx(tx *sql.Tx, project int64) (bool, error) {
 // text — resolved from the store per turn (§5.9), never a text in the
 // binary, so a not-configured role runs on the contract alone, after the
 // running binary's base when instructions_base names default for it — then
-// the wake template with the inbox, and, on a rotated session's first
+// the wake template with the inbox, and, on a fresh session's first
 // turn, the digest.
 func foremanPromptTx(tx *sql.Tx, reviewFamily string, project int64, inbox ForemanInbox, now time.Time) (string, error) {
 	due, err := foremanDigestDueTx(tx, project)
 	if err != nil {
 		return "", err
 	}
+	return composeForemanPromptTx(tx, reviewFamily, project, inbox, due, now)
+}
+
+// composeForemanPromptTx is foremanPromptTx with the digest's presence
+// decided by the caller: fresh says the turn opens a session.
+func composeForemanPromptTx(tx *sql.Tx, reviewFamily string, project int64, inbox ForemanInbox, fresh bool, now time.Time) (string, error) {
 	digest := ""
-	if due {
+	if fresh {
+		var err error
 		if digest, err = foremanDigestTx(tx, reviewFamily, project, now); err != nil {
 			return "", err
 		}
@@ -184,14 +119,15 @@ func foremanPromptTx(tx *sql.Tx, reviewFamily string, project int64, inbox Forem
 	if err != nil {
 		return "", err
 	}
-	return foreman.ComposePromptBase(baseText(base), text, digest, inbox.Events, inbox.UserMessages) + foreman.LandHeadsNote(heads), nil
+	return foreman.ComposePromptWaiting(baseText(base), text, digest, inbox.Events, inbox.UserMessages, inbox.Waiting) + foreman.LandHeadsNote(heads), nil
 }
 
 // foremanDigestTx writes the digest a fresh session starts from (§4.2):
 // the plans that are active, reviewing, parked for the foreman or await
 // approval with their tasks' states, the needs-you queue with its
-// reasons, and the newest history events. Every list is bounded and
-// says how much it left out, and the whole is cut at digestMaxBytes.
+// reasons, and the newest history events. Every list is bounded and says
+// how much it left out, and the plans, needs-you and history lines are cut
+// at digestMaxBytes.
 func foremanDigestTx(tx *sql.Tx, reviewFamily string, project int64, now time.Time) (string, error) {
 	var lines []string
 	add := func(format string, args ...any) {
@@ -199,15 +135,23 @@ func foremanDigestTx(tx *sql.Tx, reviewFamily string, project int64, now time.Ti
 	}
 	title := func(s string) string { return oneLine(s, digestLineLimit) }
 
-	var payload string
-	if err := tx.QueryRow(`SELECT payload FROM events WHERE kind = ? AND project_id = ? ORDER BY id DESC LIMIT 1`,
-		evForemanSessionRotated, project).Scan(&payload); err == nil {
+	// The rotation line opens the digest only when the latest rotation
+	// opened the current generation: a session fresh for any other
+	// reason says nothing of a rotation.
+	rotated, err := sessionRotatedTx(tx, foremanSession("", project, ForemanInbox{}))
+	if err != nil {
+		return "", err
+	}
+	if rotated {
+		var payload string
+		if err := tx.QueryRow(`SELECT payload FROM events WHERE kind = ? AND project_id = ? ORDER BY id DESC LIMIT 1`,
+			evForemanSessionRotated, project).Scan(&payload); err != nil {
+			return "", fmt.Errorf("read the last foreman rotation of project %d: %w", project, err)
+		}
 		var p eventPayload
 		if json.Unmarshal([]byte(payload), &p) == nil {
 			add("The previous session was rotated: its last turn read %d input tokens, over foreman_rotate_tokens %d.", p.Tokens, p.Threshold)
 		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("read the last foreman rotation of project %d: %w", project, err)
 	}
 
 	type plan struct {
@@ -232,6 +176,7 @@ func foremanDigestTx(tx *sql.Tx, reviewFamily string, project int64, now time.Ti
 		return "", fmt.Errorf("list the digest plans of project %d: %w", project, err)
 	}
 	rows.Close()
+	head := len(lines)
 	add("")
 	add("Plans active, reviewing, parked or awaiting approval: %d", len(plans))
 	for i, p := range plans {
@@ -297,6 +242,11 @@ func foremanDigestTx(tx *sql.Tx, reviewFamily string, project int64, now time.Ti
 		}
 		if text := wakeEventText(kind, payload); text != kind {
 			line += ": " + text
+		} else if kind == evTaskChangedNeverLands {
+			var p eventPayload
+			if json.Unmarshal([]byte(payload), &p) == nil {
+				line += ": " + ChangedNeverLandsText(task, p.Class, p.Count, p.Branch)
+			}
 		}
 		recent = append(recent, "- "+oneLine(line, digestLineLimit))
 	}
@@ -310,15 +260,21 @@ func foremanDigestTx(tx *sql.Tx, reviewFamily string, project int64, now time.Ti
 	for i := len(recent) - 1; i >= 0; i-- {
 		add("%s", recent[i])
 	}
-	return boundDigest(lines), nil
+	return boundDigest(lines[:head], lines[head:]), nil
 }
 
-// boundDigest joins the digest's lines, keeping whole lines up to
-// digestMaxBytes and saying how many it cut.
-func boundDigest(lines []string) string {
+// boundDigest joins the digest's lines: the head — the rotation line —
+// whole, then the rest in whole lines up to digestMaxBytes counted from the
+// rest alone, saying how many it cut.
+func boundDigest(head, lines []string) string {
 	var b strings.Builder
+	for _, l := range head {
+		b.WriteString(l)
+		b.WriteString("\n")
+	}
+	start := b.Len()
 	for i, l := range lines {
-		if b.Len()+len(l)+1 > digestMaxBytes-80 {
+		if b.Len()-start+len(l)+1 > digestMaxBytes-80 {
 			fmt.Fprintf(&b, "(%d more lines omitted; call status and history)\n", len(lines)-i)
 			break
 		}

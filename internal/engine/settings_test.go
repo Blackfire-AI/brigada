@@ -93,6 +93,7 @@ func TestProjectSettingsView(t *testing.T) {
 		{Key: SettingApprovalClasses, Value: "implement+review+answer", Default: true, Source: SourceDefault},
 		{Key: SettingApprovalProtectedPaths, Value: "infra/**", Source: SourceLocal},
 		{Key: SettingApprovalToolGrants, Value: "none", Default: true, Source: SourceDefault},
+		{Key: SettingRequesterApprovalRules, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingGatePlan, Value: "auto", Default: true, Source: SourceDefault},
 		{Key: SettingGateLand, Value: "auto", Default: true, Source: SourceDefault},
 		{Key: SettingGatePush, Value: "auto", Default: true, Source: SourceDefault},
@@ -102,10 +103,17 @@ func TestProjectSettingsView(t *testing.T) {
 		{Key: SettingApprovalTiers, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingApprovalRestarted, Value: "false", Default: true, Source: SourceDefault},
 		{Key: SettingApprovalRetro, Value: "false", Default: true, Source: SourceDefault},
+		{Key: SettingRequireIssue, Value: "false", Default: true, Source: SourceDefault},
 		{Key: SettingLandTarget, Value: "main", Default: true, Source: SourceDefault},
 		{Key: SettingAfterLand, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingLandReady, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingLandBatchMax, Value: "5", Default: true, Source: SourceDefault},
+		{Key: SettingGateRelease, Value: "never", Default: true, Source: SourceDefault},
+		{Key: SettingAfterReleaseLabel, Value: "git", Default: true, Source: SourceDefault},
+		{Key: SettingReleaseNotify, Value: "none", Default: true, Source: SourceDefault},
+		{Key: SettingAfterRelease, Value: "none", Default: true, Source: SourceDefault},
+		{Key: SettingReleaseCITimeout, Value: "60", Default: true, Source: SourceDefault},
+		{Key: SettingReleaseRequiredCheck, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingRetroMinTasks, Value: "0", Default: true, Source: SourceDefault},
 		{Key: SettingDefaultCheck, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingWorkerTools, Value: "agent default", Default: true, Source: SourceDefault},
@@ -113,6 +121,7 @@ func TestProjectSettingsView(t *testing.T) {
 		{Key: SettingSetupCacheKeyFiles, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingSetupTimeout, Value: "15", Default: true, Source: SourceDefault},
 		{Key: SettingCheckTimeout, Value: "10", Default: true, Source: SourceDefault},
+		{Key: SettingCheckMaxParallel, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingExtraRepos, Value: "none", Default: true, Source: SourceDefault},
 		{Key: SettingForemanRotateTokens, Value: "400000", Default: true, Source: SourceDefault},
 		{Key: SettingForemanWakesPerDay, Value: "20", Default: true, Source: SourceDefault},
@@ -121,7 +130,9 @@ func TestProjectSettingsView(t *testing.T) {
 		{Key: SettingBranchRetentionDays, Value: "7", Default: true, Source: SourceDefault},
 		{Key: SettingTracker, Value: "auto", Default: true, Source: SourceDefault},
 		{Key: SettingTrackerURL, Value: "none", Default: true, Source: SourceDefault},
+		{Key: SettingTrackerPublic, Value: "false", Default: true, Source: SourceDefault},
 		{Key: SettingInstructions, Value: "none", Default: true, Source: SourceDefault},
+		{Key: SettingAmendmentGrowthMaxPct, Value: "0", Default: true, Source: SourceDefault},
 		{Key: configKeyInstructionsBase, Value: "none", Default: true, Source: SourceDefault},
 		{Key: configKeySkillsDir, Value: DefaultSkillsDir, Default: true, Source: SourceDefault},
 	}
@@ -198,6 +209,54 @@ func TestSetProjectSettingsRefusals(t *testing.T) {
 	}
 	if raw := e.str("SELECT settings FROM projects WHERE id = ?", e.project); raw != "{}" {
 		t.Errorf("settings = %s after refusals, want {}", raw)
+	}
+}
+
+func TestLegacyCompanyRoleSettings(t *testing.T) {
+	e := newEnv(t)
+	for _, key := range legacySettingKeys {
+		for _, value := range []string{"", "classes", "not a valid legacy value"} {
+			_, err := e.eng.SetProjectSettings(e.ctx, envRepo, map[string]string{key: value})
+			if !errors.Is(err, ErrInvalidSetting) || !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "company roles were removed") {
+				t.Errorf("set %s=%q: err = %v, want the company-role removal refusal", key, value, err)
+			}
+		}
+	}
+	if raw := e.str("SELECT settings FROM projects WHERE id = ?", e.project); raw != "{}" {
+		t.Errorf("settings = %s after legacy refusals, want {}", raw)
+	}
+
+	cfg, err := ParseProjectConfig(cfgFile("requester_approval_rules: [classes, retro]\n"))
+	if err != nil {
+		t.Fatalf("import a legacy requester list: %v", err)
+	}
+	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], SettingRequesterApprovalRules) || !strings.Contains(cfg.Warnings[0], "ignored") {
+		t.Errorf("import warnings = %v, want the legacy requester notice", cfg.Warnings)
+	}
+	if _, ok := cfg.Values[SettingRequesterApprovalRules]; !ok {
+		t.Error("the accepted legacy import dropped requester_approval_rules")
+	}
+
+	e.setSettings(`{"requester_approval_rules":["classes"],"release_notify":["qa"],"approval_max_tasks":2}`)
+	warnings, err := e.eng.LegacySettingWarnings(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWarnings := []string{
+		"project 1: requester_approval_rules is accepted for compatibility and ignored: company roles were removed",
+		"project 1: release_notify is accepted for compatibility and ignored: company roles were removed",
+	}
+	if strings.Join(warnings, "\n") != strings.Join(wantWarnings, "\n") {
+		t.Errorf("startup warnings = %v, want %v", warnings, wantWarnings)
+	}
+	got, err := e.eng.ProjectSettings(e.ctx, envRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{SettingRequesterApprovalRules: "classes", SettingReleaseNotify: "qa"} {
+		if s := settingOf(t, *got, key); s.Value != want || s.Default || s.Source != SourceLocal {
+			t.Errorf("stored %s = %+v, want visible local value %q", key, s, want)
+		}
 	}
 }
 
@@ -354,6 +413,83 @@ func TestRetroMinTasksValidation(t *testing.T) {
 	}
 }
 
+// amendment_growth_max_pct takes positive integers alone (§6.3): 1, 50
+// and 200 are legal; 0, a negative, a non-integer such as 1.5 and a signed
+// +5 are refused, each naming the key and the value. This differs
+// deliberately from approval_max_tasks, whose parser takes 0 and
+// negatives. Unset, and a stored 0, are off and read 0; an empty value
+// follows the general `project set` rule and puts the key back to its
+// default.
+func TestAmendmentGrowthMaxPctValidation(t *testing.T) {
+	e := newEnv(t)
+	read := func() int {
+		t.Helper()
+		var n int
+		if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+			s, err := projectApprovalTx(tx, e.project)
+			if err != nil {
+				return err
+			}
+			n = s.AmendmentGrowthMaxPct
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := read(); n != 0 {
+		t.Errorf("amendment_growth_max_pct unset reads %d, want 0 (off)", n)
+	}
+	if s := settingOf(t, *mustSettings(t, e), SettingAmendmentGrowthMaxPct); !s.Default || s.Value != "0" || s.Source != SourceDefault {
+		t.Errorf("default = %+v, want 0 from the default", s)
+	}
+	for _, v := range []string{"1", "50", "200"} {
+		if raw, err := parseSettingValue(SettingAmendmentGrowthMaxPct, v); err != nil || string(raw) != v {
+			t.Errorf("parse %q = %s, %v; want the integer %s", v, raw, err, v)
+		}
+		got := e.set(map[string]string{SettingAmendmentGrowthMaxPct: v})
+		if s := settingOf(t, got, SettingAmendmentGrowthMaxPct); s.Value != v || s.Default || s.Source != SourceLocal {
+			t.Errorf("amendment_growth_max_pct %s = %+v, want a local %s", v, s, v)
+		}
+	}
+	if n := read(); n != 200 {
+		t.Errorf("amendment_growth_max_pct reads %d after the legal sets, want the last, 200", n)
+	}
+	for _, bad := range []string{"0", "-1", "abc", "1.5", "+5"} {
+		_, err := e.eng.SetProjectSettings(e.ctx, envRepo, map[string]string{SettingAmendmentGrowthMaxPct: bad})
+		if !errors.Is(err, ErrInvalidSetting) {
+			t.Errorf("set %q: err = %v, want ErrInvalidSetting", bad, err)
+			continue
+		}
+		// The refusal ends before the list of valid keys.
+		msg, _, _ := strings.Cut(err.Error(), "; valid keys:")
+		if !strings.Contains(msg, SettingAmendmentGrowthMaxPct) || !strings.Contains(msg, strconv.Quote(bad)) {
+			t.Errorf("set %q: err = %q, want the refusal naming the key and the value", bad, err)
+		}
+	}
+	if raw := e.str("SELECT settings FROM projects WHERE id = ?", e.project); !strings.Contains(raw, `"amendment_growth_max_pct":200`) {
+		t.Errorf("stored settings %s lost the prior amendment_growth_max_pct 200", raw)
+	}
+	// An empty value removes the key, as it does for every setting: back
+	// to the default, which is off.
+	got := e.set(map[string]string{SettingAmendmentGrowthMaxPct: ""})
+	if s := settingOf(t, got, SettingAmendmentGrowthMaxPct); !s.Default || s.Value != "0" || s.Source != SourceDefault {
+		t.Errorf("after reset = %+v, want 0 from the default again", s)
+	}
+	if n := read(); n != 0 {
+		t.Errorf("amendment_growth_max_pct after reset reads %d, want 0", n)
+	}
+	// A stored 0 — unreachable through the parser, but a row may hold one
+	// — is off too and shows 0.
+	e.setSettings(`{"amendment_growth_max_pct": 0}`)
+	if s := settingOf(t, *mustSettings(t, e), SettingAmendmentGrowthMaxPct); s.Value != "0" {
+		t.Errorf("a stored 0 shows %+v, want 0", s)
+	}
+	if n := read(); n != 0 {
+		t.Errorf("a stored 0 reads %d, want 0 (off)", n)
+	}
+}
+
 // land_ready is a repo-relative path: an absolute path or one that
 // escapes the repository is refused.
 func TestLandReadyValidation(t *testing.T) {
@@ -382,5 +518,55 @@ func TestCheckTimeoutSetting(t *testing.T) {
 		if !errors.Is(err, ErrInvalidSetting) || !strings.Contains(err.Error(), "takes a positive whole number of minutes") {
 			t.Errorf("set %q: err = %v, want the positive-integer refusal", bad, err)
 		}
+	}
+}
+
+// check_max_parallel is a positive whole number of checks, never minutes:
+// 0, a negative number and anything that is not a whole number are refused
+// naming the key and the value. It has no built-in value: unset shows
+// none, a stored value shows the integer, and an empty value removes it.
+func TestCheckMaxParallelSetting(t *testing.T) {
+	e := newEnv(t)
+	if s := settingOf(t, *mustSettings(t, e), SettingCheckMaxParallel); !s.Default || s.Value != "none" || s.Source != SourceDefault {
+		t.Errorf("default = %+v, want none from the default", s)
+	}
+	for _, v := range []string{"1", "2", "12"} {
+		if raw, err := parseSettingValue(SettingCheckMaxParallel, v); err != nil || string(raw) != v {
+			t.Errorf("parse %q = %s, %v; want the integer %s", v, raw, err, v)
+		}
+	}
+	got := e.set(map[string]string{SettingCheckMaxParallel: "2"})
+	if s := settingOf(t, got, SettingCheckMaxParallel); s.Value != "2" || s.Default || s.Source != SourceLocal {
+		t.Errorf("after set = %+v, want 2 local", s)
+	}
+	for _, bad := range []string{"0", "-1", "1.5", "abc", "two"} {
+		_, err := e.eng.SetProjectSettings(e.ctx, envRepo, map[string]string{SettingCheckMaxParallel: bad})
+		if !errors.Is(err, ErrInvalidSetting) {
+			t.Errorf("set %q: err = %v, want ErrInvalidSetting", bad, err)
+			continue
+		}
+		// The refusal ends before the list of valid keys, whose names
+		// alone hold the word minutes.
+		msg, _, _ := strings.Cut(err.Error(), "; valid keys:")
+		if !strings.Contains(msg, "takes a positive whole number") || !strings.Contains(msg, SettingCheckMaxParallel+" takes") ||
+			!strings.Contains(msg, strconv.Quote(bad)) || strings.Contains(msg, "minutes") {
+			t.Errorf("set %q: err = %q, want the positive-whole-number refusal naming the key and the value", bad, err)
+		}
+	}
+	// A row that holds no positive integer shows none, as unset does.
+	for _, row := range []string{`{"check_max_parallel":0}`, `{"check_max_parallel":-1}`, `{"check_max_parallel":"2"}`} {
+		e.exec(`UPDATE projects SET settings = ? WHERE id = ?`, row, e.project)
+		if s := settingOf(t, *mustSettings(t, e), SettingCheckMaxParallel); s.Value != "none" {
+			t.Errorf("row %s = %+v, want none", row, s)
+		}
+	}
+	// An empty value removes the key, as it does for every setting.
+	e.set(map[string]string{SettingCheckMaxParallel: "12"})
+	got = e.set(map[string]string{SettingCheckMaxParallel: ""})
+	if s := settingOf(t, got, SettingCheckMaxParallel); !s.Default || s.Value != "none" || s.Source != SourceDefault {
+		t.Errorf("after reset = %+v, want none from the default again", s)
+	}
+	if raw := e.str("SELECT settings FROM projects WHERE id = ?", e.project); strings.Contains(raw, SettingCheckMaxParallel) {
+		t.Errorf("the reset left %s in the stored settings %s", SettingCheckMaxParallel, raw)
 	}
 }

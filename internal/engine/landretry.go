@@ -198,12 +198,19 @@ func landRetryEligibleTx(tx *sql.Tx, project, taskID int64) error {
 			return refuse("task %d is parked by a landing failure about its content (%s): use task_restart", taskID, oneLine(p.Reason, 200))
 		}
 	}
+	if msg, missing, err := commitMessageTx(tx, taskID); err != nil {
+		return err
+	} else if msg == "" {
+		return refuse("the commit message of task %d is missing: use task_restart", taskID)
+	} else if len(missing) > 0 {
+		return refuse("the commit message of task %d lacks a required line, missing %s: use task_restart", taskID, quotedLines(missing))
+	}
 	// What landableDoneTx reads of a done task, read of the parked one.
 	var class string
 	if err := tx.QueryRow("SELECT class FROM tasks WHERE id = ?", taskID).Scan(&class); err != nil {
 		return fmt.Errorf("read task %d: %w", taskID, err)
 	}
-	if class != classImplement {
+	if !classOf(class).Lands {
 		return refuse("task %d is of class %s, which never lands", taskID, class)
 	}
 	if ok, err := taskApprovedTx(tx, taskID); err != nil {

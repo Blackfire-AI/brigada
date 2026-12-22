@@ -203,7 +203,7 @@ func TestSalvageAbortsMarkerFreeUnmerged(t *testing.T) {
 	}
 
 	branch := ws.branch + "-salvage-29"
-	saved, err := ws.salvage(ctx, branch)
+	saved, _, err := ws.salvage(ctx, branch)
 	if err != nil || !saved {
 		t.Fatalf("salvage = %v, %v; want the other work saved", saved, err)
 	}
@@ -267,7 +267,7 @@ func TestSalvageAbortsUnfinishedMerge(t *testing.T) {
 	}
 
 	branch := ws.branch + "-salvage-26"
-	saved, err := ws.salvage(ctx, branch)
+	saved, _, err := ws.salvage(ctx, branch)
 	if err != nil || !saved {
 		t.Fatalf("salvage = %v, %v; want the other work saved", saved, err)
 	}

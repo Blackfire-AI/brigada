@@ -138,14 +138,14 @@ type landBatchCandidate struct {
 // it — and it is a candidate whatever the filters read.
 func (e *Engine) landBatchCandidatesTx(tx *sql.Tx, project, trigger int64, now time.Time) ([]landBatchCandidate, error) {
 	rows, err := tx.Query(`SELECT t.id FROM tasks t JOIN plans p ON p.id = t.plan_id
-		WHERE p.project_id = ? AND t.state = ? AND t.class = ?
+		WHERE p.project_id = ? AND t.state = ? AND t.class IN (`+landingClassesSQL()+`)
 			AND NOT EXISTS (SELECT 1 FROM landings l WHERE l.task_id = t.id)
 			AND NOT EXISTS (SELECT 1 FROM land_holds h WHERE h.task_id = t.id)
 			AND (t.land_retry_at IS NULL OR t.land_retry_at <= ?)
 			AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.key = 'task:' || t.id
 				AND j.status IN ('queued', 'leased', 'running'))
 			AND NOT `+reservedLiveBatch("t.id")+`
-		ORDER BY t.id`, project, taskDone, classImplement, fmtTime(now))
+		ORDER BY t.id`, project, taskDone, fmtTime(now))
 	if err != nil {
 		return nil, fmt.Errorf("list the ready landings of project %d: %w", project, err)
 	}
@@ -182,10 +182,10 @@ func (e *Engine) landBatchCandidatesTx(tx *sql.Tx, project, trigger int64, now t
 		} else if !ok {
 			continue
 		}
-		if dep, baseRef, depBranch, stale, err := staleBaseTx(tx, id); err != nil {
+		if park, _, err := e.landRefusalTx(tx, project, id, now); err != nil {
 			return nil, err
-		} else if stale {
-			if err := e.parkStaleBaseTx(tx, project, id, dep, baseRef, depBranch, "the landing is refused", true, now); err != nil {
+		} else if park != nil {
+			if err := park(); err != nil {
 				return nil, err
 			}
 			continue
@@ -607,17 +607,16 @@ func (e *Engine) landBatchGrantMembersTx(tx *sql.Tx, j *jobRow, now time.Time) (
 			}
 		}
 		if !drop {
-			dep, baseRef, depBranch, stale, err := staleBaseTx(tx, id)
+			project, err := TaskProjectIDTx(tx, id)
+			if err != nil {
+				return nil, fmt.Errorf("read the project of task %d: %w", id, err)
+			}
+			park, _, err := e.landRefusalTx(tx, project, id, now)
 			if err != nil {
 				return nil, err
 			}
-			if stale {
-				var project int64
-				if err := tx.QueryRow(`SELECT p.project_id FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE t.id = ?`, id).
-					Scan(&project); err != nil {
-					return nil, fmt.Errorf("read the project of task %d: %w", id, err)
-				}
-				if err := e.parkStaleBaseTx(tx, project, id, dep, baseRef, depBranch, "the landing is refused", true, now); err != nil {
+			if park != nil {
+				if err := park(); err != nil {
 					return nil, err
 				}
 				drop = true

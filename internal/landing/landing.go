@@ -154,6 +154,72 @@ func LandedBranchHead(ctx context.Context, dir string, id int64) (string, error)
 	return trailer[at+1:], nil
 }
 
+// LandedTip is the recorded tip a branch continues from (§7.1): of the
+// landings on onto's history that branch's own history lacks — the
+// commits of branch..onto carrying a Brigada-Task trailer — the newest
+// whose Brigada-Branch trailer names a head that is an ancestor of
+// branch, and that head. A task that continued another task's branch while
+// its recorded base is the land target holds the other task's changes
+// in its history, and the other task's squash holds them on onto: diffed
+// or merged from the tip, the branch carries its own changes alone. ""
+// when no such landing names a head the branch descends from.
+func LandedTip(ctx context.Context, dir, onto, branch string) (string, error) {
+	out, err := text(ctx, dir, "log", "--format=%(trailers:key=Brigada-Branch,valueonly)%x00",
+		"-E", "--grep=^Brigada-Task: [0-9]+$", branch+".."+onto)
+	if err != nil {
+		return "", err
+	}
+	for _, rec := range strings.Split(out, "\x00") {
+		trailer := strings.TrimSpace(rec)
+		at := strings.LastIndexByte(trailer, '@')
+		if at < 0 || at+1 == len(trailer) {
+			continue
+		}
+		sha, err := text(ctx, dir, "rev-parse", "--verify", "--quiet", trailer[at+1:]+"^{commit}")
+		if err != nil {
+			continue // a head this clone never fetched is no ancestor of branch
+		}
+		sha = strings.TrimSpace(sha)
+		if succeeds(ctx, dir, "merge-base", "--is-ancestor", sha, branch) {
+			return sha, nil
+		}
+	}
+	return "", nil
+}
+
+// LandedInHistory is the landing of task id that branch's own history
+// holds as well as onto's (§7.1): the newest commit with Brigada-Task: id
+// whose Brigada-Branch trailer names name and a head that is an ancestor
+// of branch, and which is itself an ancestor of both branch and onto. A
+// branch that merged the land target after its dependency landed holds
+// that landing; the merge-base of onto and the branch then lies at or
+// above it, so the three-dot diff from onto carries the task's own change
+// alone. Every commit with the number is looked at, for a rebuilt store
+// can reuse numbers: one naming another branch, or a head the branch does
+// not descend from, is not the landing. A landing the branch holds only
+// through a waiting ref whose commits were dropped and made again is not
+// on onto's history and is not taken. "" when there is none.
+func LandedInHistory(ctx context.Context, dir string, id int64, name, branch, onto string) (string, error) {
+	all, err := LandedCommits(ctx, dir, onto)
+	if err != nil {
+		return "", err
+	}
+	for _, c := range all[id] {
+		if c.Branch != name || c.Head == "" {
+			continue
+		}
+		head, err := text(ctx, dir, "rev-parse", "--verify", "--quiet", c.Head+"^{commit}")
+		if err != nil {
+			continue // a head this clone never fetched is no ancestor of branch
+		}
+		if succeeds(ctx, dir, "merge-base", "--is-ancestor", strings.TrimSpace(head), branch) &&
+			succeeds(ctx, dir, "merge-base", "--is-ancestor", c.SHA, branch) {
+			return c.SHA, nil
+		}
+	}
+	return "", nil
+}
+
 // Candidate is one commit carrying a task's Brigada-Task trailer (§7.1):
 // its full sha, and the branch and head its Brigada-Branch trailer names
 // in Message's `branch@head` form, split at the last '@' as

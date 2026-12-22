@@ -45,6 +45,14 @@ const (
 	RestartAuto      = "auto"
 )
 
+// The automatic restarts task_restarted tells apart (§14.2).
+const (
+	restartSetupRetry   = "setup_retry"
+	restartTransientCLI = "transient_cli"
+	restartEscalation   = "escalation"
+	restartHeavyRetry   = "heavy_retry"
+)
+
 // restartCaller is the caller a restart records: the one given, else the
 // foreman.
 func restartCaller(c string) string {

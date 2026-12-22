@@ -150,8 +150,9 @@ func TestStopAskingHelpLine(t *testing.T) {
 // in front of it, then the hint.
 func TestBareDispatcherUsageOnce(t *testing.T) {
 	want := map[string]string{
-		"plan": "usage: brigada plan approve [--and-stop-asking] <id> | brigada plan reject <id>",
-		"push": "usage: brigada push approve [--repo URL] [--no-start]",
+		"plan":    "usage: brigada plan approve [--and-stop-asking] <id> | brigada plan reject <id>",
+		"push":    "usage: brigada push approve [--repo URL] [--no-start]",
+		"release": "usage: brigada release request <sha> [--issue N]... [--repo URL] [--no-start] | brigada release approve <id> | brigada release reject <id>",
 	}
 	for cmd, line := range want {
 		var out, err bytes.Buffer

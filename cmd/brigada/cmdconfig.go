@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -37,8 +38,16 @@ func runConfig(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return fail(stderr, err)
 	}
 	var agents agentSpecs
+	// config is a read command: a line with an unknown class is shown
+	// flagged, not failed on.
+	var bad []*unknownClassError
 	for _, spec := range saved {
-		if err := agents.Set(spec); err != nil {
+		err := agents.Set(spec)
+		var unknown *unknownClassError
+		switch {
+		case errors.As(err, &unknown):
+			bad = append(bad, unknown)
+		case err != nil:
 			return fail(stderr, fmt.Errorf("saved agents: %w", err))
 		}
 	}
@@ -81,7 +90,10 @@ func runConfig(ctx context.Context, args []string, stdout, stderr io.Writer) int
 			printInitWrapped(stdout, "    warning: ", "      ", w)
 		}
 	}
-	if len(agents.specs) == 0 {
+	for _, e := range bad {
+		printInitWrapped(stdout, "  ", "    ", badClassFlag(e, len(agents.specs) > 0))
+	}
+	if len(agents.specs) == 0 && len(bad) == 0 {
 		fmt.Fprintln(stdout, "  no saved agents; run brigada init")
 	}
 	state := "stopped"
@@ -276,9 +288,12 @@ func printConfigMachine(rt *runtime, flagStateDir string, stdout, stderr io.Writ
 		{"permission.<harness>/<model>", "the harness default"},
 		{"tools.claude/<model>", "unset: the claude permission applies"},
 		{"tracker.<host>.token", "none"},
+		{"tracker.<host>.write_token", "none"},
+		{"tracker.<host>.write_token.<forge user>", "none: a role with that forge_user cannot write"},
 	}
 	// The loader already validated this file. No accepted key holds a secret:
-	// an env.<harness>.<VAR> or tracker.<host>.token value is a reference,
+	// an env.<harness>.<VAR>, tracker.<host>.token, write_token or write_token.<login>
+	// value is a reference,
 	// shown as written and never resolved here. Do not read harness config
 	// or credential files into this map.
 	data, err := os.ReadFile(rt.configPath)

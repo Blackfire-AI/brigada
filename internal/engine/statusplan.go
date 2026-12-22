@@ -13,8 +13,8 @@ import (
 const planRecentTransitions = 8
 
 // PlanScope is what a plan-scoped status adds to the plan's own entry
-// (§10): the plan's spend, the commit its landing head stands at and the
-// newest items of its timeline.
+// (§10): the plan's spend, the commit its landing head stands at, the
+// newest items of its timeline and the remaining scope's shape.
 type PlanScope struct {
 	PlanID int64 `json:"plan_id"`
 	// Tokens and CostUSD sum the usage the plan's jobs reported: input
@@ -27,6 +27,11 @@ type PlanScope struct {
 	LandHead string `json:"land_head,omitempty"`
 	// Recent is the plan's newest timeline items, oldest first.
 	Recent []history.Item `json:"recent,omitempty"`
+	// Shape is the plan's remaining shape (§6.2 "Plan shape"): the
+	// twelve-field object over the tasks that are not done, cancelled or
+	// retired. An estimate it cannot make is left out of the JSON, never
+	// zero.
+	Shape PlanShape `json:"shape"`
 }
 
 // StatusForPlan is the status narrowed to one plan (§10), so an operator
@@ -37,7 +42,7 @@ type PlanScope struct {
 // instruction inventories are left out. A plan that does not exist, or
 // that project's scope does not reach, is ErrNoPlan.
 func (e *Engine) StatusForPlan(ctx context.Context, project, plan int64) (StatusInfo, error) {
-	full, err := e.status(ctx, project, false, true)
+	full, err := e.status(ctx, project, StatusOptions{All: true})
 	if err != nil {
 		return StatusInfo{}, err
 	}
@@ -101,6 +106,12 @@ func (e *Engine) StatusForPlan(ctx context.Context, project, plan int64) (Status
 	err = e.store.View(ctx, func(tx *sql.Tx) error {
 		var err error
 		scope.Tokens, scope.CostUSD, err = planSpendTx(tx, plan)
+		if err != nil {
+			return err
+		}
+		// The remaining shape alone: the kept one is the plan review's
+		// and the envelope's, never a status display's.
+		scope.Shape, err = e.planShapeTx(tx, plan, planShapeRemaining)
 		return err
 	})
 	if err != nil {

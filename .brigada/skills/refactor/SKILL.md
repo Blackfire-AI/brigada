@@ -17,7 +17,7 @@ description: Restructuring code while preserving observable behavior.
    reconsider there.
 4. Update docs only for renamed names docs still spell
    old way; add no new prose for moved code.
-5. Leave CHANGELOG.md to changelog task foreman plans;
-   never claim behavior change.
+5. Add a CHANGELOG.md entry only when the task's spec
+   asks for one; never claim behavior change.
 
 If tools can run relevant tests, commands or checks, run them; else verify by inspection and say so in summary.

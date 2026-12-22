@@ -22,6 +22,7 @@ import (
 	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/history"
+	"github.com/Blackfire-AI/brigada/internal/history/tableview"
 	"github.com/Blackfire-AI/brigada/internal/logo"
 	"github.com/Blackfire-AI/brigada/internal/term"
 )
@@ -29,7 +30,10 @@ import (
 // fakeTop stubs the top client: what it serves, what fails and what the
 // calls asked. status is the unscoped answer; scopedStatus is a project
 // reader's, and when nil the reader serves status without its agent
-// entries, as the engine does.
+// entries, as the engine does. A reader's StatusWithAgents adds the
+// unscoped answer's agent entries after the scoped ones, as the engine's
+// agents flag does. statusCalls and scopedStatusCalls count every status
+// call, with or without the agents.
 type fakeTop struct {
 	status          api.Status
 	scopedStatus    *api.Status
@@ -53,6 +57,10 @@ type fakeTop struct {
 func (f *fakeTop) Status(context.Context) (api.Status, error) {
 	f.statusCalls++
 	return f.status, f.statusErr
+}
+
+func (f *fakeTop) StatusWithAgents(ctx context.Context) (api.Status, error) {
+	return f.Status(ctx)
 }
 
 func (f *fakeTop) Capacity(_ context.Context, projectID int64) (engine.CapacitySnapshot, error) {
@@ -96,6 +104,20 @@ func (r fakeTopReader) Status(context.Context) (api.Status, error) {
 		}
 	}
 	return st, r.scopedStatusErr
+}
+
+func (r fakeTopReader) StatusWithAgents(ctx context.Context) (api.Status, error) {
+	st, err := r.Status(ctx)
+	if err != nil {
+		return st, err
+	}
+	st.NeedsYou = append([]engine.NeedsYouItem{}, st.NeedsYou...)
+	for _, n := range r.status.NeedsYou {
+		if n.Kind == "agent" {
+			st.NeedsYou = append(st.NeedsYou, n)
+		}
+	}
+	return st, nil
 }
 
 func (r fakeTopReader) Capacity(ctx context.Context, projectID int64) (engine.CapacitySnapshot, error) {
@@ -509,6 +531,11 @@ func TestTopNeedsYouCompactLines(t *testing.T) {
 		{"agent", engine.NeedsYouItem{Kind: "agent", ID: 4, State: "broken", Title: "dsh/large", Reason: "auth: no key"}, "! dsh/large auth: no key  → brigada agent reset dsh/large"},
 		{"foreman", engine.NeedsYouItem{Kind: "foreman", ID: 1, State: "outage", Title: "https://example.invalid/r.git", Reason: "turns failed on the infrastructure"}, "! https://example.invalid/r.git turns failed on the infrastructure"},
 		{"project", engine.NeedsYouItem{Kind: "project", ID: 2, State: "duplicate", Title: "https://example.invalid/r.git", Reason: "projects 1 and 2 are the same repository"}, "! https://example.invalid/r.git projects 1 and 2 are the same repository"},
+		{"release", engine.NeedsYouItem{Kind: "release", ID: 5, State: "held", Title: "https://example.invalid/r.git",
+			Reason: "release 5: staging@0123456789ab -> main, CI green, requested by the user; release: brigada release approve 5; reject: brigada release reject 5"},
+			"! release 5: staging@0123456789ab -> main, CI green, requested by the user  → brigada release approve 5"},
+		{"release whose after_release failed", engine.NeedsYouItem{Kind: "release", ID: 5, State: "settled", Title: "https://example.invalid/r.git",
+			Reason: "release 5: after_release failed: exit 3"}, "! release 5: after_release failed: exit 3"},
 		{"no reason shows the state", engine.NeedsYouItem{Kind: "task", ID: 7, State: "needs_user"}, "! #7 needs_user"},
 	}
 	for _, tt := range tests {
@@ -723,6 +750,7 @@ func TestTopEventWords(t *testing.T) {
 		{"task_pushed", ev("task_pushed", 328, 0, `{}`), "15:02  task  #328  pushed"},
 		{"task_failed", ev("task_failed", 4, 0, `{"status":"failed"}`), "15:02  task  #4  failed"},
 		{"task_land_failed", ev("task_land_failed", 4, 0, `{"reason":"conflict"}`), "15:02  task  #4  land failed"},
+		{"task_changed_never_lands", ev("task_changed_never_lands", 4, 0, `{"class":"answer","branch":"fix/x","count":1}`), "15:02  task  #4  changed 1 path, never lands"},
 		{"review approve", ev("review_verdict", 0, 9, `{"status":"approve","branch":"fix/x"}`), "15:02  review  approve  fix/x"},
 		{"review changes", ev("review_verdict", 0, 9, `{"status":"changes","branch":"fix/x"}`), "15:02  review  changes  fix/x"},
 		{"review no verdict", ev("review_verdict", 0, 9, `{"status":"no_verdict"}`), "15:02  review  no verdict"},
@@ -730,6 +758,12 @@ func TestTopEventWords(t *testing.T) {
 		{"agent_recovered", ev("agent_recovered", 0, 0, `{"harness":"codex","model":"gpt-5"}`), "15:02  agent  recovered  codex/gpt-5"},
 		{"agent_cooling", ev("agent_cooling", 3, 5, `{"account":"work","until":"`+until+`"}`), "15:02  agent  cooling  work until 16:04"},
 		{"agent_cooling without a deadline", ev("agent_cooling", 3, 5, `{"account":"work"}`), "15:02  agent  cooling  work"},
+		{"role_schedule_message", ev("role_schedule_message", 0, 0, `{"role":"ea","entry":"t","due_at":"2026-10-13T09:00:00Z","missed":3,"text":"Write the digest.","source":"schedule t"}`),
+			"15:02  role  schedule message  role ea entry=t due=2026-10-13T09:00:00Z missed=3"},
+		{"role_scheduled", ev("role_scheduled", 0, 0, `{"role":"ea","entry":"t","due_at":"2026-10-13T09:00:00Z","outcome":"woken","job":41}`),
+			"15:02  role  scheduled  role ea entry=t due=2026-10-13T09:00:00Z outcome=woken job=41"},
+		{"role_schedule_delivered", ev("role_schedule_delivered", 0, 0, `{"role":"ea","entry":"t","job":43,"schedule_message":7}`),
+			"15:02  role  schedule delivered  role ea entry=t job=43 message=7"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -780,7 +814,7 @@ func TestTopAndHistoryShareWords(t *testing.T) {
 	if !ok {
 		t.Fatal("the cooling event is not a history row")
 	}
-	if line, want := row.Line(history.FitWidths([]history.TableRow{row}), term.Style{}), "10-20 15:02  agent  cooling  work until 10-20 16:04"; line != want {
+	if line, want := tableview.Line(row, tableview.FitWidths([]history.TableRow{row}), term.Style{}), "10-20 15:02  agent  cooling  work until 10-20 16:04"; line != want {
 		t.Errorf("history row = %q, want %q", line, want)
 	}
 }
@@ -1680,6 +1714,14 @@ func TestTopPlanlessJobsHaveNoHead(t *testing.T) {
 			t.Errorf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 		}
 	})
+	t.Run("a broken agent's pair and reason survive the cut", func(t *testing.T) {
+		m := calm()
+		m.status.Held = []engine.HeldJob{{ID: 61, Kind: "foreman", Layer: "broken", Agent: "claude/opus", Broken: "auth"}}
+		got := strings.Join(between(80, m), "\n")
+		if !strings.Contains(got, "held: waiting: claude/opus is broken, its login is refused;") || strings.Contains(got, "agents reset claude/opus`") {
+			t.Errorf("want the row cut after the pair and the reason:\n%s", got)
+		}
+	})
 	t.Run("no plan-less job", func(t *testing.T) {
 		got := plainTop(busyTopModel(), 100, 0)
 		if strings.Contains(got, "FOREMAN") || strings.Contains(got, "JOBS") {
@@ -2114,8 +2156,30 @@ func TestTopFetchWithProjectScopesEveryCall(t *testing.T) {
 	if fake.readerProject != 7 || fake.capacityProject != 7 || fake.historyProject != 7 {
 		t.Errorf("reader %d, capacity %d, history %d; want 7 on all three", fake.readerProject, fake.capacityProject, fake.historyProject)
 	}
-	if fake.scopedStatusCalls != 1 || fake.statusCalls != 1 {
-		t.Errorf("scoped Status calls %d, unscoped %d; want one of each", fake.scopedStatusCalls, fake.statusCalls)
+	if fake.scopedStatusCalls != 1 || fake.statusCalls != 0 {
+		t.Errorf("scoped Status calls %d, unscoped %d; want exactly one scoped", fake.scopedStatusCalls, fake.statusCalls)
+	}
+}
+
+// TestTopMakesOneStatusCallPerRefresh: a tick reads the status once,
+// with --project or without, so a running top adds one status read per
+// refresh to the engine, not two; the broken agents still reach the
+// project's queue.
+func TestTopMakesOneStatusCallPerRefresh(t *testing.T) {
+	for _, repo := range []string{"https://example.invalid/r.git", ""} {
+		fake := otherProjectsFake(ownProjectStatus())
+		for tick := 1; tick <= 3; tick++ {
+			model, err := topFetch(context.Background(), fake, repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := fake.statusCalls + fake.scopedStatusCalls; n != tick {
+				t.Fatalf("repo %q: %d status calls after %d ticks, want one per tick", repo, n, tick)
+			}
+			if repo != "" && (len(model.status.NeedsYou) != 1 || model.status.NeedsYou[0].Kind != "agent") {
+				t.Errorf("NeedsYou = %+v, want the broken agent", model.status.NeedsYou)
+			}
+		}
 	}
 }
 
@@ -2286,6 +2350,26 @@ func ownProjectStatus() api.Status {
 	}
 }
 
+// TestTopSoleProjectShowsTheTurnOfNoProject: with one project the header
+// is worded after it, and without --project the view still shows a turn
+// bound to no project as `job #88`; with --project the scoped status,
+// which has none, is what shows.
+func TestTopSoleProjectShowsTheTurnOfNoProject(t *testing.T) {
+	const repo = "https://example.invalid/r.git"
+	fake := otherProjectsFake(ownProjectStatus())
+	fake.status.Running = []engine.StatusJob{{ID: 88, Kind: "role", Status: "running"}}
+	for _, scope := range []string{"", repo} {
+		model, err := topFetch(context.Background(), fake, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := plainTop(model, 100, 0)
+		if shows := strings.Contains(got, "job #88"); shows != (scope == "") {
+			t.Errorf("--project %q: the frame shows the turn = %v:\n%s", scope, shows, got)
+		}
+	}
+}
+
 // TestTopProjectKeepsBrokenAgentsAndNothingElse: the unscoped call adds
 // the agent entry, so NEEDS YOU shows it and AGENTS its reason, and no
 // other entry or plan of another project reaches the frame.
@@ -2337,19 +2421,40 @@ func TestTopProjectAgentSurvivesTheCap(t *testing.T) {
 	}
 }
 
-// TestTopProjectFailedAgentCallKeepsTheScopedStatus: the unscoped call's
-// failure is the tick's error, the project's plans still render and the
-// snapshot fails as on any fetch error.
-func TestTopProjectFailedAgentCallKeepsTheScopedStatus(t *testing.T) {
+// TestTopProjectMakesNoUnscopedStatusCall: the agents ride in the
+// project's own status call, so an unscoped status that would fail is
+// never asked for: the tick is clean, the project's plans render with
+// the agent, and the snapshot succeeds.
+func TestTopProjectMakesNoUnscopedStatusCall(t *testing.T) {
 	boom := errors.New("unscoped down")
 	fake := otherProjectsFake(ownProjectStatus())
 	fake.statusErr = boom
 	model, err := topFetch(context.Background(), fake, "https://example.invalid/r.git")
+	if err != nil || model.err != nil {
+		t.Fatalf("err %v, model.err %v; want none", err, model.err)
+	}
+	if fake.statusCalls != 0 {
+		t.Errorf("unscoped Status calls = %d, want none", fake.statusCalls)
+	}
+	got := plainTop(model, 100, 0)
+	if !strings.Contains(got, "own project plan") || strings.Contains(got, "other project plan") || !strings.Contains(got, "! claude/opus login expired") {
+		t.Errorf("the scoped plans and the agent did not render:\n%s", got)
+	}
+	var out, errOut bytes.Buffer
+	if code := printTopSnapshot(context.Background(), fake, "https://example.invalid/r.git", "", topNow, &out, &errOut); code != 0 {
+		t.Errorf("snapshot exit %d, want 0: %s", code, errOut.String())
+	}
+}
+
+// TestTopProjectFailedStatusFailsTheTick: the one status call failing is
+// the tick's error, and the snapshot fails as on any fetch error.
+func TestTopProjectFailedStatusFailsTheTick(t *testing.T) {
+	boom := errors.New("scoped down")
+	fake := otherProjectsFake(ownProjectStatus())
+	fake.scopedStatusErr = boom
+	model, err := topFetch(context.Background(), fake, "https://example.invalid/r.git")
 	if !errors.Is(err, boom) || !errors.Is(model.err, boom) {
 		t.Fatalf("err %v, model.err %v; want %v", err, model.err, boom)
-	}
-	if got := plainTop(model, 100, 0); !strings.Contains(got, "own project plan") || strings.Contains(got, "other project plan") {
-		t.Errorf("the scoped plans did not survive:\n%s", got)
 	}
 	var out, errOut bytes.Buffer
 	if code := printTopSnapshot(context.Background(), fake, "https://example.invalid/r.git", "", topNow, &out, &errOut); code != 1 {
@@ -2388,8 +2493,8 @@ func (r *topRequests) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // TestTopAPIScopesTheRequests: the real client's requests carry the
-// project with --project, but for the extra unscoped status, and carry
-// none without it.
+// project with --project — the one status request asking for the
+// agents too — and carry none without it.
 func TestTopAPIScopesTheRequests(t *testing.T) {
 	count := func(seen []string, path string) (scoped, unscoped int) {
 		for _, req := range seen {
@@ -2409,8 +2514,13 @@ func TestTopAPIScopesTheRequests(t *testing.T) {
 	if _, err := topFetch(context.Background(), client, "https://example.invalid/r.git"); err != nil {
 		t.Fatal(err)
 	}
-	if s, u := count(requests.seen, "/v1/status"); s != 1 || u != 1 {
-		t.Errorf("status scoped %d, unscoped %d, want 1 and 1: %q", s, u, requests.seen)
+	if s, u := count(requests.seen, "/v1/status"); s != 1 || u != 0 {
+		t.Errorf("status scoped %d, unscoped %d, want 1 and 0: %q", s, u, requests.seen)
+	}
+	for _, req := range requests.seen {
+		if strings.HasPrefix(req, "/v1/status?") && !strings.Contains(req, "agents=1") {
+			t.Errorf("status request %q does not ask for the agents", req)
+		}
 	}
 	for _, path := range []string{"/v1/capacity", "/v1/history"} {
 		if s, u := count(requests.seen, path); s != 1 || u != 0 {
@@ -3662,6 +3772,57 @@ func TestTopReportLine(t *testing.T) {
 	}
 }
 
+// TestTopVeryLongReportFitsEventTitle pins top's own preview form for a
+// very long report: one width-fitted prefix of the first line on the
+// EVENTS title, with no later line and no history pointer.
+func TestTopVeryLongReportFitsEventTitle(t *testing.T) {
+	model := agentsModel()
+	first := strings.Repeat("very long report line ", 150)
+	later := make([]string, 200)
+	for i := range later {
+		later[i] = fmt.Sprintf("later report line %d", i+1)
+	}
+	model.status.Report = &engine.StatusReport{ProjectID: 1, JobID: 41, Text: first + "\n" + strings.Join(later, "\n")}
+	style := term.New(logo.Caps{UTF8: true})
+	plainFirst := topMarkdownPlain(first)
+
+	for _, width := range []int{60, 80, 100, 120} {
+		lines := renderTop(model, width, 0, topNow, style)
+		title := ""
+		for _, line := range lines {
+			if term.CellWidth(line) > width {
+				t.Errorf("width %d: line runs %d cells:\n%s", width, term.CellWidth(line), line)
+			}
+			if strings.HasPrefix(line, "╭─ EVENTS ") {
+				title = line
+			}
+		}
+		if title == "" {
+			t.Fatalf("width %d: no EVENTS box in:\n%s", width, strings.Join(lines, "\n"))
+		}
+		// "EVENTS" and the box corners, dashes and spaces take 12 cells,
+		// and the right text keeps 3.
+		wantRight := cutLine(plainFirst, width-15)
+		if !strings.HasSuffix(wantRight, "...") || !strings.HasPrefix(plainFirst, strings.TrimSuffix(wantRight, "...")) ||
+			!strings.HasSuffix(title, " "+wantRight+" ─╮") {
+			t.Errorf("width %d: EVENTS title = %q, want the first line cut to %q", width, title, wantRight)
+		}
+		joined := strings.Join(lines, "\n")
+		reportRows := 0
+		for _, line := range lines {
+			if strings.Contains(line, "very long report line") {
+				reportRows++
+			}
+		}
+		if reportRows != 1 {
+			t.Errorf("width %d: the report appears on %d rows, want only the EVENTS title", width, reportRows)
+		}
+		if strings.Contains(joined, "later report line") || strings.Contains(joined, "(full: brigada history") {
+			t.Errorf("width %d: a later report line or pointer leaked into top:\n%s", width, joined)
+		}
+	}
+}
+
 // TestTopForemanAndJobsNotes: the user's messages and the slot holders
 // show in the FOREMAN block, a pending runner restart in the JOBS block,
 // each in a dim line of the held class; a headless turn whose job runs is
@@ -3789,6 +3950,15 @@ func TestTopAgentsOrderIsStable(t *testing.T) {
 		if o != "a/m b/m c/m" {
 			t.Errorf("orders = %q, want a/m b/m c/m each time", orders)
 		}
+	}
+}
+
+func TestTopAgentCellCoolingNamesModel(t *testing.T) {
+	cool := topNow.Add(time.Hour).UTC().Format(engine.TimeLayout)
+	got := topAgentCell(engine.CapacityAgent{Quota: "cooling", CoolingModel: "opus", CoolingUntil: cool},
+		nil, "claude/opus", len("claude/opus"), "H×3", 60, "", topNow, term.New(logo.Caps{UTF8: true}))
+	if !strings.Contains(got, "opus until ") {
+		t.Errorf("agent cell = %q, want the cooling model", got)
 	}
 }
 
@@ -4466,5 +4636,102 @@ func TestRenderTopFinalOrder(t *testing.T) {
 	}
 	if strings.Contains(got, "\n\n") || strings.HasSuffix(got, "\n") {
 		t.Errorf("stray blank line:\n%q", got)
+	}
+}
+
+// TestTopNeedsYouChangedNeverLands: the line of a done task that never
+// lands but changed files shows whole, with no command in its tail.
+func TestTopNeedsYouChangedNeverLands(t *testing.T) {
+	reason := engine.ChangedNeverLandsText(7, "answer", 2, "brigada/task-7")
+	item := engine.NeedsYouItem{Kind: "task", ID: 7, State: "done", PlanID: 3, Reason: reason}
+	want := "! #7 task 7 (class answer) changed 2 paths on branch brigada/task-7; answer never lands"
+	if got := topNeedsYouLine(item); got != want {
+		t.Errorf("line = %q, want %q", got, want)
+	}
+	if got := topNeedsYouTail(item, api.Status{}, true, term.Style{}); got != "" {
+		t.Errorf("tail = %q, want none: nothing releases the line", got)
+	}
+}
+
+// abandonedDrainItem is the engine's needs-you entry of an abandoned drain
+// (§8.3), as the engine words it.
+var abandonedDrainItem = engine.NeedsYouItem{Kind: "engine", ID: 12, State: "abandoned_drain", Title: "the engine",
+	Reason: "a drain paused the engine at 2026-10-20T14:00:00.000000000Z and never stopped it; 2 queued jobs held: `brigada start` or `brigada resume`"}
+
+// TestTopAbandonedDrain: the pause band marks an abandoned drain and the
+// needs-you box lists the engine's entry with its whole reason and no
+// pause number; a drain that is not abandoned and a user's pause keep
+// their bands, and the entry shows once.
+func TestTopAbandonedDrain(t *testing.T) {
+	plain := term.New(logo.Caps{UTF8: true})
+	started := topNow.Add(-time.Hour).UTC().Format(engine.TimeLayout)
+	for _, tc := range []struct {
+		name      string
+		pause     engine.LivePause
+		wantBand  string
+		notInBand string
+	}{
+		{"abandoned drain", engine.LivePause{Origin: engine.PauseOriginDrain, StartedAt: started, Drained: true, Queued: 2, Abandoned: true}, "drain · abandoned", ""},
+		{"drain not abandoned", engine.LivePause{Origin: engine.PauseOriginDrain, StartedAt: started, Drained: true, Queued: 2}, "drain", "abandoned"},
+		{"user's pause", engine.LivePause{Origin: engine.PauseOriginUser, StartedAt: started, Drained: true, Queued: 2}, "drained", "abandoned"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := busyTopModel()
+			m.statusOK = true
+			m.status.Held = nil
+			m.status.Pauses = []engine.LivePause{tc.pause}
+			m.status.NeedsYou = nil
+			if tc.pause.Abandoned {
+				m.status.NeedsYou = []engine.NeedsYouItem{abandonedDrainItem}
+			}
+			lines := renderTop(m, 200, 0, topNow, plain)
+			band := strings.TrimRight(bandOf(t, lines, "DISPATCH PAUSED"), " ")
+			if !strings.Contains(band, tc.wantBand) || (tc.notInBand != "" && strings.Contains(band, tc.notInBand)) {
+				t.Errorf("band = %q, want %q and not %q", band, tc.wantBand, tc.notInBand)
+			}
+			text := strings.Join(lines, "\n")
+			want := "! the engine " + abandonedDrainItem.Reason
+			if got := strings.Count(text, want); got != btoi(tc.pause.Abandoned) {
+				t.Errorf("the entry shows %d times, want %d:\n%s", got, btoi(tc.pause.Abandoned), text)
+			}
+			if strings.Contains(text, "! #12") {
+				t.Errorf("the entry shows the pause's number:\n%s", text)
+			}
+		})
+	}
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// TestTopNeedsYouLongQueueKeepsTheEngineEntry: a queue longer than three
+// shows the engine's entry, as it does a broken agent's.
+func TestTopNeedsYouLongQueueKeepsTheEngineEntry(t *testing.T) {
+	queue := []engine.NeedsYouItem{
+		{Kind: "task", ID: 1, State: "done"}, {Kind: "task", ID: 2, State: "done"},
+		{Kind: "plan", ID: 3, State: "pending_approval"}, {Kind: "task", ID: 4, State: "done"},
+		abandonedDrainItem,
+	}
+	shown := topNeedsYouShown(queue)
+	if len(shown) != 3 {
+		t.Fatalf("shown %d entries, want 3: %+v", len(shown), shown)
+	}
+	var found bool
+	for _, n := range shown {
+		found = found || n.Kind == "engine"
+	}
+	if !found {
+		t.Errorf("the queue of five hides the engine's entry: %+v", shown)
+	}
+	if shown[0].ID != 1 || shown[1].ID != 2 {
+		t.Errorf("the others keep their queue order: %+v", shown)
+	}
+	// With the project's scope the entry survives the agent merge.
+	if merged := topWithAgents(queue, queue); len(merged) != 5 || merged[4].Kind != "engine" {
+		t.Errorf("a project-scoped queue lost the engine's entry: %+v", merged)
 	}
 }

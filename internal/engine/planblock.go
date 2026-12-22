@@ -39,7 +39,7 @@ func planStrandedTx(tx *sql.Tx, nodes []amendNode) (map[int]int, error) {
 		memo[i] = -1 // plans are acyclic; this only bounds the recursion
 		root := -1
 		for _, j := range nodes[i].deps {
-			if nodes[j].class != classImplement {
+			if !classOf(nodes[j].class).Lands {
 				continue // a dependency that never lands never blocks (§7.1)
 			}
 			switch nodes[j].state {
@@ -72,7 +72,7 @@ func planStrandedTx(tx *sql.Tx, nodes []amendNode) (map[int]int, error) {
 	}
 	out := map[int]int{}
 	for i := range nodes {
-		if nodes[i].state != taskDone || nodes[i].class != classImplement {
+		if nodes[i].state != taskDone || !classOf(nodes[i].class).Lands {
 			continue
 		}
 		approved, err := taskApprovedTx(tx, nodes[i].id)
@@ -180,7 +180,7 @@ func stackedOnDeadDepTx(tx *sql.Tx, nodes []amendNode, i int) (int, error) {
 		return -1, nil
 	}
 	for _, j := range nodes[i].deps {
-		if nodes[j].class != classImplement {
+		if !classOf(nodes[j].class).Lands {
 			continue
 		}
 		switch nodes[j].state {

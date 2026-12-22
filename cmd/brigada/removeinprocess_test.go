@@ -77,6 +77,7 @@ func TestRemoveInProcess(t *testing.T) {
 	}{
 		{"files", TestRemoveCommandAndDeleteConfig},
 		{"live work", TestRemoveLiveWorkRefusesThenCancels},
+		{"live release", TestRemoveNamesTheLiveRelease},
 		{"runner", TestRemoveConfirmationAndRunner},
 		{"remote", TestRemoveRemoteOnlyPrintsDeletes},
 		{"changed since plan", TestRemoveCommandGuardPrecedesArchive},

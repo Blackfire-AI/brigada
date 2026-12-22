@@ -16,7 +16,8 @@ func TestInfraErrorKind(t *testing.T) {
 		{"cannot connect", 0, "Cannot connect to API: getaddrinfo ENOTFOUND api.example.invalid", adapter.ErrInfra},
 		{"refused", 0, "connect tcp 192.0.2.10:443: connection refused", adapter.ErrInfra},
 		{"limit wins", 429, "connection reset", adapter.ErrLimit},
-		{"plain failure", 500, "internal server error", adapter.ErrOther},
+		{"server error", 500, "internal server error", adapter.ErrInfra},
+		{"plain failure", 0, "the run broke", adapter.ErrOther},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

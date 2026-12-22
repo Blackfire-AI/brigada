@@ -51,7 +51,7 @@ func (s *Server) handleForemanSet(w http.ResponseWriter, r *http.Request, _ iden
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	setting, err := s.eng.SetProjectForemanEffort(r.Context(), req.RepoURL, req.Harness, req.Model, req.Effort)
+	setting, err := s.eng.SetProjectForemanEffort(engine.WithDefaultBranch(r.Context(), req.DefaultBranch), req.RepoURL, req.Harness, req.Model, req.Effort)
 	if err != nil {
 		if errors.Is(err, engine.ErrInvalidForeman) {
 			writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
@@ -136,6 +136,9 @@ type foremanSetRequest struct {
 	Model   string `json:"model"`
 	// Effort is the foreman's reasoning-effort level; empty = unset.
 	Effort string `json:"effort,omitempty"`
+	// DefaultBranch is the branch a project this call creates records; the
+	// engine ignores it for a project that exists. Empty means main.
+	DefaultBranch string `json:"default_branch,omitempty"`
 }
 
 // SetProjectForeman chooses the foreman's harness and model for a repo
@@ -143,7 +146,7 @@ type foremanSetRequest struct {
 // engine refuses an empty field and a harness that cannot resume
 // headless; those refusals come back as the API's 400s.
 func (c *Client) SetProjectForeman(ctx context.Context, repoURL, harness, model, effort string) (engine.ForemanSetting, error) {
-	body := foremanSetRequest{RepoURL: repoURL, Harness: harness, Model: model, Effort: effort}
+	body := foremanSetRequest{RepoURL: repoURL, Harness: harness, Model: model, Effort: effort, DefaultBranch: c.defaultBranch}
 	var out engine.ForemanSetting
 	if err := c.call(ctx, http.MethodPut, "/v1/projects/foreman", body, &out); err != nil {
 		return engine.ForemanSetting{}, err
@@ -197,7 +200,54 @@ func (s *Server) handleProjectArchive(w http.ResponseWriter, r *http.Request, _ 
 }
 
 // ArchiveProject removes a repository from active service, preserving history.
-// cancel authorizes cancellation of its live jobs and unfinished plans.
+// cancel authorizes cancellation of its live jobs, unfinished plans and live
+// release.
 func (c *Client) ArchiveProject(ctx context.Context, repoURL string, cancel bool) (engine.Answer, error) {
 	return c.answer(ctx, "/v1/projects/archive", projectArchiveRequest{RepoURL: repoURL, Cancel: cancel})
+}
+
+// defaultBranchRequest is the PUT body of a correction (§7.1): the
+// repository, the branch the caller read as recorded, and the one to
+// record in its place.
+type defaultBranchRequest struct {
+	RepoURL   string `json:"repo_url"`
+	OldBranch string `json:"old_branch"`
+	NewBranch string `json:"new_branch"`
+}
+
+// handleDefaultBranchCorrect corrects a project's recorded default branch
+// (§7.1). An old branch that is no longer the recorded one is an answer,
+// not an error: corrected is false and default_branch names the branch
+// recorded now.
+func (s *Server) handleDefaultBranchCorrect(w http.ResponseWriter, r *http.Request, id identity) {
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	var req defaultBranchRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	res, err := s.eng.CorrectDefaultBranch(r.Context(), req.RepoURL, req.OldBranch, req.NewBranch, id.name)
+	switch {
+	case errors.Is(err, engine.ErrInvalidDefaultBranch), errors.Is(err, engine.ErrInvalidRepoURL):
+		writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
+	case errors.Is(err, engine.ErrNoProject):
+		writeError(w, http.StatusNotFound, codeNotFound, err.Error())
+	case err != nil:
+		s.writeInternal(w, r, "correct the default branch", err)
+	default:
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
+// CorrectDefaultBranch replaces a project's recorded default branch
+// (§7.1), only while oldBranch is the recorded one. The answer says
+// whether this call corrected it and names the branch recorded now.
+func (c *Client) CorrectDefaultBranch(ctx context.Context, repoURL, oldBranch, newBranch string) (engine.DefaultBranchCorrection, error) {
+	var out engine.DefaultBranchCorrection
+	body := defaultBranchRequest{RepoURL: repoURL, OldBranch: oldBranch, NewBranch: newBranch}
+	if err := c.call(ctx, http.MethodPut, "/v1/projects/default-branch", body, &out); err != nil {
+		return engine.DefaultBranchCorrection{}, err
+	}
+	return out, nil
 }

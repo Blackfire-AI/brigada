@@ -12,13 +12,20 @@ import (
 // test) can tell an expiry that opens a revive window from a failure.
 type SweepReport struct {
 	Expired       []int64 // leases that lapsed; back to queued, keeping their lease ids
-	HardCapped    []int64 // live jobs failed past their kind's hard cap
+	HardCapped    []int64 // live jobs failed past their hard cap
 	QueueTimedOut []int64 // queued jobs that waited past the queue TTL without a lease
 }
 
 // Sweep runs the engine's maintenance pass by hand. Every engine call
-// runs it first; the exported form is for tests and for an idle engine
-// keeping the store honest without leasing anything (§13). A configured
+// that writes runs it first, but for the retries of a lease or events
+// long poll, which sweep only when a lease lapsed or an event is pending
+// (§12.2, §12.3); the read paths (status, history and the other reads,
+// sweptView) sweep only when statusSweepDueTx says a sweep is due, in a
+// short write of their own, and read a read-only snapshot; the exported form is for tests and for an idle engine
+// keeping the store honest without leasing anything (§13). The exported
+// form alone, the lifecycle tick's, also wakes the foremen whose usage
+// limit or spent wake budget ended (resumeForemen), and starts the due CI
+// reads of the releases in ci_wait (pollReleaseCI). A configured
 // retention (§9) rides along: the sweep prunes what aged out of its
 // window, messages and artifacts, leaving the event log whole.
 func (e *Engine) Sweep(ctx context.Context) (SweepReport, error) {
@@ -48,6 +55,12 @@ func (e *Engine) Sweep(ctx context.Context) (SweepReport, error) {
 	if err != nil {
 		return SweepReport{}, fmt.Errorf("sweep: %w", err)
 	}
+	// The foreman's resume round (§4.3, §4.4) runs in a transaction of its
+	// own and returns no error.
+	e.resumeForemen(ctx)
+	// The CI wait's round (§7.1) starts the reads that are due and does
+	// not wait for them: a slow forge holds up no sweep.
+	e.pollReleaseCI(ctx)
 	if e.cfg.Retention > 0 {
 		if _, err := e.Prune(ctx, e.cfg.Now().Add(-e.cfg.Retention)); err != nil {
 			return rep, fmt.Errorf("sweep: %w", err)
@@ -56,13 +69,17 @@ func (e *Engine) Sweep(ctx context.Context) (SweepReport, error) {
 	return rep, nil
 }
 
-// sweepTx is the maintenance pass, in five rounds:
+// sweepTx is the maintenance pass, in eight rounds:
 //
 //  1. an expired lease goes back to queued keeping its lease id, so its
 //     holder can still revive or complete it — only a re-lease, which
 //     stamps a fresh id, locks them out (§12.3); its queue-TTL clock
-//     restarts at the requeue (§8.1);
-//  2. a live job past its kind's hard cap from last_leased — the
+//     restarts at the requeue (§8.1). A release's after job is the
+//     exception: it ends, and its release settles with the result
+//     unknown (§7.1, endAfterReleaseJobTx);
+//  2. a live job past its own hard cap (jobHardCap: its kind's, and for
+//     a work or fix job the setup and the check its lease carried on
+//     top) from last_leased — the
 //     current lease, so a job that lost a lease and was requeued runs
 //     its next lease with the whole cap again — fails with
 //     the cap named in the error (§5.6); a job with a task parks the task
@@ -79,6 +96,16 @@ func (e *Engine) Sweep(ctx context.Context) (SweepReport, error) {
 //     item 1);
 //  5. the agents of a runner unseen past the stale window are marked
 //     broken("runner stale") (§8 "Health");
+//  6. the engine's own drain pause that stood 5 minutes with no job
+//     leased or running is found abandoned (§8.3, sweepAbandonedDrainTx);
+//  7. a live release whose phase's job ended without a completion —
+//     cancelled, failed by round 3 or out of lease attempts — settles as
+//     error, or, past its push, as released with the after_release result
+//     unknown (§7.1, sweepEndedReleasesTx). It runs after round 3, so one
+//     sweep does both;
+//  8. a release whose CI is green and on which the gate has not acted, as
+//     an older build left it, goes through the gate (§7.1,
+//     sweepUngatedReleasesTx).
 //
 // Leased wall time is banked wherever a lease ends: expiry at the
 // expiry itself, a cap at the cap moment, never past them.
@@ -245,16 +272,9 @@ func (e *Engine) restartDeadlinesTx(tx *sql.Tx, now time.Time, gap time.Duration
 			return fmt.Errorf("restart the hard-cap and accrual clocks of job %d: %w", s.id, err)
 		}
 	}
-	// Queued jobs: the wait during the gap was not a wait at all (§8.1),
-	// so the queue-TTL clock restarts from now — queued_at and the hold
-	// stamp cap_held_at together, and a cooling hold's bound clock too.
-	if _, err := tx.Exec(`UPDATE jobs SET queued_at = ?, cap_held_at = ?, updated_at = ?
-		WHERE status = 'queued'`, nowStr, nowStr, nowStr); err != nil {
-		return fmt.Errorf("restart the queue-TTL clocks: %w", err)
-	}
-	if _, err := tx.Exec(`UPDATE jobs SET cooling_since = ?
-		WHERE status = 'queued' AND cooling_since IS NOT NULL`, nowStr); err != nil {
-		return fmt.Errorf("restart the cooling-wait clocks: %w", err)
+	// Queued jobs: the wait during the gap was not a wait at all (§8.1).
+	if err := restartQueueClocksTx(tx, now); err != nil {
+		return err
 	}
 	// Attach holds: a terminal that slept with the engine keeps its hold,
 	// and its hold-scoped token moves with it.
@@ -271,7 +291,34 @@ func (e *Engine) restartDeadlinesTx(tx *sql.Tx, now time.Time, gap time.Duration
 	if _, err := tx.Exec(`UPDATE runners SET last_seen_at = ? WHERE last_seen_at IS NOT NULL`, nowStr); err != nil {
 		return fmt.Errorf("restart the runner-stale clocks: %w", err)
 	}
+	return shiftReleaseCIWaitsTx(tx, now, gap)
+}
+
+// restartQueueClocksTx restarts the queue-TTL clocks of waiting jobs
+// (§8.1): queued_at and the hold stamp cap_held_at together, and a
+// cooling hold's bound clock too. The wait before the restart was not a
+// wait at all — only a running engine leases jobs out — whether the
+// engine slept through a suspension's gap (§13) or was down before this,
+// its first sweep.
+func restartQueueClocksTx(tx *sql.Tx, now time.Time) error {
+	nowStr := fmtTime(now)
+	if _, err := tx.Exec(`UPDATE jobs SET queued_at = ?, cap_held_at = ?, updated_at = ?
+		WHERE status = 'queued'`, nowStr, nowStr, nowStr); err != nil {
+		return fmt.Errorf("restart the queue-TTL clocks: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET cooling_since = ?
+		WHERE status = 'queued' AND cooling_since IS NOT NULL`, nowStr); err != nil {
+		return fmt.Errorf("restart the cooling-wait clocks: %w", err)
+	}
 	return nil
+}
+
+// firstSweepTick reports whether this engine has committed no sweep tick
+// yet: the sweep about to run is its start-up one (§13).
+func (e *Engine) firstSweepTick() bool {
+	e.sweepMu.Lock()
+	defer e.sweepMu.Unlock()
+	return e.lastSweep.IsZero()
 }
 
 // sweepPolledTx is sweepTx run for a lease poll by runner polling (0 for
@@ -304,7 +351,25 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 		return rep, nil
 	}
 
-	rows, err := tx.Query(`SELECT id, project_id, COALESCE(task_id, 0), kind, COALESCE(lease_id, ''),
+	// The start-up sweep (§13): a crash, a reboot or a stop without a
+	// drain left jobs waiting, and this engine has no earlier tick to
+	// measure the downtime from, so the suspension rule above cannot see
+	// it. The queue clocks begin again from now, as after a suspension;
+	// leases and runner sightings stay as they are, so an expired lease
+	// is requeued below and a runner unseen past the stale window found.
+	if e.firstSweepTick() {
+		if err := restartQueueClocksTx(tx, now); err != nil {
+			return rep, err
+		}
+	}
+
+	// Any link whose awaited task ended by a path that wrote no wait_over
+	// of its own gets it here (§6.1).
+	if err := e.waitOverTx(tx, 0, now); err != nil {
+		return rep, err
+	}
+
+	rows, err := tx.Query(`SELECT id, COALESCE(project_id, 0), COALESCE(task_id, 0), kind, COALESCE(lease_id, ''),
 		COALESCE(last_leased, ''), COALESCE(lease_expires_at, '')
 		FROM jobs
 		WHERE status IN ('leased', 'running') AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`, nowStr)
@@ -332,6 +397,26 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 	}
 	rows.Close()
 	for _, x := range lapsedAll {
+		if x.kind == KindRelease {
+			// An after_release job never goes back to the queue (§7.1): its
+			// command may have run.
+			job, err := loadJobTx(tx, x.id)
+			if err != nil {
+				return rep, err
+			}
+			expired, err := parseTime(x.expires)
+			if err != nil {
+				expired = now
+			}
+			if ended, err := e.endAfterReleaseJobTx(tx, job, "the lease expired", expired, now); err != nil {
+				return rep, err
+			} else if ended {
+				continue
+			}
+		}
+		if err := markReleasePushLeaseEndedTx(tx, x.id); err != nil {
+			return rep, err
+		}
 		if x.kind == KindForeman {
 			job, err := loadJobTx(tx, x.id)
 			if err != nil {
@@ -342,8 +427,14 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 			}
 		}
 		var accrue int64
+		ended := now
 		if expired, err := parseTime(x.expires); err == nil {
 			accrue = accrualFrom(x.last, expired)
+			ended = expired
+		}
+		// The expiry, not this sweep, ended the lease.
+		if err := jobLeaseEndedTx(tx, x.id, ended); err != nil {
+			return rep, err
 		}
 		// The queue-TTL clock restarts at the requeue the sweep observes:
 		// a leased job was being served, and the gap from the expiry to
@@ -353,6 +444,12 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 			lease_expires_at = NULL, leased_seconds = leased_seconds + ?, updated_at = ?
 			WHERE id = ?`, nowStr, accrue, nowStr, x.id); err != nil {
 			return rep, fmt.Errorf("requeue expired job %d: %w", x.id, err)
+		}
+		if x.kind == KindForeman {
+			// A turn requeued after a harness switch opens a fresh session.
+			if err := e.refreshQueuedForemanTurnsTx(tx, x.project, now); err != nil {
+				return rep, err
+			}
 		}
 		// The lapsed lease's foreman token is dead at its expiry; a
 		// later revive may bring the lease back, but not the token —
@@ -367,44 +464,21 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 		rep.Expired = append(rep.Expired, x.id)
 	}
 
-	for _, kind := range []Kind{KindWork, KindFix, KindReview, KindForeman, KindPlanReview} {
-		limit, ok := e.cfg.HardCaps[kind]
-		if !ok || limit <= 0 {
-			continue
-		}
-		rows, err := tx.Query(`SELECT id, project_id, COALESCE(task_id, 0), COALESCE(last_leased, '')
-			FROM jobs
-			WHERE status IN ('queued', 'leased', 'running') AND kind = ? AND last_leased IS NOT NULL AND last_leased <= ?`,
-			string(kind), fmtTime(now.Add(-limit)))
+	for _, kind := range hardCapKinds {
+		cappedAll, err := e.hardCappedTx(tx, kind, now)
 		if err != nil {
 			return rep, fmt.Errorf("sweep hard caps: %w", err)
 		}
-		type capped struct {
-			id            int64
-			project, task int64
-			last          string
-		}
-		var cappedAll []capped
-		for rows.Next() {
-			var x capped
-			if err := rows.Scan(&x.id, &x.project, &x.task, &x.last); err != nil {
-				rows.Close()
-				return rep, fmt.Errorf("sweep hard caps: %w", err)
-			}
-			cappedAll = append(cappedAll, x)
-		}
-		if err := rows.Err(); err != nil {
-			return rep, fmt.Errorf("sweep hard caps: %w", err)
-		}
-		rows.Close()
 		for _, x := range cappedAll {
 			var accrue int64
+			ended := now
 			if last, err := parseTime(x.last); err == nil {
 				// the cap, not its discovery, ends the lease
-				accrue = accrualFrom(x.last, last.Add(limit))
+				ended = last.Add(x.cap.limit)
+				accrue = accrualFrom(x.last, ended)
 			}
-			reason := capError(kind, limit)
-			if err := failJobTx(tx, x.id, reason, accrue, now); err != nil {
+			reason := capError(kind, x.cap)
+			if err := failJobTx(tx, x.id, reason, accrue, ended, now); err != nil {
 				return rep, err
 			}
 			if _, err := appendEventTx(tx, evJobHardCapped, x.project, x.task, x.id,
@@ -447,9 +521,12 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 	// unserved job the TTL may fail. It is stamped whether or not the TTL
 	// is on, so the status always names the wait, and it runs before the
 	// other holds so a hold the pair's registration made stale is lifted
-	// before they read it. A registered agent that is merely busy or
-	// cooling is the other holds' wait, not this one.
+	// before they read it. A pair whose agents are all broken is the next
+	// call's hold; one that is merely busy or cooling is the later holds'.
 	if err := e.holdNoPairTx(tx, now); err != nil {
+		return rep, err
+	}
+	if err := e.holdBrokenTx(tx, now); err != nil {
 		return rep, err
 	}
 	// A retro's job waits, held, while no registered runner advertises
@@ -459,8 +536,9 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 	}
 
 	if e.cfg.QueueTTL > 0 {
-		// A job whose every candidate runner is at capacity is waiting
-		// for a slot, not unserved: stamp it before the TTL reads it.
+		// A job whose every candidate runner is at capacity or draining
+		// is waiting for a slot or for the drain to end, not unserved:
+		// stamp it before the TTL reads it.
 		if err := e.holdBusyRunnersTx(tx, now, polling); err != nil {
 			return rep, err
 		}
@@ -470,8 +548,9 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 		if err := e.holdCoolingTx(tx, now); err != nil {
 			return rep, err
 		}
-		// A cooling hold is bounded: past CoolingWait the sweep parks the
-		// job, so a quota reset days away is a visible park, not a silent
+		// A cooling hold is bounded: the sweep parks a task job whose
+		// reset lies beyond CoolingWait, and any job that has waited past
+		// it, so a quota reset days away is a visible park, not a silent
 		// hold (§8.1). It runs after the hold, so only a job still held
 		// is read.
 		if err := e.parkCoolingBoundTx(tx, now); err != nil {
@@ -487,7 +566,7 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 		// pause lasts the TTL never fails or parks it, and the lift that
 		// frees it shifts these three clocks by its held time
 		// (shiftFreedJobsTx), so the time it was paused never elapses.
-		rows, err := tx.Query(`SELECT id, project_id, COALESCE(task_id, 0), kind, COALESCE(require_agent, 0) FROM jobs
+		rows, err := tx.Query(`SELECT id, COALESCE(project_id, 0), COALESCE(task_id, 0), kind, COALESCE(require_agent, 0) FROM jobs
 			WHERE status = 'queued' AND queued_at IS NOT NULL
 			AND max(queued_at, COALESCE(cap_held_at, queued_at), COALESCE(not_before, queued_at)) <= ?
 			AND `+notPausedSQL("jobs"), fmtTime(now.Add(-e.cfg.QueueTTL)))
@@ -548,6 +627,40 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 						harness, model, state, capText(e.cfg.QueueTTL))
 				}
 			}
+			if x.kind == string(KindForeman) {
+				// A turn tied to a runner that has no registered agent
+				// of its pair can never run — the tie hides it from every
+				// other runner and the tied runner offers no agent to
+				// take it — so the park says so, naming the runner, the
+				// pair and what ties the turn. An agent of the pair that
+				// is merely broken is a different wait (the broken hold
+				// above), and an untied turn keeps today's text.
+				j, err := loadJobTx(tx, x.id)
+				if err != nil {
+					return rep, err
+				}
+				runner, tie, tied, err := sessionTieTx(tx, j)
+				if err != nil {
+					return rep, err
+				}
+				if tied {
+					pair, err := foremanPairTx(tx, j)
+					if err != nil {
+						return rep, err
+					}
+					if pair.ok() {
+						var agents int
+						if err := tx.QueryRow("SELECT COUNT(*) FROM agents WHERE runner_id = ? AND harness = ? AND model = ?",
+							runner, pair.harness, pair.model).Scan(&agents); err != nil {
+							return rep, fmt.Errorf("count the agents of runner %d: %w", runner, err)
+						}
+						if agents == 0 {
+							reason = fmt.Sprintf("queue TTL exceeded: turn tied to runner %d for %s (%s); the tied runner has no registered agent for the pair; no runner leased the job within %s",
+								runner, pair.String(), tie, capText(e.cfg.QueueTTL))
+						}
+					}
+				}
+			}
 			if x.task != 0 && x.requireAgent == 0 && x.kind != string(KindLand) {
 				j, err := loadJobTx(tx, x.id)
 				if err != nil {
@@ -584,7 +697,7 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 					}
 				}
 			}
-			if err := failJobTx(tx, x.id, reason, 0, now); err != nil {
+			if err := failJobTx(tx, x.id, reason, 0, now, now); err != nil {
 				return rep, err
 			}
 			if _, err := appendEventTx(tx, evJobQueueTimedOut, x.project, x.task, x.id,
@@ -617,7 +730,7 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 		}
 	}
 
-	rows, err = tx.Query(`SELECT id, project_id FROM attach_holds WHERE state = 'live' AND expires_at <= ?`, nowStr)
+	rows, err = tx.Query(`SELECT id, COALESCE(project_id, 0) FROM attach_holds WHERE role_id IS NULL AND state = 'live' AND expires_at <= ?`, nowStr)
 	if err != nil {
 		return rep, fmt.Errorf("sweep expired attach holds: %w", err)
 	}
@@ -653,6 +766,21 @@ func (e *Engine) sweepPolledTx(tx *sql.Tx, now time.Time, polling int64) (rep Sw
 	// failed by the queue TTL above — releases its members, and the
 	// landings still ready form the next batch (§7.1).
 	if err := e.sweepLandBatchesTx(tx, now); err != nil {
+		return rep, err
+	}
+
+	// A release whose job ended the same way settles (§7.1).
+	if err := e.sweepEndedReleasesTx(tx, now); err != nil {
+		return rep, err
+	}
+
+	// A green release the gate never acted on goes through it (§7.1).
+	if err := e.sweepUngatedReleasesTx(tx, now); err != nil {
+		return rep, err
+	}
+
+	// Last, so it reads the jobs as the rounds above left them.
+	if err := sweepAbandonedDrainTx(tx, now); err != nil {
 		return rep, err
 	}
 

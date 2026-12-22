@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"database/sql"
 	"maps"
 	"testing"
 
@@ -40,13 +41,26 @@ func equalUsage(a, b caps.Usage) bool {
 		maps.Equal(a.Account, b.Account) && maps.Equal(a.Model, b.Model) && maps.Equal(a.Plan, b.Plan)
 }
 
-// TestCapsUsageCountsLiveJobs builds the §8.1 usage from the store: a
+// capsUsage calls the lease and capacity paths' usage reader in the same
+// kind of read-only transaction production uses.
+func (e *env) capsUsage() (caps.Usage, error) {
+	e.t.Helper()
+	var usage caps.Usage
+	err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+		var err error
+		usage, err = capsUsageTx(tx)
+		return err
+	})
+	return usage, err
+}
+
+// TestCapsUsageTxCountsLiveJobs builds the §8.1 usage from the store: a
 // few leased jobs on two runners, two accounts and two plans, counted
 // per runner (the lease's holder), per account and model (the recorded
 // agent), per plan (the task's) and globally — with a running job as
 // live as a leased one, and the terminal and the still-queued jobs
 // counting nowhere.
-func TestCapsUsageCountsLiveJobs(t *testing.T) {
+func TestCapsUsageTxCountsLiveJobs(t *testing.T) {
 	e := newEnv(t)
 	e.seedAgent(e.runner1, "claude", "claude", "sonnet", "work")
 	e.seedAgent(e.runner2, "kimi", "kimi", "k2", "personal")
@@ -65,7 +79,7 @@ func TestCapsUsageCountsLiveJobs(t *testing.T) {
 		t.Fatalf("foreman lease = %v, want job %d", gf, turn.JobID)
 	}
 
-	usage, err := e.eng.CapsUsage(e.ctx)
+	usage, err := e.capsUsage()
 	if err != nil {
 		t.Fatalf("caps usage: %v", err)
 	}
@@ -82,7 +96,7 @@ func TestCapsUsageCountsLiveJobs(t *testing.T) {
 
 	// A running job is as live as a leased one.
 	e.exec("UPDATE jobs SET status = 'running' WHERE id = ?", g1.JobID)
-	if usage, err = e.eng.CapsUsage(e.ctx); err != nil {
+	if usage, err = e.capsUsage(); err != nil {
 		t.Fatalf("caps usage: %v", err)
 	}
 	if !equalUsage(usage, want) {
@@ -94,7 +108,7 @@ func TestCapsUsageCountsLiveJobs(t *testing.T) {
 		t.Fatalf("complete the foreman turn: %s", ans)
 	}
 	e.submit(e.addPlanTask(plan2))
-	if usage, err = e.eng.CapsUsage(e.ctx); err != nil {
+	if usage, err = e.capsUsage(); err != nil {
 		t.Fatalf("caps usage: %v", err)
 	}
 	want = caps.Usage{

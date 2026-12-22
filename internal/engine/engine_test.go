@@ -121,6 +121,9 @@ func newEnvAt(t *testing.T, path string, adjust func(*Config)) *env {
 		adjust(&cfg)
 	}
 	e.eng = New(st, cfg)
+	// A sweep may have started a CI read (§7.1): it ends before the store
+	// closes.
+	t.Cleanup(e.eng.StopReleaseCI)
 	return e
 }
 
@@ -189,6 +192,10 @@ func (e *env) exec(query string, args ...any) {
 	}
 }
 
+// fixtureCheck is what the fixture task's check adds to the hard cap of
+// its work and fix jobs: the default limit of one check.
+const fixtureCheck = defaultCheckTimeoutMinutes * time.Minute
+
 // work is the standard work-job submit for the fixture's task.
 func (e *env) work() SubmitParams {
 	return SubmitParams{
@@ -233,6 +240,19 @@ func (e *env) submit(p SubmitParams) SubmitResult {
 		e.t.Fatalf("submit %s: %v", p.Key, err)
 	}
 	return res
+}
+
+// submitForemanTurn calls the wake's submission step in the same kind of
+// write transaction production uses.
+func (e *env) submitForemanTurn(project int64, events []string) (SubmitResult, error) {
+	e.t.Helper()
+	var res SubmitResult
+	err := e.st.Update(e.ctx, func(tx *sql.Tx) error {
+		var err error
+		res, err = e.eng.submitForemanTurnTx(tx, project, ForemanInbox{Events: events}, time.Time{}, e.clock.Now())
+		return err
+	})
+	return res, err
 }
 
 // submitTask runs one whole debug task submit (§12.1), failing the test
@@ -341,6 +361,35 @@ func (e *env) elapse(d time.Duration) {
 		e.mustSweep()
 		d -= s
 	}
+}
+
+// jumpTail is how much of an elapseJump is stepped normally.
+const jumpTail = 5 * time.Minute
+
+// elapseJump is elapse(d) for a test that waits out one long deadline
+// and nothing in between: the clock jumps to jumpTail short of d, one
+// sweep runs, and the last jumpTail is stepped in sweep-interval steps.
+//
+// The jump is a gap of more than suspensionFactor intervals, so that
+// one sweep reads it as a host sleep: it restarts the lease, queue and
+// hold deadlines, records one engine_suspended event, and returns before
+// the role requests are checked, so it marks nothing overdue. Hence the
+// deadline the test waits for must lie after the jump's landing point
+// (d - jumpTail must be before it) and inside the stepped tail, where
+// the normal sweeps mark it. Leases, attach holds, queue-TTL clocks and
+// a queued job's cooling-wait bound restart. An agent's cooling_until
+// does not: it is not moved, and can pass inside the jump. Use the
+// helper only where none of those is what the test asserts. A d of no
+// more than the tail steps as elapse does.
+func (e *env) elapseJump(d time.Duration) {
+	e.t.Helper()
+	if d <= jumpTail+suspensionGap(e.eng.cfg.SweepInterval) {
+		e.elapse(d)
+		return
+	}
+	e.clock.Advance(d - jumpTail)
+	e.mustSweep()
+	e.elapse(jumpTail)
 }
 
 // done is the standard successful completion.

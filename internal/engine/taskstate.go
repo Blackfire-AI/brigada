@@ -36,10 +36,11 @@ const (
 // when every task of it is done.
 const planDone = "done"
 
-// classImplement is the one class the review policy applies to (§7):
-// every other class ends its work the same way — done when the run is
-// done, no review. The class set stays open (§6.3).
-const classImplement = "implement"
+// The class list is closed: implement, review, answer (§6.1, §6.3),
+// one row each in the class table (class.go). Only implement is
+// reviewed and gets fix rounds (§7): every other class — and a stored
+// class outside the table, which reads answer's row — ends its work
+// the same way, done when the run is done, no review.
 
 // The result block's statuses the state machine acts on (§5.4): the
 // worker's three, plus the runner's check_failed for a done run whose
@@ -145,6 +146,8 @@ func taskConflictRoundTx(tx *sql.Tx, taskID int64, now time.Time) error {
 // taskAfterCompletionTx moves a task's state after one of its jobs
 // completed (§3, §6.1, §7), inside the completion's own transaction:
 //
+//   - a done work or fix job of a class that lands, its branch unchanged,
+//     gets one fix round, then the foreman (not wait_landed, conflict, retro);
 //   - a work or fix job of an implement task that ended done with its
 //     check passed moves the task to reviewing and queues its review
 //     job;
@@ -204,6 +207,10 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 			if retried, err := e.retryInfraFailureTx(tx, job, c, now); err != nil || retried {
 				return err
 			}
+		case c.ErrorKind == ErrorKindPromptTooBig:
+			if retried, err := e.retryPromptTooBigTx(tx, job, c, now); err != nil || retried {
+				return err
+			}
 		case c.ErrorKind == ErrorKindPublish:
 			if retried, err := e.retryPublishFailureTx(tx, job, c, now); err != nil || retried {
 				return err
@@ -212,6 +219,15 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 			// The branch guard refused the worktree (§5.2): never
 			// retried — a re-run would most likely do the same — so the
 			// task parks for the foreman below, with the guard's words.
+		case job.Kind == KindFix && job.Mode == ModeSession && c.ErrorKind == string(adapter.ErrResumeFailed):
+			// The CLI no longer knows the session the fix round resumed
+			// (§5.6): the work is on the task's branch, only the
+			// conversation is gone, so the round continues in one fresh
+			// job. A fresh-mode job refused the same way parks below:
+			// the session mode is the guard against a loop.
+			if retried, err := e.freshFixAfterRefusedSessionTx(tx, job, c.Error, now); err != nil || retried {
+				return err
+			}
 		case transientCLIError(c.ErrorKind):
 			if retried, err := e.autoRestartTaskTx(tx, job, c.ErrorKind, c.Error, now); err != nil || retried {
 				return err
@@ -268,7 +284,8 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 	var cp struct {
 		ChangedPaths []string `json:"changed_paths"`
 		// Unchanged is the runner's word that the done branch changes
-		// nothing against the base (§14.2).
+		// nothing against the base: a retro is retired on it (§14.2),
+		// other work that lands gets no review of it.
 		Unchanged bool `json:"unchanged"`
 	}
 	if haveResult {
@@ -290,6 +307,17 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 			return err
 		}
 		noChangeRetro = retro
+	}
+	// A done branch with nothing on it is nothing to review or land. A
+	// wait_landed task verifies, and a conflict round may rightly leave
+	// the branch as it was.
+	emptyBranch := false
+	if haveResult && wr.Status == workerDone && cp.Unchanged && classOf(class).Lands && job.ConflictRef == "" {
+		var waitLanded bool
+		if err := tx.QueryRow("SELECT wait_landed FROM tasks WHERE id = ?", job.TaskID).Scan(&waitLanded); err != nil {
+			return fmt.Errorf("read task %d: %w", job.TaskID, err)
+		}
+		emptyBranch = !waitLanded
 	}
 	switch {
 	case noChangeRetro:
@@ -316,14 +344,28 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 			reason = "no result block"
 		}
 		if c.ErrorKind == ErrorKindInfra {
-			// The infra retries are spent (§5.1): the outage, not the
-			// work, is what the foreman and the needs-you queue read.
-			reason = infraOutageText(c.Error)
+			// The plumbing failed (§5.1): that, not the work, is what
+			// the foreman and the needs-you queue read.
+			streak, err := infraStreakTx(tx, job.Key)
+			if err != nil {
+				return err
+			}
+			switch {
+			case infraRunSpent(streak):
+				reason = infraOutageText(c.Error)
+			case c.Error != "":
+				reason = infraFailureText(c.Error)
+			}
 		}
 		if c.ErrorKind == ErrorKindPublish {
 			// The one publish retry is spent (§5.4): the push, not the
 			// work, failed, and the work is still the runner's alone.
 			reason = publishFailureText(job, c.Error)
+		}
+		if c.ErrorKind == ErrorKindSetup && job.SeedBranch != "" {
+			// A seeded attempt whose setup keeps failing: every retry keeps
+			// the same seed, so the park names the branch it started from.
+			reason = setupSeedFailureText(job, c.Error)
 		}
 		if c.Error == "" && c.Outcome == "" && (wr.Status == workerFailed || !haveResult) {
 			why := workerFailed
@@ -345,8 +387,17 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 		}
 		return e.needsForemanTx(tx, job, evTaskFailed, p, now)
 	case wr.Status == workerNeedsHelp:
-		// §3: the question is the foreman's to answer, verbatim.
-		return e.needsForemanTx(tx, job, evTaskNeedsHelp, eventPayload{Question: boundNote(wr.Question)}, now)
+		// §3: the question is the foreman's to answer, verbatim. A
+		// waits_on the engine accepts is stored as the park's link; a
+		// refused one parks the task as a plain needs_help whose event
+		// says why (§5.4, §6.1).
+		p := eventPayload{Question: boundNote(wr.Question)}
+		waitsOn, refused, err := waitsOnLinkTx(tx, job.ProjectID, job.TaskID, wr.WaitsOn)
+		if err != nil {
+			return err
+		}
+		p.WaitsOn, p.WaitsOnRefused = waitsOn, refused
+		return e.needsForemanTx(tx, job, evTaskNeedsHelp, p, now)
 	case wr.Status == workerCheckFailed || !checkPassed(c.CheckResult):
 		// The check the runner ran failed (§5.5) — the runner says so
 		// itself, or the done carries a failed check result. The tail
@@ -371,9 +422,9 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 		if ran {
 			feedback = failure.feedback()
 		}
-		if class != classImplement {
-			// No fix rounds behind any other class (§7: a review-class
-			// task has none unless asked): the failure is the foreman's.
+		if !classOf(class).FixRounds {
+			// No fix rounds behind a class without them in the class
+			// table (§7): the failure is the foreman's.
 			return e.needsForemanTx(tx, job, evTaskCheckFailed, failure.payload(boundNote(tail)), now)
 		}
 		// §3: the failed check is a fix round's to answer, with the
@@ -388,9 +439,32 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 			note = tail
 		}
 		return e.queueFixRoundTx(tx, job, roundFix, feedback, note, failure, now)
-	case class != classImplement:
-		// No review behind any other class (§7): done is done.
-		return e.taskDoneTx(tx, job, now)
+	case emptyBranch:
+		return e.emptyBranchTx(tx, job, wr, now)
+	case !classOf(class).Reviewed:
+		// No review behind a class the class table does not review
+		// (§7): done is done. A class that never lands whose done result
+		// carries changed paths is warned of (§6.2): the paths of this
+		// completion alone, so a result that names none, or whose paths
+		// the runner could not read, warns of nothing. The event precedes
+		// the done so a plan this done closes names the task in its
+		// report, and one wake carries both.
+		warn := !classOf(class).Lands && wr.Status == workerDone && len(cp.ChangedPaths) > 0
+		if warn {
+			if err := warnChangedNeverLandsTx(tx, job, class, cp.ChangedPaths, now); err != nil {
+				return err
+			}
+		}
+		if err := e.taskDoneTx(tx, job, now); err != nil {
+			return err
+		}
+		if !warn {
+			return nil
+		}
+		// The ordinary wake (§4.2): a plan the done closed woke the
+		// foreman already, with this event in the same turn, and then
+		// nothing is pending here.
+		return e.wakeForemanTx(tx, job.ProjectID, now)
 	default:
 		return e.queueReviewTx(tx, job, wr, c.CheckResult, now)
 	}
@@ -417,12 +491,14 @@ func (e *Engine) retrySetupFailureTx(tx *sql.Tx, job *jobRow, c Completion, now 
 	// transient restart stays available after it.
 	reason := boundNote(c.Error)
 	note := reason + "\nThe environment failed before any work was judged; nothing of the previous attempt is lost or to be fixed."
-	r, err := e.queueTaskRestartTx(tx, job.ProjectID, job.TaskID, note, 0, true, now.Add(retryDelayFor(failed)), now)
+	// The retry keeps the job's seed: the fresh attempt starts from the
+	// same branch the failed setup was told to start from.
+	r, err := e.queueSeededRestartTx(tx, job.ProjectID, job.TaskID, note, RestartAuto, 0, nil, true, now.Add(retryDelayFor(failed)), job.SeedBranch, now)
 	if err != nil {
 		return false, err
 	}
 	_, err = appendEventTx(tx, evTaskRestarted, job.ProjectID, job.TaskID, r.JobID,
-		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Caller: RestartAuto}, now)
+		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Caller: RestartAuto, RestartClass: restartSetupRetry}, now)
 	return err == nil, err
 }
 
@@ -461,11 +537,9 @@ func retryDelayFor(consecutive int) time.Duration {
 // while the retry window (§5.1) lasts.
 var infraRetryDelays = []time.Duration{time.Minute, 2 * time.Minute, 5 * time.Minute, 15 * time.Minute}
 
-// infraRetryWindow bounds the infra retries by elapsed time (§5.1): a
-// run of infra failures that has filled this window from its first
-// failure is spent, and the next one goes to the foreman with the
-// outage as its reason. Hours, because an outage that outlasts it is an
-// outage a person should hear of.
+// infraRetryWindow bounds the infra retries (§5.1) by the delays a run of
+// infra failures has waited out (infraRunSpent). Hours, because an outage
+// that outlasts it is an outage a person should hear of.
 const infraRetryWindow = 3 * time.Hour
 
 // infraDelayFor is the pause before the consecutive-th infra retry: 1m
@@ -482,74 +556,54 @@ func infraDelayFor(consecutive int) time.Duration {
 	return infraRetryDelays[i]
 }
 
-// infraStreakTx measures a key's current run of consecutive
-// infrastructure failures (§5.1): how many of the key's jobs, newest
-// first, ended failed on the infra kind before a job that ended any
-// other way, and when the run began (the creation of its oldest
-// member). The completing failure is already written, so the streak
-// counts it. Zero when the key's latest job did not fail on the
-// infrastructure.
-func infraStreakTx(tx *sql.Tx, key string) (n int, began string, err error) {
-	rows, err := tx.Query(`SELECT status, COALESCE(error_kind, ''), created_at FROM jobs
-		WHERE key = ? ORDER BY id DESC`, key)
+// infraRunSpent reports whether a run of infra failures is spent (§5.1):
+// the delays it has waited out, those before every failure but the newest,
+// add up to more than infraRetryWindow. Time in the queue, a pause or a
+// sleep of the host is no delay and does not count.
+func infraRunSpent(failures int) bool {
+	var waited time.Duration
+	for i := 1; i < failures && waited <= infraRetryWindow; i++ {
+		waited += infraDelayFor(i)
+	}
+	return waited > infraRetryWindow
+}
+
+// infraStreakTx counts a key's current run of consecutive infrastructure
+// failures (§5.1): how many of the key's jobs, newest first, ended failed
+// on the infra kind before a job that ended any other way. A job of a
+// task's restart is counted and ends the run. The completing failure is
+// already written, so the streak counts it. Zero when the key's latest job
+// did not fail on the infrastructure.
+func infraStreakTx(tx *sql.Tx, key string) (int, error) {
+	return infraStreakAfterTx(tx, key, 0)
+}
+
+// infraStreakAfterTx is infraStreakTx over the key's jobs after one job,
+// 0 for all of them: a role's streak starts anew at a change of what runs
+// the role (roleOutageTx).
+func infraStreakAfterTx(tx *sql.Tx, key string, after int64) (n int, err error) {
+	rows, err := tx.Query(`SELECT status, COALESCE(error_kind, ''), restart FROM jobs
+		WHERE key = ? AND id > ? ORDER BY id DESC`, key, after)
 	if err != nil {
-		return 0, "", fmt.Errorf("read the jobs of key %s: %w", key, err)
+		return 0, fmt.Errorf("read the jobs of key %s: %w", key, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var status, kind, created string
-		if err := rows.Scan(&status, &kind, &created); err != nil {
-			return 0, "", fmt.Errorf("read the jobs of key %s: %w", key, err)
+		var status, kind string
+		var restart bool
+		if err := rows.Scan(&status, &kind, &restart); err != nil {
+			return 0, fmt.Errorf("read the jobs of key %s: %w", key, err)
 		}
 		// A publish failure is not an infra failure: it ends the streak.
 		if status != statusFailed || kind != ErrorKindInfra {
 			break
 		}
 		n++
-		began = created
+		if restart {
+			break
+		}
 	}
-	return n, began, rows.Err()
-}
-
-// infraStreakSpent reports whether an infra streak has filled the retry
-// window (§5.1): the time elapsed since its first failure, less held —
-// the time a dispatch pause held the key since then (§8.3 "Clocks") —
-// is past infraRetryWindow, so the failure being answered is not
-// retried again. An empty began — no streak — is never spent.
-func infraStreakSpent(began string, now time.Time, held time.Duration) bool {
-	if began == "" {
-		return false
-	}
-	first, err := parseTime(began)
-	if err != nil {
-		return false
-	}
-	return now.Sub(first)-held > infraRetryWindow
-}
-
-// infraStreakSpentTx is the infra-retry window check every streak
-// shares — a task job's retry, the foreman wake and the plan review's
-// retry (§5.1) — with the window shifted by the time a pause of the
-// project or the engine held the streak (§8.3 "Clocks"): the union of
-// the scope's pause intervals since the streak began, overlapping
-// pauses counted once. The streak's start is its oldest failed job's
-// creation, so the held time is computed against it rather than
-// stored: a streak whose wake the pause held with no job queued is
-// shifted the same as one whose retry waited queued, and a pause by
-// itself never spends the window.
-func infraStreakSpentTx(tx *sql.Tx, project int64, began string, now time.Time) (bool, error) {
-	if began == "" {
-		return false, nil
-	}
-	first, err := parseTime(began)
-	if err != nil {
-		return false, nil
-	}
-	held, err := heldSinceTx(tx, project, first, now)
-	if err != nil {
-		return false, err
-	}
-	return infraStreakSpent(began, now, held), nil
+	return n, rows.Err()
 }
 
 // infraOutageText words the park of an infra streak the retry window
@@ -561,6 +615,25 @@ func infraOutageText(text string) string {
 		capText(infraRetryWindow), boundNote(text))
 }
 
+// infraFailureText words an infra failure the retry window has not
+// given up on (§5.1): the failure's own words, with no claim about how
+// long the network was down.
+func infraFailureText(text string) string {
+	if text == "" {
+		return "infrastructure failure"
+	}
+	return "infrastructure failure: " + boundNote(text)
+}
+
+// infraParkText words the park of an infra failure that is not retried:
+// the outage when the streak filled the window, the failure otherwise.
+func infraParkText(text string, spent bool) string {
+	if spent {
+		return infraOutageText(text)
+	}
+	return infraFailureText(text)
+}
+
 // retryInfraFailureTx answers an infrastructure failure of the job's
 // own plumbing (§5.1): a work or fix job (a review job's failure is
 // answered by retryReviewInfraTx, a plan review's by
@@ -570,24 +643,24 @@ func infraOutageText(text string) string {
 // window. The network or the remote failed, not the work: the task
 // keeps its state, no restart, round or foreman wake is spent, and the
 // agent's health is not charged. A spent window, or a kind with no
-// infra retry of its own, falls through to the foreman's park with the
-// outage as its reason.
+// infra retry of its own, falls through to the foreman's park, which
+// names the outage only when the window is spent.
 func (e *Engine) retryInfraFailureTx(tx *sql.Tx, job *jobRow, c Completion, now time.Time) (bool, error) {
 	switch job.Kind {
 	case KindWork, KindFix:
 	default:
 		return false, nil
 	}
-	streak, began, err := infraStreakTx(tx, job.Key)
+	streak, err := infraStreakTx(tx, job.Key)
 	if err != nil {
 		return false, err
 	}
-	spent, err := infraStreakSpentTx(tx, job.ProjectID, began, now)
-	if err != nil {
-		return false, err
-	}
-	if streak == 0 || spent {
+	if streak == 0 || infraRunSpent(streak) {
 		return false, nil
+	}
+	retryPrompt, err := retryPromptWithNoteTx(tx, job)
+	if err != nil {
+		return false, err
 	}
 	p := SubmitParams{
 		Key:           job.Key,
@@ -595,7 +668,7 @@ func (e *Engine) retryInfraFailureTx(tx *sql.Tx, job *jobRow, c Completion, now 
 		TaskID:        job.TaskID,
 		Kind:          job.Kind,
 		Mode:          job.Mode,
-		Prompt:        job.Prompt,
+		Prompt:        retryPrompt,
 		PromptMeta:    job.PromptMeta,
 		Harness:       job.Harness,
 		Labels:        jobLabels(job),
@@ -603,6 +676,12 @@ func (e *Engine) retryInfraFailureTx(tx *sql.Tx, job *jobRow, c Completion, now 
 		ExcludeAgents: job.ExcludeAgents,
 		RequireAgent:  job.RequireAgent,
 		NotBefore:     now.Add(infraDelayFor(streak)),
+		// The retry starts from what the job was told to start from: its
+		// own seed and conflict ref, as the size retry carries them.
+		SeedBranch:         job.SeedBranch,
+		ConflictRef:        job.ConflictRef,
+		IsAnswer:           job.IsAnswer,
+		AnswerMergeAborted: job.AnswerMergeAborted,
 	}
 	if job.Kind == KindFix {
 		// The round was never attempted, so the retry spends none of
@@ -641,6 +720,15 @@ func publishFailureText(job *jobRow, text string) string {
 		what, branch, boundNote(text))
 }
 
+// setupSeedFailureText words the park of a seeded attempt whose setup
+// retries are spent (§5.7): the setup's own words, and the branch the
+// attempt started from — every setup retry keeps that seed, so a seed that
+// itself breaks the setup fails them all, and the foreman reads the branch.
+func setupSeedFailureText(job *jobRow, text string) string {
+	return fmt.Sprintf("%s; the attempt started from the branch %s, which every setup retry keeps",
+		boundNote(text), job.SeedBranch)
+}
+
 // retryPublishFailureTx answers a publish failure of a work or fix job
 // (§5.4): the worker's run was sound but the runner could not push its
 // branch, so the job is queued again once on the same key — the same
@@ -667,13 +755,17 @@ func (e *Engine) retryPublishFailureTx(tx *sql.Tx, job *jobRow, c Completion, no
 	case status == statusFailed && kind == ErrorKindPublish:
 		return false, nil // the one retry is spent
 	}
+	retryPrompt, err := retryPromptWithNoteTx(tx, job)
+	if err != nil {
+		return false, err
+	}
 	p := SubmitParams{
 		Key:           job.Key,
 		ProjectID:     job.ProjectID,
 		TaskID:        job.TaskID,
 		Kind:          job.Kind,
 		Mode:          job.Mode,
-		Prompt:        job.Prompt,
+		Prompt:        retryPrompt,
 		PromptMeta:    job.PromptMeta,
 		Harness:       job.Harness,
 		Labels:        jobLabels(job),
@@ -681,6 +773,12 @@ func (e *Engine) retryPublishFailureTx(tx *sql.Tx, job *jobRow, c Completion, no
 		ExcludeAgents: job.ExcludeAgents,
 		RequireAgent:  job.RequireAgent,
 		NotBefore:     now,
+		// The retry starts from what the job was told to start from: its
+		// own seed and conflict ref, as the size retry carries them.
+		SeedBranch:         job.SeedBranch,
+		ConflictRef:        job.ConflictRef,
+		IsAnswer:           job.IsAnswer,
+		AnswerMergeAborted: job.AnswerMergeAborted,
 	}
 	if job.Kind == KindFix {
 		// The round's work was done but never published, so the retry
@@ -705,19 +803,17 @@ func (e *Engine) retryPublishFailureTx(tx *sql.Tx, job *jobRow, c Completion, no
 // exclusions, held out of leasing for the infra backoff's not-before —
 // until the streak fills the retry window. The task stays in review and
 // no review retry, round, restart or foreman wake is spent. A spent
-// window parks the task at needs_foreman with the outage as the reason.
+// window parks the task at needs_foreman with the outage as the reason;
+// a park with no streak names the failure alone.
 func (e *Engine) retryReviewInfraTx(tx *sql.Tx, job *jobRow, c Completion, now time.Time) error {
-	streak, began, err := infraStreakTx(tx, job.Key)
+	streak, err := infraStreakTx(tx, job.Key)
 	if err != nil {
 		return err
 	}
-	spent, err := infraStreakSpentTx(tx, job.ProjectID, began, now)
-	if err != nil {
-		return err
-	}
+	spent := infraRunSpent(streak)
 	if streak == 0 || spent {
 		return e.needsForemanTx(tx, job, evReviewNoVerdict,
-			eventPayload{Reason: boundNote(infraOutageText(c.Error))}, now)
+			eventPayload{Reason: boundNote(infraParkText(c.Error, spent))}, now)
 	}
 	reviewPrompt, reviewMeta, err := retryPromptTx(tx, job)
 	if err != nil {
@@ -749,11 +845,11 @@ func (e *Engine) retryReviewInfraTx(tx *sql.Tx, job *jobRow, c Completion, now t
 // transientCLIError reports whether a completion's error kind is a
 // transient CLI failure (§3): the worker's CLI could not run the job
 // through no fault of the work — a quota limit, a failed login, a
-// server error, a lost runner. This is the one set the automatic retry
+// refused setting or outdated CLI, a server error, a lost runner. This is the one set the automatic retry
 // carries, for a work job and a fix round alike.
 func transientCLIError(kind string) bool {
 	switch kind {
-	case "limit", "balance", "auth", string(adapter.ErrModel), string(adapter.ErrOutputLimit), "other", "runner_lost":
+	case "limit", "balance", "auth", string(adapter.ErrModel), string(adapter.ErrSetting), string(adapter.ErrCLITooOld), string(adapter.ErrOutputLimit), "other", "runner_lost":
 		return true
 	}
 	return false
@@ -796,12 +892,15 @@ func (e *Engine) autoRestartWorkTx(tx *sql.Tx, job *jobRow, kind, text string, n
 	if _, capped, err := e.roundCapReached(tx, SubmitParams{TaskID: job.TaskID, Restart: true}); err != nil || capped {
 		return false, err
 	}
-	// Retry candidates must offer the task's own class. Keep this filter
-	// local to retry selection: ordinary work/fix dispatch uses implement.
+	// Retry candidates must offer the task's own class, its class table
+	// row's name: a stored class outside the table retries as answer
+	// (§6.3 "Stored classes"). Keep this filter local to retry
+	// selection: ordinary work/fix dispatch uses implement.
 	var class string
 	if err := tx.QueryRow("SELECT class FROM tasks WHERE id = ?", job.TaskID).Scan(&class); err != nil {
 		return false, fmt.Errorf("read the class of task %d: %w", job.TaskID, err)
 	}
+	class = classOf(class).Name
 	// Use the dispatcher's eligibility and ranking, across runners, without
 	// a family exclusion: a work retry may use the same family.
 	cands, _, err := eligibleAgentsTx(tx, &e.cfg, e.cfg.Rand, 0, &jobRow{
@@ -822,12 +921,15 @@ func (e *Engine) autoRestartWorkTx(tx *sql.Tx, job *jobRow, kind, text string, n
 	if lastEvent != "" {
 		note += "\nLast progress: " + boundNote(lastEvent)
 	}
-	r, err := e.queueTaskRestartTx(tx, job.ProjectID, job.TaskID, note, agent, false, time.Time{}, now)
+	// The retry keeps the job's seed: the fresh attempt on another agent
+	// starts from the same branch the failed run was told to start from.
+	r, err := e.queueSeededRestartTx(tx, job.ProjectID, job.TaskID, note, RestartAuto, agent, nil, false, time.Time{}, job.SeedBranch, now)
 	if err != nil {
 		return false, err
 	}
 	if err := inboxEventTx(tx, evTaskRestarted, job.ProjectID, job.TaskID, r.JobID,
-		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Agent: agent, Caller: RestartAuto}, now); err != nil {
+		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Agent: agent, Caller: RestartAuto,
+			RestartClass: restartTransientCLI, ErrorKind: kind}, now); err != nil {
 		return false, err
 	}
 	return true, e.wakeForemanTx(tx, job.ProjectID, now)
@@ -877,18 +979,28 @@ func (e *Engine) autoRetryFixTx(tx *sql.Tx, job *jobRow, kind, text string, now 
 		}
 		mode, harness, agent = ModeFresh, "", cands[0].id
 	}
+	retryPrompt, err := retryPromptWithNoteTx(tx, job)
+	if err != nil {
+		return false, err
+	}
 	sr, err := e.submitTx(tx, SubmitParams{
 		Key:          job.Key,
 		ProjectID:    job.ProjectID,
 		TaskID:       job.TaskID,
 		Kind:         KindFix,
 		Mode:         mode,
-		Prompt:       job.Prompt,
+		Prompt:       retryPrompt,
 		PromptMeta:   job.PromptMeta,
 		Harness:      harness,
 		RequireAgent: agent,
 		Round:        roundNone,
 		NotBefore:    now.Add(retryDelayFor(1)),
+		// The retry keeps the round's start and conflict ref, so a retried
+		// conflict round still merges the ref it was resolving against.
+		SeedBranch:         job.SeedBranch,
+		ConflictRef:        job.ConflictRef,
+		IsAnswer:           job.IsAnswer,
+		AnswerMergeAborted: job.AnswerMergeAborted,
 	}, now)
 	if err != nil {
 		return false, err
@@ -914,13 +1026,91 @@ func (e *Engine) autoRetryFixTx(tx *sql.Tx, job *jobRow, kind, text string, now 
 	return err == nil, err
 }
 
+// freshFixAfterRefusedSessionTx answers a fix round whose session the CLI
+// no longer knows (§5.6): the work is on the task's branch and only the
+// conversation is gone, so one more fix job runs in a fresh session — on
+// the author's agent when it can still take the job, else on another
+// eligible agent of the tier — with the round's prompt carried verbatim,
+// so the spec and the feedback ride (an answer's prompt keeps the question
+// beside the answer). No round or restart is spent, and neither the
+// task_auto_retry setting nor the restart budget gates it: the fresh job
+// is not marked retry, so it keeps its one retry for a transient failure.
+// The session mode is the guard against a loop — a fresh-mode job refused
+// the same way parks — and the completion clears the key's stored session
+// id (completeTx), so a later session-mode job starts fresh by itself.
+func (e *Engine) freshFixAfterRefusedSessionTx(tx *sql.Tx, job *jobRow, text string, now time.Time) (bool, error) {
+	// The author's placement when the agent can still take the job —
+	// ready and not cooling — as the transient fix retry reads it.
+	sameAgent := job.AgentID != 0
+	if sameAgent {
+		cands, _, err := eligibleAgentsTx(tx, &e.cfg, nil, 0, &jobRow{
+			ProjectID: job.ProjectID, TaskID: job.TaskID, Kind: KindFix,
+			Harness: job.Harness, RequireAgent: job.AgentID,
+		}, classImplement, fmtTime(now))
+		if err != nil {
+			return false, err
+		}
+		sameAgent = len(cands) > 0
+	}
+	harness, agent := job.Harness, job.AgentID
+	if !sameAgent {
+		// Another eligible agent of the tier. The branch stays the
+		// task's, named at the fresh job's lease.
+		cands, _, err := eligibleAgentsTx(tx, &e.cfg, e.cfg.Rand, 0, &jobRow{
+			ProjectID: job.ProjectID, TaskID: job.TaskID, Kind: KindFix, ExcludeAgents: []int64{job.AgentID},
+		}, classImplement, fmtTime(now))
+		if err != nil || len(cands) == 0 {
+			return false, err
+		}
+		harness, agent = "", cands[0].id
+	}
+	freshPrompt, err := retryPromptWithNoteTx(tx, job)
+	if err != nil {
+		return false, err
+	}
+	sr, err := e.submitTx(tx, SubmitParams{
+		Key:          job.Key,
+		ProjectID:    job.ProjectID,
+		TaskID:       job.TaskID,
+		Kind:         KindFix,
+		Mode:         ModeFresh,
+		Prompt:       freshPrompt,
+		PromptMeta:   job.PromptMeta,
+		Harness:      harness,
+		RequireAgent: agent,
+		Round:        roundNone,
+		// The fresh job starts from what the round was told to start
+		// from: its seed and conflict ref, as the transient retry carries
+		// them, with the answer's markers.
+		SeedBranch:         job.SeedBranch,
+		ConflictRef:        job.ConflictRef,
+		IsAnswer:           job.IsAnswer,
+		AnswerMergeAborted: job.AnswerMergeAborted,
+	}, now)
+	if err != nil {
+		return false, err
+	}
+	if sr.Answer != AnsCreated {
+		// The refused round freed the key earlier in this transaction,
+		// so no live job can hold this submit and roundNone spends no
+		// budget. An event without its job would log a fresh start that
+		// was never queued.
+		return false, fmt.Errorf("queue the fresh fix of task %d: submit %s answered %s", job.TaskID, job.Key, sr.Answer)
+	}
+	_, err = appendEventTx(tx, evTaskFixFresh, job.ProjectID, job.TaskID, sr.JobID,
+		eventPayload{Run: int64(sr.Run), Reason: boundNote(fmt.Sprintf("%s: %s", adapter.ErrResumeFailed, text))}, now)
+	return err == nil, err
+}
+
 // escalateTierTx climbs the escalation ladder one step (§8), spending one
 // restart on it before asking the foreman: first the effective effort one
 // step up on the same tier (low -> medium -> high, an empty effort counting
 // as medium, never to max), and only from high effort the next tier, with
 // the effective effort reset to the task's own. raiseTier false keeps the
 // task on its tier: a run with no readable result may be the runner's
-// fault, so it gets the effort steps alone. Callers have not yet recorded
+// fault, so it gets the effort steps alone. At the heavy endpoint, either
+// caller may instead queue the one extra attempt on another heavy agent;
+// that also returns true and spends no restart. Callers have not yet recorded
 // this attempt's unsuccessful outcome. The events are rule decisions: none
 // creates an inbox row or wakes a turn.
 func (e *Engine) escalateTierTx(tx *sql.Tx, job *jobRow, reason, note string, raiseTier bool, now time.Time) (bool, error) {
@@ -947,6 +1137,9 @@ func (e *Engine) escalateTierTx(tx *sql.Tx, job *jobRow, reason, note string, ra
 	effAfter := nextEffort(shownEffort)
 	var after string
 	if effAfter == "" {
+		if before == adapter.TierHeavy {
+			return e.heavyRetryTx(tx, job, shownEffort, reason, note, now)
+		}
 		if !raiseTier {
 			return false, nil
 		}
@@ -983,12 +1176,12 @@ func (e *Engine) escalateTierTx(tx *sql.Tx, job *jobRow, reason, note string, ra
 		}
 	}
 	note = boundNote(fmt.Sprintf("previous attempt (tier %s, effort %s) %s: %s", before, shownEffort, reason, note))
-	r, err := e.queueTaskRestartTx(tx, job.ProjectID, job.TaskID, note, 0, false, time.Time{}, now)
+	r, err := e.queueTaskRestartTx(tx, job.ProjectID, job.TaskID, note, RestartAuto, 0, nil, false, time.Time{}, now)
 	if err != nil {
 		return false, err
 	}
 	_, err = appendEventTx(tx, evTaskRestarted, job.ProjectID, job.TaskID, r.JobID,
-		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Caller: RestartAuto}, now)
+		eventPayload{Status: taskReady, Run: int64(r.Run), Reason: reason, Caller: RestartAuto, RestartClass: restartEscalation}, now)
 	return err == nil, err
 }
 
@@ -1014,7 +1207,8 @@ func nextEffort(effort string) string {
 // verbatim, and the feedback verbatim — the check's output after a
 // failed check, the review's findings after a changes verdict. The
 // round names the budget it spends (§7): fix rounds after a failed
-// check, review rounds after changes. When the budget is spent the task
+// check, review rounds after changes. A done run that changed nothing
+// spends a fix round too, with no failure. When the budget is spent the task
 // tries a tier bump; otherwise it parks with the event naming the cap and
 // note beside it — the check's tail or the findings, the shorter line
 // of the same matter — for the foreman's judgment (§3, §10).
@@ -1315,7 +1509,7 @@ func (e *Engine) queueReviewTx(tx *sql.Tx, job *jobRow, wr workerResultFields, c
 		// The reviewer's session holds the spec, the findings and the
 		// diff it read: the prompt says what changed since (§7).
 		params.Mode = ModeSession
-		params.Prompt = reReviewPrompt(wr, checkJSON, base, branch, resumed)
+		params.Prompt = reReviewPrompt(wr, checkJSON, base, branch, resumed, reviewGuidance, prompt.WorkerFeedback(job.Prompt))
 		// A retro's re-review judges the fix round's outside findings
 		// too (§14.2): the round may have changed them.
 		if retro, err := retroTaskTx(tx, job.TaskID); err != nil {
@@ -1366,7 +1560,9 @@ func agentFamilyTx(tx *sql.Tx, agent int64) (string, error) {
 // findings, a run that ended in an error — is no verdict and records a
 // reliability failure on the review class, and the review goes to another
 // agent of the cycle, up to the bound of distinct agents, before the task
-// parks waiting for the foreman.
+// parks waiting for the foreman. A prompt too big for the reviewer's CLI
+// goes to another agent the same way, but charges nothing and counts
+// toward no bound.
 func (e *Engine) reviewCompletedTx(tx *sql.Tx, job *jobRow, c Completion, now time.Time) error {
 	var v verdictBlock
 	haveVerdict := json.Unmarshal([]byte(c.Result), &v) == nil &&
@@ -1413,9 +1609,12 @@ func (e *Engine) reviewCompletedTx(tx *sql.Tx, job *jobRow, c Completion, now ti
 		}
 		// A stall, a missing result, a malformed block or a thin approve
 		// is a reliability failure of the review class (§7, §8, §11):
-		// none of them answered the contract with a usable verdict.
-		if err := recordReviewFailureTx(tx, job, now); err != nil {
-			return err
+		// none of them answered the contract with a usable verdict. A
+		// prompt too big to start the CLI with is none of these.
+		if reviewFailureCharged(c) {
+			if err := recordReviewFailureTx(tx, job, now); err != nil {
+				return err
+			}
 		}
 		return e.queueReviewRetryTx(tx, job, reason, now)
 	}
@@ -1423,7 +1622,7 @@ func (e *Engine) reviewCompletedTx(tx *sql.Tx, job *jobRow, c Completion, now ti
 
 // reviewerUnavailable reports whether a completion's failure means the
 // reviewer could not run at all — its account hit a limit, its login
-// failed, its setup broke or its checkout could not be fetched —
+// failed, its harness refused a setting or is too old for --tools, its setup broke or its checkout could not be fetched —
 // rather than that it ran and answered badly. Such a review says
 // nothing about the change. An infra failure is counted here too, but
 // reviewCompletedTx answers it first, on the infra backoff, so it never
@@ -1433,7 +1632,7 @@ func reviewerUnavailable(c Completion) bool {
 		return false
 	}
 	switch c.ErrorKind {
-	case "limit", "balance", "auth", string(adapter.ErrModel), ErrorKindSetup, ErrorKindInfra:
+	case "limit", "balance", "auth", string(adapter.ErrModel), string(adapter.ErrSetting), string(adapter.ErrCLITooOld), ErrorKindSetup, ErrorKindInfra:
 		return true
 	}
 	return false
@@ -1512,9 +1711,10 @@ func (e *Engine) requeueReviewTx(tx *sql.Tx, job *jobRow, c Completion, now time
 // maxStageAgents is the bound of distinct agents one logical attempt of
 // a stage may try (§7): a review cycle — the reviews of the change the
 // task's latest author job produced — runs its first review and its
-// retries on agents it has not failed on, three in all. Exhaustion
-// parks the task for the foreman; a new attempt (a restart, a fix
-// round's new cycle) starts the count fresh.
+// retries on agents it has not failed on, three in all. An agent whose
+// CLI could not take the prompt for its size stays excluded but does not
+// count (sizeRefusals). Exhaustion parks the task for the foreman; a new
+// attempt (a restart, a fix round's new cycle) starts the count fresh.
 const maxStageAgents = 3
 
 // appendExcluded adds the agent that just failed to the attempt's
@@ -1537,15 +1737,19 @@ func appendExcluded(set []int64, agent int64) []int64 {
 // every agent that failed it stays excluded for the whole cycle,
 // appended on each retry and never lifted, so a reviewer that stalled
 // or answered unusably never reads its own output again however long
-// the wait. The cycle tries at most maxStageAgents distinct agents;
-// when the bound is reached or no eligible reviewer remains, the task
-// parks at needs_foreman with the no-verdict event, for the foreman's
-// judgment.
+// the wait. The cycle tries at most maxStageAgents distinct agents, the
+// ones the prompt was too big for not counted: each of those retries
+// excludes one more agent, so they end too. When the bound is reached or
+// no eligible reviewer remains, the task parks at needs_foreman with the
+// no-verdict event, for the foreman's judgment.
 func (e *Engine) queueReviewRetryTx(tx *sql.Tx, job *jobRow, reason string, now time.Time) error {
 	excluded := appendExcluded(job.ExcludeAgents, job.AgentID)
-	spent := len(excluded) >= maxStageAgents
+	refusals, err := sizeRefusalsTx(tx, job, excluded)
+	if err != nil {
+		return err
+	}
+	spent := len(excluded)-refusals.count >= maxStageAgents
 	if !spent {
-		var err error
 		spent, err = reviewRetrySpentTx(tx, job)
 		if err != nil {
 			return err
@@ -1559,15 +1763,16 @@ func (e *Engine) queueReviewRetryTx(tx *sql.Tx, job *jobRow, reason string, now 
 	}
 	if spent || noAgent {
 		var why string
-		if noAgent && !spent && len(job.ExcludeAgents) == 0 {
-			// The cycle's first review found no other reviewer ever:
-			// the retry was impossible, not spent.
+		if noAgent && !spent && (len(job.ExcludeAgents) == 0 || refusals.count > 0) {
+			// The cycle's first review found no other reviewer ever, or
+			// the prompt was too big for some: the retry was impossible,
+			// not spent.
 			onlyAuthor, err := onlyAuthorReviewerTx(tx, retry)
 			if err != nil {
 				return err
 			}
 			switch {
-			case onlyAuthor:
+			case onlyAuthor && refusals.count == 0:
 				why = noReviewerAuthor
 			case familyPrefer(e.cfg.Review.Family):
 				why = "no other agent can take the retry"
@@ -1575,7 +1780,7 @@ func (e *Engine) queueReviewRetryTx(tx *sql.Tx, job *jobRow, reason string, now 
 				why = "no other agent of another family can take the retry"
 			}
 		}
-		text, err := reviewParkedText(tx, job, reviewOutcomeWord(reason), why)
+		text, err := reviewParkedText(tx, job, reviewOutcomeWord(reason), why, refusals)
 		if err != nil {
 			return err
 		}
@@ -1625,17 +1830,20 @@ func (e *Engine) queueReviewRetryTx(tx *sql.Tx, job *jobRow, reason string, now 
 // reviewer's word, so it does not count. Author jobs — work or fix,
 // including restarts — begin a new cycle with a fresh first review. A
 // review whose reviewer could not run (error kind limit, auth, model,
-// setup or infra) never gave an answer, so it is not counted either;
-// the job being judged is the unusable answer itself, the one the count
+// setting, setup or infra) never gave an answer, so it is not counted either, nor
+// is one whose prompt was too big for its agent's CLI — unless it ran
+// with no agent: it excludes nobody, and only the count ends its retries.
+// The job being judged is the unusable answer itself, the one the count
 // adds.
 func reviewRetrySpentTx(tx *sql.Tx, job *jobRow) (bool, error) {
 	var reviews int64
 	err := tx.QueryRow(`SELECT COUNT(*) FROM jobs
 		WHERE task_id = ? AND kind = 'review' AND restart = 0
-		AND error_kind NOT IN ('limit', 'auth', 'model', ?, ?)
+		AND error_kind NOT IN ('limit', 'auth', 'model', 'setting', ?, ?)
 		AND NOT (mode = 'session' AND error_kind = ?)
+		AND NOT (error_kind = ? AND agent_id IS NOT NULL)
 		AND id > COALESCE((SELECT MAX(id) FROM jobs WHERE task_id = ? AND kind IN ('work', 'fix')), 0)`,
-		job.TaskID, ErrorKindSetup, ErrorKindInfra, string(adapter.ErrResumeFailed), job.TaskID).Scan(&reviews)
+		job.TaskID, ErrorKindSetup, ErrorKindInfra, string(adapter.ErrResumeFailed), ErrorKindPromptTooBig, job.TaskID).Scan(&reviews)
 	if err != nil {
 		return false, fmt.Errorf("count the reviews of task %d: %w", job.TaskID, err)
 	}
@@ -1690,7 +1898,8 @@ func recordOutcomeTx(tx *sql.Tx, job *jobRow, now time.Time) error {
 // agent's class-scoped reliability cooldown, which repeated contract
 // failures grow into a short quarantine. Quota, auth, setup and
 // infrastructure failures never come here: they are availability events,
-// not quality history. A review that ran with no agent — an agent-less
+// not quality history. Nor does a prompt too big for the agent's CLI,
+// which never ran (reviewFailureCharged). A review that ran with no agent — an agent-less
 // runner — has nobody to score and records nothing.
 func recordReviewFailureTx(tx *sql.Tx, job *jobRow, now time.Time) error {
 	if job.AgentID == 0 {
@@ -1790,11 +1999,17 @@ func (e *Engine) needsForemanTx(tx *sql.Tx, job *jobRow, kind string, payload ev
 	if consumed, err := e.consumeStopPendingTx(tx, job.ProjectID, job.TaskID, "", now); err != nil || consumed {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE tasks SET state = ?, land_env_cause = '', updated_at = ? WHERE id = ?`,
-		taskNeedsForeman, fmtTime(now), job.TaskID); err != nil {
-		return fmt.Errorf("park task %d at needs_foreman: %w", job.TaskID, err)
-	}
 	payload.Status = taskNeedsForeman
+	if err := e.parkTaskTx(tx, job.TaskID, noLandCause, kind, payload, now); err != nil {
+		return err
+	}
+	// A park's link (§6.1) is stored with the park; it ends when the
+	// task leaves needs_foreman (the store's tasks_waits_on_ends).
+	if payload.WaitsOn != 0 {
+		if _, err := tx.Exec(`UPDATE tasks SET waits_on = ? WHERE id = ?`, payload.WaitsOn, job.TaskID); err != nil {
+			return fmt.Errorf("link task %d to task %d: %w", job.TaskID, payload.WaitsOn, err)
+		}
+	}
 	if err := inboxEventTx(tx, kind, job.ProjectID, job.TaskID, job.ID, payload, now); err != nil {
 		return err
 	}

@@ -75,14 +75,11 @@ func (s *Server) handleTaskRestart(w http.ResponseWriter, r *http.Request, id id
 		writeError(w, http.StatusBadRequest, codeBadRequest, "continue_stopped and stop_running cannot be combined: continue_stopped takes a task a time-capped or stalled run already parked, stop_running one whose job is still live")
 		return
 	}
-	// The caller recorded on task_restarted is the role that asked (§9):
-	// the foreman's task_restart, or the user's `brigada task restart`.
-	caller := engine.RestartByUser
-	if id.role == roleForeman {
-		caller = engine.RestartByForeman
-	}
+	// The caller recorded on task_restarted is the one that asked (§9):
+	// the foreman's task_restart, a role's (its role:<id> name), or the
+	// user's `brigada task restart`.
 	res, err := s.eng.RestartTaskWith(r.Context(), project, taskID, req.Note, engine.RestartOptions{
-		Continue: req.Continue, StopRunning: req.StopRunning, Caller: caller,
+		Continue: req.Continue, StopRunning: req.StopRunning, Caller: id.caller(),
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, codeBadRequest, err.Error())
@@ -126,6 +123,78 @@ func (s *Server) handleTaskLandRetry(w http.ResponseWriter, r *http.Request, id 
 		JobID:   res.JobID,
 		Reason:  res.Reason,
 	})
+}
+
+// handleTaskCommitMessage is the foreman's task_commit_message behind the
+// API (§7.1): the commit message of a task parked for a missing or
+// incomplete one, recorded and its landing queued through the land rule.
+// A refusal is a 400 naming the state or the missing lines. Scoped and
+// idempotent like the restart.
+func (s *Server) handleTaskCommitMessage(w http.ResponseWriter, r *http.Request, id identity) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	taskID, ok := parseTaskID(w, r)
+	if !ok {
+		return
+	}
+	var req taskCommitMessageRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	project, ok := s.taskProject(w, r, id, taskID)
+	if !ok {
+		return
+	}
+	res, err := s.eng.SetCommitMessage(r.Context(), project, taskID, req.Message)
+	var refusal engine.CommitMessageRefusal
+	if errors.As(err, &refusal) {
+		writeError(w, http.StatusBadRequest, codeBadRequest, refusal.Reason)
+		return
+	}
+	if err != nil {
+		s.writeInternal(w, r, "record the commit message", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, taskCommitMessageResponse{
+		TaskID:  res.TaskID,
+		Outcome: res.Outcome,
+		JobID:   res.JobID,
+		Reason:  res.Reason,
+	})
+}
+
+// handleTaskWait is the foreman's task_wait behind the API (§6.1,
+// §12.2): it sets the link of a task parked at needs_foreman to the task
+// it waits for, or clears it with waits_on 0. A refusal is a 400 naming
+// why. Scoped and idempotent like the restart.
+func (s *Server) handleTaskWait(w http.ResponseWriter, r *http.Request, id identity) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	taskID, ok := parseTaskID(w, r)
+	if !ok {
+		return
+	}
+	var req taskWaitRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	project, ok := s.taskProject(w, r, id, taskID)
+	if !ok {
+		return
+	}
+	err := s.eng.SetTaskWait(r.Context(), project, taskID, req.WaitsOn)
+	var refusal engine.TaskWaitRefusal
+	if errors.As(err, &refusal) {
+		writeError(w, http.StatusBadRequest, codeBadRequest, refusal.Reason)
+		return
+	}
+	if err != nil {
+		s.writeInternal(w, r, "set the task's wait", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, taskWaitResponse{TaskID: taskID, WaitsOn: req.WaitsOn})
 }
 
 // handleTaskRetire is the retire behind the API (§6.2, §12.1): tasks
@@ -189,8 +258,9 @@ type taskRetireRequest struct {
 func (s *Server) taskProject(w http.ResponseWriter, r *http.Request, id identity, taskID int64) (int64, bool) {
 	var project int64
 	err := s.st.View(r.Context(), func(tx *sql.Tx) error {
-		return tx.QueryRow(`SELECT p.project_id FROM tasks t JOIN plans p ON p.id = t.plan_id
-			WHERE t.id = ?`, taskID).Scan(&project)
+		var err error
+		project, err = engine.TaskProjectIDTx(tx, taskID)
+		return err
 	})
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -305,6 +375,33 @@ type taskRestartResponse struct {
 	Answer string `json:"answer"`
 	JobID  int64  `json:"job_id"`
 	Run    int    `json:"run"`
+}
+
+// taskCommitMessageRequest is the body of a commit-message call.
+type taskCommitMessageRequest struct {
+	Message string `json:"message"`
+}
+
+// taskWaitRequest is the body of a wait call: the task the parked one
+// waits for, 0 to clear the link.
+type taskWaitRequest struct {
+	WaitsOn int64 `json:"waits_on"`
+}
+
+// taskWaitResponse is the link the task stands with after the call, 0
+// when cleared.
+type taskWaitResponse struct {
+	TaskID  int64 `json:"task_id"`
+	WaitsOn int64 `json:"waits_on"`
+}
+
+// taskCommitMessageResponse names what the land rule did with the task
+// once its message was recorded (engine.CommitMessageResult).
+type taskCommitMessageResponse struct {
+	TaskID  int64  `json:"task_id"`
+	Outcome string `json:"outcome"`
+	JobID   int64  `json:"job_id,omitempty"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 // taskLandRetryResponse names what the land retry did (#133): the

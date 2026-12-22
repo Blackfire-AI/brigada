@@ -126,15 +126,22 @@ func (c *Client) Job(ctx context.Context, id int64) (engine.JobInfo, error) {
 }
 
 // Status is the engine's own state as the client reads it (§13): the
-// pid, the start, the jobs by status — and the plans with their tasks,
+// pid, the start, the engine's version, the jobs by status — and the plans with their tasks,
 // the latest foreman report (§3, §10) and the "needs you" queue (§10),
 // scoped by the token: a foreman token reads its own project, a client
 // or admin every project.
 type Status struct {
-	Pid       int64              `json:"pid"`
-	StartedAt string             `json:"started_at"`
-	Jobs      map[string]int     `json:"jobs"`
-	Running   []engine.StatusJob `json:"running"`
+	Pid       int64  `json:"pid"`
+	StartedAt string `json:"started_at"`
+	// EngineVersion is the running engine's version (engine_version); an
+	// older engine omits it, read as "doesn't report its version".
+	EngineVersion string `json:"engine_version,omitempty"`
+	// RunnerVersions lists the connected runners whose version the engine
+	// knows (runner_versions); an older engine omits it. Version is "" when
+	// the runner reported none.
+	RunnerVersions []engine.RunnerVersion `json:"runner_versions,omitempty"`
+	Jobs           map[string]int         `json:"jobs"`
+	Running        []engine.StatusJob     `json:"running"`
 	// RunnerDraining is true while a runner has a restart drain pending
 	// (§5.1): it finishes its running jobs and exits, and the rendered
 	// status says the runner is restarting behind them.
@@ -180,8 +187,12 @@ type Status struct {
 	// RetroOffers lists each project's open retro offer with its tasks
 	// and flags (§14.5), rendered after the plans.
 	RetroOffers []engine.StatusRetroOffer `json:"retro_offers,omitempty"`
+	// Releases lists the live releases in scope with their state and,
+	// when held, why (§7.1), rendered after the plans.
+	Releases []engine.StatusRelease `json:"releases,omitempty"`
 	// PlanScope is set when the status was asked for one plan: its
-	// spend, land head and newest timeline items.
+	// spend, land head, newest timeline items and the remaining scope's
+	// shape.
 	PlanScope *engine.PlanScope `json:"plan_scope,omitempty"`
 }
 
@@ -196,6 +207,14 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 // text (§5.9), for the foreman's status tool.
 func (c *Client) StatusWithInstructions(ctx context.Context) (Status, error) {
 	return c.status(ctx, true, false)
+}
+
+// StatusWithAgents is Status with the broken agents' needs-you entries
+// added to a project reader's queue (`agents` on /v1/status): what
+// `brigada top --project` shows beside the project's own entries, in one
+// status call. An unscoped reader's queue lists them anyway.
+func (c *Client) StatusWithAgents(ctx context.Context) (Status, error) {
+	return c.statusQuery(ctx, false, false, "agents=1")
 }
 
 // StatusAll is Status with every finished plan listed, not only the
@@ -409,6 +428,8 @@ type PlanTask struct {
 	// finishes and does part of; absent or empty = none.
 	Closes []int64 `json:"closes,omitempty"`
 	Refs   []int64 `json:"refs,omitempty"`
+	// CommitLines are the task's required commit lines (§6.1).
+	CommitLines []string `json:"commit_lines,omitempty"`
 	// Retro marks the task a retro (§14.1): plan_create takes it only as
 	// the one task of a plan answering the open retro offer, and
 	// plan_amend never adds one.
@@ -416,7 +437,8 @@ type PlanTask struct {
 }
 
 // PlanCreateResult names what the call created: the plan, the first
-// ready task with its queued work job, and every task.
+// ready task with its queued work job, every task, and the plan's kept
+// shape.
 type PlanCreateResult struct {
 	Answer engine.Answer
 	PlanID int64
@@ -427,6 +449,9 @@ type PlanCreateResult struct {
 	// approval limit holds it (§6.3).
 	State   string
 	Reasons []string
+	// Shape is the plan's kept shape (§6.2 "Plan shape"), the twelve
+	// summary fields; an unknown estimate stays nil, never zero.
+	Shape engine.PlanShape
 }
 
 // PlanCreatedTask is one task the plan made; JobID is 0 while the task
@@ -446,7 +471,7 @@ type PlanCreatedTask struct {
 func (c *Client) CreatePlan(ctx context.Context, p PlanCreate, idemKey string) (PlanCreateResult, error) {
 	body := planCreateRequest{RepoURL: p.RepoURL, Title: p.Title, Tasks: make([]planTaskBody, len(p.Tasks))}
 	for i, t := range p.Tasks {
-		body.Tasks[i] = planTaskBody{Title: t.Title, Name: t.Name, Deps: t.Deps, Base: t.Base, Continue: t.Continue, Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: t.ExtraRepos, Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs, Retro: t.Retro}
+		body.Tasks[i] = planTaskBody{Title: t.Title, Name: t.Name, Deps: t.Deps, Base: t.Base, Continue: t.Continue, Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: t.ExtraRepos, Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs, CommitLines: t.CommitLines, Retro: t.Retro}
 	}
 	var out planCreateResponse
 	if err := c.callKeyed(ctx, http.MethodPost, "/v1/plans", idemKey, body, &out); err != nil {
@@ -459,6 +484,7 @@ func (c *Client) CreatePlan(ctx context.Context, p PlanCreate, idemKey string) (
 		JobID:   out.JobID,
 		State:   out.State,
 		Reasons: out.Reasons,
+		Shape:   out.Shape,
 	}
 	for _, t := range out.Tasks {
 		res.Tasks = append(res.Tasks, PlanCreatedTask{TaskID: t.TaskID, Name: t.Name, JobID: t.JobID})
@@ -529,6 +555,8 @@ type PlanRespec struct {
 	// each list, an empty one clears it.
 	Closes []int64
 	Refs   []int64
+	// CommitLines are the task's required commit lines (§6.1).
+	CommitLines []string
 }
 
 // PlanRetier changes a waiting or parked task's tier, effort, review tier or
@@ -556,8 +584,9 @@ type PlanRetarget struct {
 
 // PlanAmendResult names what the amendment did: the plan's state after it,
 // the added tasks, the ids cancelled and re-pointed, the tasks it started
-// (a work job queued), the added or respecified tasks a plan rule held, and why the plan
-// waits for approval, if it does.
+// (a work job queued), the added or respecified tasks a plan rule held, why the plan
+// waits for approval if it does, and the kept shape the amendment leaves
+// with its growth against the plan's approved shape.
 type PlanAmendResult struct {
 	PlanID     int64
 	State      string
@@ -570,6 +599,13 @@ type PlanAmendResult struct {
 	Started    []PlanCreatedTask
 	Held       []PlanHeldTask
 	Reasons    []string
+	// Shape is the kept shape the amendment leaves (§6.2 "Plan shape"),
+	// and Growth its compact growth summary (§6.3 "Summaries and
+	// invariants"): Baseline, null for a plan that was never active;
+	// Current, the projected shape's five fields; and Exceeded, the
+	// dimensions over their limits, an empty list and never null.
+	Shape  engine.PlanShape
+	Growth engine.GrowthSummary
 }
 
 // PlanHeldTask is one added or respecified task a plan rule held, with the rule's name.
@@ -587,7 +623,7 @@ func (c *Client) AmendPlan(ctx context.Context, plan int64, a PlanAmend, idemKey
 		body.Cancel = append(body.Cancel, planCancelBody{Task: c.Task, Reason: c.Reason})
 	}
 	for _, t := range a.Add {
-		body.Add = append(body.Add, planTaskBody{Title: t.Title, Name: t.Name, Deps: t.Deps, Base: t.Base, Continue: t.Continue, Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: t.ExtraRepos, Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs, Retro: t.Retro})
+		body.Add = append(body.Add, planTaskBody{Title: t.Title, Name: t.Name, Deps: t.Deps, Base: t.Base, Continue: t.Continue, Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: t.ExtraRepos, Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs, CommitLines: t.CommitLines, Retro: t.Retro})
 	}
 	for _, rt := range a.Retarget {
 		body.Retarget = append(body.Retarget, planRetargetBody{Task: rt.Task, Deps: rt.Deps, Base: rt.Base, Continue: rt.Continue})
@@ -596,7 +632,7 @@ func (c *Client) AmendPlan(ctx context.Context, plan int64, a PlanAmend, idemKey
 		body.Retier = append(body.Retier, planRetierBody{Task: rt.Task, Tier: rt.Tier, Effort: rt.Effort, ReviewTier: rt.ReviewTier, ReviewEffort: rt.ReviewEffort, Caps: rt.Caps, Skills: rt.Skills})
 	}
 	for _, rs := range a.Respec {
-		body.Respec = append(body.Respec, planRespecBody{Task: rs.Task, Spec: rs.Spec, Mode: rs.Mode, Skills: rs.Skills, ToolGrants: rs.ToolGrants, Closes: rs.Closes, Refs: rs.Refs})
+		body.Respec = append(body.Respec, planRespecBody{Task: rs.Task, Spec: rs.Spec, Mode: rs.Mode, Skills: rs.Skills, ToolGrants: rs.ToolGrants, Closes: rs.Closes, Refs: rs.Refs, CommitLines: rs.CommitLines})
 	}
 	for _, n := range a.Note {
 		body.Note = append(body.Note, planNoteBody{Task: n.Task, Note: n.Note})
@@ -606,7 +642,7 @@ func (c *Client) AmendPlan(ctx context.Context, plan int64, a PlanAmend, idemKey
 	if err := c.callKeyed(ctx, http.MethodPost, path, idemKey, body, &out); err != nil {
 		return PlanAmendResult{}, err
 	}
-	res := PlanAmendResult{PlanID: out.PlanID, State: out.State, Cancelled: out.Cancelled, Retargeted: out.Retargeted, Retiered: out.Retiered, Respecced: out.Respecced, Noted: out.Noted, Reasons: out.Reasons}
+	res := PlanAmendResult{PlanID: out.PlanID, State: out.State, Cancelled: out.Cancelled, Retargeted: out.Retargeted, Retiered: out.Retiered, Respecced: out.Respecced, Noted: out.Noted, Reasons: out.Reasons, Shape: out.Shape, Growth: out.Growth}
 	for _, t := range out.Added {
 		res.Added = append(res.Added, PlanCreatedTask{TaskID: t.TaskID, Name: t.Name, JobID: t.JobID})
 	}
@@ -623,13 +659,15 @@ func (c *Client) AmendPlan(ctx context.Context, plan int64, a PlanAmend, idemKey
 // the plan's new state, for an approval the first wave's tasks with
 // their queued work jobs — for an active plan's held tasks, the ones
 // released, and in Held those the plan budget held again — and the
-// key=value pairs a stop-asking approval changed.
+// key=value pairs a stop-asking approval changed, and in Unchanged one
+// line per released hold whose setting it left alone, saying why.
 type PlanDecisionResult struct {
-	PlanID   int64
-	State    string
-	Tasks    []PlanCreatedTask
-	Held     []PlanHeldTask
-	Settings []string
+	PlanID    int64
+	State     string
+	Tasks     []PlanCreatedTask
+	Held      []PlanHeldTask
+	Settings  []string
+	Unchanged []string
 }
 
 // ApprovePlan is the user's yes (§6.3): the plan's first wave queues.
@@ -669,14 +707,19 @@ func (c *Client) decidePlanBody(ctx context.Context, plan int64, verb string, bo
 	if err := c.call(ctx, http.MethodPost, path, body, &out); err != nil {
 		return PlanDecisionResult{}, err
 	}
-	res := PlanDecisionResult{PlanID: out.PlanID, State: out.State, Settings: out.Settings}
+	return out.result(), nil
+}
+
+// result is the answer as the client returns it.
+func (out planDecisionResponse) result() PlanDecisionResult {
+	res := PlanDecisionResult{PlanID: out.PlanID, State: out.State, Settings: out.Settings, Unchanged: out.Unchanged}
 	for _, t := range out.Tasks {
 		res.Tasks = append(res.Tasks, PlanCreatedTask{TaskID: t.TaskID, Name: t.Name, JobID: t.JobID})
 	}
 	for _, h := range out.Held {
 		res.Held = append(res.Held, PlanHeldTask{TaskID: h.TaskID, Name: h.Name, Reason: h.Reason})
 	}
-	return res, nil
+	return res
 }
 
 // TaskAnswerResult names what an answer did: the questions row it
@@ -777,6 +820,27 @@ func (c *Client) RetryLanding(ctx context.Context, task int64, idemKey string) (
 	return LandRetryResult{TaskID: out.TaskID, Outcome: out.Outcome, JobID: out.JobID, Reason: out.Reason}, nil
 }
 
+// SetCommitMessage records the commit message of a task parked for a
+// missing or incomplete one (§7.1) and reports what the land rule then
+// did. idemKey as in Answer.
+func (c *Client) SetCommitMessage(ctx context.Context, task int64, message, idemKey string) (engine.CommitMessageResult, error) {
+	var out taskCommitMessageResponse
+	path := "/v1/tasks/" + strconv.FormatInt(task, 10) + "/commit-message"
+	if err := c.callKeyed(ctx, http.MethodPost, path, idemKey, taskCommitMessageRequest{Message: message}, &out); err != nil {
+		return engine.CommitMessageResult{}, err
+	}
+	return engine.CommitMessageResult{TaskID: out.TaskID, Outcome: out.Outcome, JobID: out.JobID, Reason: out.Reason}, nil
+}
+
+// SetTaskWait sets the link of a task parked at needs_foreman to the task
+// it waits for, or clears it with waitsOn 0 (§6.1, §12.2). idemKey as in
+// Answer.
+func (c *Client) SetTaskWait(ctx context.Context, task, waitsOn int64, idemKey string) error {
+	var out taskWaitResponse
+	path := "/v1/tasks/" + strconv.FormatInt(task, 10) + "/wait"
+	return c.callKeyed(ctx, http.MethodPost, path, idemKey, taskWaitRequest{WaitsOn: waitsOn}, &out)
+}
+
 // RetireTasks retires tasks that will not land (§6.2, §12.1): their live
 // jobs stop, their land holds drop, their branches stay untouched and
 // their plans close over them, each retirement recorded with the reason
@@ -873,6 +937,7 @@ type AttachResult struct {
 	Effort        string // the foreman's reasoning-effort level; '' = unset
 	SessionID     string // the key's current harness session id; '' = none
 	Prompt        string // the opening prompt
+	FreshPrompt   string // the opening prompt with the digest; '' = none
 	ExpiresAt     time.Time
 }
 
@@ -907,6 +972,7 @@ func (c *Client) Attach(ctx context.Context, repoURL string, force bool) (Attach
 		Effort:        out.Effort,
 		SessionID:     out.SessionID,
 		Prompt:        out.Prompt,
+		FreshPrompt:   out.FreshPrompt,
 		ExpiresAt:     out.ExpiresAt,
 	}, nil
 }
@@ -927,10 +993,25 @@ func (c *Client) AttachHeartbeat(ctx context.Context, holdID int64) (engine.Answ
 // ReleaseAttach ends an attached chat (§4.2 item 1), carrying the
 // harness session id the chat ended on: a resume forks session ids,
 // and the key's row must carry the id the chat reached. The engine's
-// answers — ok; expired for a late release whose hold lapsed but whose
-// session id was still written; gone — ride in the return.
-func (c *Client) ReleaseAttach(ctx context.Context, holdID int64, sessionID string) (engine.Answer, error) {
-	return c.answer(ctx, "/v1/foreman/release", releaseAttachRequest{HoldID: holdID, SessionID: sessionID})
+// answers — ok; expired for a late release whose hold lapsed; gone —
+// ride in the return; what the engine withheld or kept back is zero from
+// an engine that does not know the fields.
+func (c *Client) ReleaseAttach(ctx context.Context, holdID int64, sessionID string, end engine.ChatEnd) (engine.Released, error) {
+	return c.releaseAttach(ctx, "/v1/foreman/release", releaseAttachRequest{HoldID: holdID, SessionID: sessionID, chatEndFields: endFields(end)})
+}
+
+// releaseAttach is the call both started releases share.
+func (c *Client) releaseAttach(ctx context.Context, path string, body any) (engine.Released, error) {
+	var out releaseAttachResponse
+	err := c.call(ctx, http.MethodPost, path, body, &out)
+	return engine.Released{Answer: engine.Answer(out.Answer), NotStored: out.SessionNotStored, Returned: out.Returned, SessionKept: out.SessionKept}, err
+}
+
+// ReleaseUnstartedAttach releases an attach hold whose CLI never started
+// a chat (§4.2 item 1): the events it took return to pending uncounted
+// and the key's session row stays as it was.
+func (c *Client) ReleaseUnstartedAttach(ctx context.Context, holdID int64) (engine.Answer, error) {
+	return c.answer(ctx, "/v1/foreman/release", releaseAttachRequest{HoldID: holdID, Unstarted: true})
 }
 
 // HealthTimeout bounds one Health probe when a caller polls for the

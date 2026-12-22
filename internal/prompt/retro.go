@@ -18,7 +18,7 @@ import (
 // prompt template (§14.2): the worker template and the retro worker's
 // contract after it. A change to either bumps it, under the same rule
 // as every template's (§1.4).
-const RetroWorkerTemplateVersion = 6
+const RetroWorkerTemplateVersion = 7
 
 // RetroReviewTemplateVersion is the version of a retro's review prompt
 // template (§14.2), the retro reviewer's contract included.
@@ -35,6 +35,10 @@ const (
 	RetroEvidenceTasksBound = RetroOfferTasks * RetroShareBound
 	RetroEffectBound        = 512
 	RetroEffectTexts        = 8
+	// RetroReasonBound bounds each line a share keeps ahead of its long
+	// fields: a restart's, out-of-rounds park's, failed landing's or
+	// mark's reason, and the share's two header lines.
+	RetroReasonBound = 512
 )
 
 // RetroCompareMin is the fewest tasks a side of the comparison (§14.5)
@@ -91,7 +95,8 @@ type RetroTask struct {
 	// the order they were set.
 	Marks []string
 	// Reasons are the reasons of each restart, out-of-rounds park and
-	// failed landing, in the order the record holds them.
+	// failed landing, in the order the record holds them; every restart
+	// has one, with or without a note.
 	Reasons []RetroReason
 }
 
@@ -114,6 +119,26 @@ const (
 type RetroReason struct {
 	Kind string
 	Text string
+	// Class says what made a restart (§14.2): one of the RetroClass
+	// values, or RetroClassTransient's. Empty for the other kinds.
+	Class string
+}
+
+// The classes of a restart (§14.2).
+const (
+	RetroClassUser             = "user"
+	RetroClassForeman          = "foreman"
+	RetroClassSetupRetry       = "setup retry"
+	RetroClassEscalation       = "escalation step"
+	RetroClassHeavyRetry       = "heavy retry"
+	RetroClassAutoUnclassified = "auto, unclassified"
+	RetroClassUnclassified     = "unclassified"
+)
+
+// RetroClassTransient is the class of the restart that answered a
+// transient CLI failure of the given error kind.
+func RetroClassTransient(kind string) string {
+	return "transient CLI failure (" + kind + ")"
 }
 
 // RetroEffect is one applied retro as its effect lines carry it
@@ -198,7 +223,10 @@ func ComposeRetroEvidence(tasks []RetroTask, effects []RetroEffect) string {
 	return b.String()
 }
 
-// retroShare renders one task's share and bounds it (§14.2).
+// retroShare renders one task's share and bounds it (§14.2): the header,
+// then the foreman's mark reasons and the reasons of the restarts, parks
+// and failed landings, a bounded line each, then the long fields, which
+// the bound cuts first.
 func retroShare(t RetroTask) string {
 	var b strings.Builder
 	list := func(xs []string) string {
@@ -213,9 +241,10 @@ func retroShare(t RetroTask) string {
 		}
 		return s
 	}
-	fmt.Fprintf(&b, "=== Task %d: %s\n", t.ID, oneLineData(t.Title))
-	fmt.Fprintf(&b, "Tier: %s; effort: %s; skills: %s; flags: %s\n",
-		oneLineData(field(t.Tier)), oneLineData(field(t.Effort)), oneLineData(list(t.Skills)), oneLineData(list(t.Flags)))
+	b.WriteString(cutBytes(fmt.Sprintf("=== Task %d: %s", t.ID, oneLineData(t.Title)), RetroReasonBound) + "\n")
+	b.WriteString(cutBytes(fmt.Sprintf("Tier: %s; effort: %s; skills: %s; flags: %s",
+		oneLineData(field(t.Tier)), oneLineData(field(t.Effort)), oneLineData(list(t.Skills)), oneLineData(list(t.Flags))), RetroReasonBound) + "\n")
+	b.WriteString(retroKeptLines(t, RetroShareBound-len(retroShareCut)-b.Len()))
 	section := func(head, text string) {
 		b.WriteString("\n--- " + head + ":\n")
 		b.WriteString(neutralize(text))
@@ -239,22 +268,56 @@ func retroShare(t RetroTask) string {
 	for _, d := range t.Discoveries {
 		section("Discoveries", d)
 	}
+	return boundShare(b.String())
+}
+
+// retroKeptLines renders the reasons a share keeps ahead of its long
+// fields, within n bytes: the marks', then the record's in its order.
+// When they do not all fit, the oldest of the record's are left out and
+// named by count.
+func retroKeptLines(t RetroTask, n int) string {
+	entry := func(head, text string) string {
+		if text == "" {
+			text = "(no note)"
+		}
+		return "\n--- " + head + ":\n" + cutBytes(oneLineData(text), RetroReasonBound) + "\n"
+	}
+	var marks, reasons []string
+	size := 0
 	for _, m := range t.Marks {
-		section("Foreman's mark reason", m)
+		marks = append(marks, entry("Foreman's mark reason", m))
+		size += len(marks[len(marks)-1])
 	}
 	for _, r := range t.Reasons {
-		head := "Reason"
+		head, text := "Reason", r.Text
 		switch r.Kind {
 		case RetroReasonRestart:
-			head = "Restart reason"
+			head = "Restart reason (" + oneLineData(r.Class) + ")"
+			text, _, _ = strings.Cut(strings.TrimSpace(text), "\n")
 		case RetroReasonOutOfRounds:
 			head = "Out-of-rounds park reason"
 		case RetroReasonLandFailed:
 			head = "Failed landing reason"
 		}
-		section(head, r.Text)
+		reasons = append(reasons, entry(head, text))
+		size += len(reasons[len(reasons)-1])
 	}
-	return boundShare(b.String())
+	left := func(k int) string {
+		return "\n--- Earlier reasons left out to keep this share within its bound: " + strconv.Itoa(k) + "\n"
+	}
+	out := 0
+	if size > n {
+		size += len(left(len(reasons)))
+		for out < len(reasons) && size > n {
+			size -= len(reasons[out])
+			out++
+		}
+	}
+	s := strings.Join(marks, "")
+	if out > 0 {
+		s += left(out)
+	}
+	return s + strings.Join(reasons[out:], "")
 }
 
 // boundShare cuts a share at RetroShareBound bytes, on a rune boundary,

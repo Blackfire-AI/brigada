@@ -1,0 +1,11 @@
+-- 0110_plan_delivery_request: the delivery request a plan answers
+-- (roles.md §7 delivery.request, §8). delivery_request is the
+-- role_messages row of the role_delivery_request a role sent its
+-- project's foreman, set when the foreman's plan_create names it; NULL
+-- on every plan that answers none, which behaves as before. A plan that
+-- names one waits at the plan gate for the user's yes whatever the
+-- approval rules say, and the requester's inbox gets a
+-- role_delivery_update when the plan awaits approval, is approved, is
+-- rejected and is done. No plan before this migration answered a
+-- request, so there is nothing to backfill.
+ALTER TABLE plans ADD COLUMN delivery_request INTEGER REFERENCES role_messages(id);

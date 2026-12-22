@@ -491,3 +491,48 @@ func TestClientRestartTaskContinueStopped(t *testing.T) {
 		t.Errorf("plain restart body %s (err %v), want no continue_stopped", body, err)
 	}
 }
+
+// TestTaskWait: /v1/tasks/{id}/wait sets and clears the link of a task
+// parked at needs_foreman (§6.1, §12.2), and refuses a task not parked
+// there and a link §6.1 refuses with a 400 naming why.
+func TestTaskWait(t *testing.T) {
+	e := newEnv(t)
+	post := func(task int64, waitsOn int64) (int, string) {
+		code, _, data := e.do(http.MethodPost, fmt.Sprintf("/v1/tasks/%d/wait", task), "foreman1", "",
+			[]byte(fmt.Sprintf(`{"waits_on":%d}`, waitsOn)))
+		return code, string(data)
+	}
+	task := seedParked(t, e, e.plan, "task_needs_help", `{"question":"q"}`)
+	awaited := seedParked(t, e, e.plan, "task_needs_help", `{"question":"q2"}`)
+	if code, data := post(task, task); code != http.StatusBadRequest || !strings.Contains(data, "cannot wait for itself") {
+		t.Errorf("wait for itself: %d %s, want 400 naming why", code, data)
+	}
+	if code, data := post(task, 9999); code != http.StatusBadRequest || !strings.Contains(data, "no such task 9999") {
+		t.Errorf("wait for an unknown task: %d %s, want 400 naming why", code, data)
+	}
+	if code, data := post(task, awaited); code != http.StatusOK || !strings.Contains(data, fmt.Sprintf(`"waits_on":%d`, awaited)) {
+		t.Fatalf("wait: %d %s, want 200 with the link", code, data)
+	}
+	var link sql.NullInt64
+	read := func() {
+		t.Helper()
+		if err := e.st.View(e.ctx, func(tx *sql.Tx) error {
+			return tx.QueryRow("SELECT waits_on FROM tasks WHERE id = ?", task).Scan(&link)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if read(); !link.Valid || link.Int64 != awaited {
+		t.Errorf("stored link = %+v, want %d", link, awaited)
+	}
+	if code, data := post(task, 0); code != http.StatusOK {
+		t.Fatalf("clear: %d %s, want 200", code, data)
+	}
+	if read(); link.Valid {
+		t.Errorf("stored link after the clear = %+v, want none", link)
+	}
+	e.exec("UPDATE tasks SET state = 'running' WHERE id = ?", task)
+	if code, data := post(task, awaited); code != http.StatusBadRequest || !strings.Contains(data, "not parked at needs_foreman") {
+		t.Errorf("wait on a running task: %d %s, want 400 naming the state", code, data)
+	}
+}

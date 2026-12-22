@@ -22,7 +22,7 @@ const (
 // of what the check ran.
 func doneChecked(head, check, record string) Completion {
 	return Completion{
-		Result:      `{"status":"done","summary":"added the thing","branch":"task/1-1","head":"` + head + `"}`,
+		Result:      `{"status":"done","summary":"added the thing","branch":"task/1-1","head":"` + head + `","commit_message":"feat: add the thing"}`,
 		CheckResult: check,
 		CheckRecord: record,
 	}

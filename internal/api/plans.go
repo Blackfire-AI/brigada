@@ -29,7 +29,7 @@ func (s *Server) handlePlanCreate(w http.ResponseWriter, r *http.Request, id ide
 		return
 	}
 	var project int64
-	if id.role == roleForeman {
+	if id.walled() {
 		project = id.project
 		if req.RepoURL != "" {
 			named, ok, err := s.projectOfRepo(r.Context(), req.RepoURL)
@@ -71,9 +71,9 @@ func (s *Server) handlePlanCreate(w http.ResponseWriter, r *http.Request, id ide
 	}
 	tasks := make([]engine.PlanTask, len(req.Tasks))
 	for i, t := range req.Tasks {
-		tasks[i] = engine.PlanTask{Title: t.Title, Name: t.Name, Deps: t.Deps, Base: t.Base, Continue: t.Continue, Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: t.ExtraRepos, Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs, Retro: t.Retro}
+		tasks[i] = engine.PlanTask{Title: t.Title, Name: t.Name, Deps: t.Deps, Base: t.Base, Continue: t.Continue, Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: t.ExtraRepos, Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs, CommitLines: t.CommitLines, Retro: t.Retro}
 	}
-	res, err := s.eng.CreatePlan(r.Context(), project, req.Title, tasks)
+	res, err := s.eng.CreatePlanWith(r.Context(), project, req.Title, tasks, engine.CreatePlanOptions{})
 	if err != nil {
 		// Like the task submit: a plan the engine will not take — no
 		// title, no tasks, a dependency cycle — is the caller's
@@ -88,6 +88,7 @@ func (s *Server) handlePlanCreate(w http.ResponseWriter, r *http.Request, id ide
 		JobID:   res.JobID,
 		State:   res.State,
 		Reasons: res.Reasons,
+		Shape:   res.Shape,
 	}
 	for _, t := range res.Tasks {
 		out.Tasks = append(out.Tasks, planCreatedTask{TaskID: t.TaskID, Name: t.Name, JobID: t.JobID})
@@ -167,6 +168,8 @@ type planTaskBody struct {
 	// finishes and does part of; absent or empty = none.
 	Closes []int64 `json:"closes,omitempty"`
 	Refs   []int64 `json:"refs,omitempty"`
+	// CommitLines are the task's required commit lines (§6.1).
+	CommitLines []string `json:"commit_lines,omitempty"`
 	// Retro marks the task a retro (§14.1): plan_create takes it only as
 	// the one task of a plan answering the open retro offer, and
 	// plan_amend refuses it.
@@ -174,7 +177,8 @@ type planTaskBody struct {
 }
 
 // planCreateResponse names what the call created: the plan, the
-// first ready task with its queued work job to wait on, and every task.
+// first ready task with its queued work job to wait on, every task, and
+// the plan's kept shape.
 type planCreateResponse struct {
 	Answer string            `json:"answer"`
 	PlanID int64             `json:"plan_id"`
@@ -185,6 +189,9 @@ type planCreateResponse struct {
 	// limit holds it (§6.3): the foreman tells the user.
 	State   string   `json:"state,omitempty"`
 	Reasons []string `json:"reasons,omitempty"`
+	// Shape is the plan's kept shape (§6.2 "Plan shape"), the twelve
+	// summary fields, an unknown estimate left out rather than zeroed.
+	Shape engine.PlanShape `json:"shape"`
 }
 
 // handleRetroDecline is the foreman's retro_decline behind the API
@@ -316,15 +323,20 @@ func (s *Server) handlePlanDecision(approve bool) handler {
 			s.writeInternal(w, r, "decide the plan", err)
 			return
 		}
-		out := planDecisionResponse{PlanID: res.PlanID, State: res.State, Settings: res.Settings}
-		for _, t := range res.Tasks {
-			out.Tasks = append(out.Tasks, planCreatedTask{TaskID: t.TaskID, Name: t.Name, JobID: t.JobID})
-		}
-		for _, h := range res.Held {
-			out.Held = append(out.Held, planHeldTask{TaskID: h.TaskID, Name: h.Name, Reason: h.Reason})
-		}
-		writeJSON(w, http.StatusOK, out)
+		writeJSON(w, http.StatusOK, planDecisionBody(res))
 	}
+}
+
+// planDecisionBody is the engine's decision as the API answers it.
+func planDecisionBody(res engine.PlanDecision) planDecisionResponse {
+	out := planDecisionResponse{PlanID: res.PlanID, State: res.State, Settings: res.Settings, Unchanged: res.Unchanged}
+	for _, t := range res.Tasks {
+		out.Tasks = append(out.Tasks, planCreatedTask{TaskID: t.TaskID, Name: t.Name, JobID: t.JobID})
+	}
+	for _, h := range res.Held {
+		out.Held = append(out.Held, planHeldTask{TaskID: h.TaskID, Name: h.Name, Reason: h.Reason})
+	}
+	return out
 }
 
 // planDecisionRequest is the optional approve/reject body (§4.6):
@@ -340,14 +352,17 @@ type planDecisionRequest struct {
 }
 
 // planDecisionResponse names the plan's new state and, for an approval,
-// the first wave's tasks with their queued jobs and the key=value pairs
-// a stop-asking approval changed.
+// the first wave's tasks with their queued jobs, the key=value pairs
+// a stop-asking approval changed and, in Unchanged, one line per
+// released hold whose setting it left alone, saying why. Only the
+// user's approve with and_stop_asking carries Unchanged.
 type planDecisionResponse struct {
-	PlanID   int64             `json:"plan_id"`
-	State    string            `json:"state"`
-	Tasks    []planCreatedTask `json:"tasks,omitempty"`
-	Held     []planHeldTask    `json:"held,omitempty"`
-	Settings []string          `json:"settings_changed,omitempty"`
+	PlanID    int64             `json:"plan_id"`
+	State     string            `json:"state"`
+	Tasks     []planCreatedTask `json:"tasks,omitempty"`
+	Held      []planHeldTask    `json:"held,omitempty"`
+	Settings  []string          `json:"settings_changed,omitempty"`
+	Unchanged []string          `json:"unchanged,omitempty"`
 }
 
 // handlePlanAmend is the foreman's plan_amend behind the API (§12.2):
@@ -372,7 +387,9 @@ func (s *Server) handlePlanAmend(w http.ResponseWriter, r *http.Request, id iden
 	}
 	var project int64
 	err = s.st.View(r.Context(), func(tx *sql.Tx) error {
-		return tx.QueryRow("SELECT project_id FROM plans WHERE id = ?", planID).Scan(&project)
+		var err error
+		project, err = engine.PlanProjectIDTx(tx, planID)
+		return err
 	})
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -389,17 +406,14 @@ func (s *Server) handlePlanAmend(w http.ResponseWriter, r *http.Request, id iden
 	}
 	// Only a user's token can attest that the user approved the skips;
 	// the foreman's own cancellations are never approved. The caller
-	// recorded with each cancel is the role that asked, as a retire's is.
-	caller := "user"
-	if id.role == roleForeman {
-		caller = "foreman"
-	}
-	am := engine.PlanAmendment{SkipApproved: id.role != roleForeman, Caller: caller}
+	// recorded with each cancel is the one that asked, as a retire's is.
+	user := id.role != roleForeman
+	am := engine.PlanAmendment{SkipApproved: user, Caller: id.caller()}
 	for _, c := range req.Cancel {
 		am.Cancel = append(am.Cancel, engine.PlanCancel{Task: c.Task, Reason: c.Reason})
 	}
 	for _, t := range req.Add {
-		am.Add = append(am.Add, engine.PlanTask{Title: t.Title, Name: t.Name, Deps: t.Deps, Base: t.Base, Continue: t.Continue, Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: t.ExtraRepos, Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs, Retro: t.Retro})
+		am.Add = append(am.Add, engine.PlanTask{Title: t.Title, Name: t.Name, Deps: t.Deps, Base: t.Base, Continue: t.Continue, Spec: t.Spec, Check: t.Check, Class: t.Class, Tier: t.Tier, Effort: t.Effort, ReviewTier: t.ReviewTier, ReviewEffort: t.ReviewEffort, Caps: t.Caps, ExtraRepos: t.ExtraRepos, Skills: t.Skills, WaitLanded: t.WaitLanded, ToolGrants: t.ToolGrants, Closes: t.Closes, Refs: t.Refs, CommitLines: t.CommitLines, Retro: t.Retro})
 	}
 	for _, rt := range req.Retarget {
 		am.Retarget = append(am.Retarget, engine.PlanRetarget{Task: rt.Task, Deps: rt.Deps, Base: rt.Base, Continue: rt.Continue})
@@ -408,7 +422,7 @@ func (s *Server) handlePlanAmend(w http.ResponseWriter, r *http.Request, id iden
 		am.Retier = append(am.Retier, engine.PlanRetier{Task: rt.Task, Tier: rt.Tier, Effort: rt.Effort, ReviewTier: rt.ReviewTier, ReviewEffort: rt.ReviewEffort, Caps: rt.Caps, Skills: rt.Skills})
 	}
 	for _, rs := range req.Respec {
-		am.Respec = append(am.Respec, engine.PlanRespec{Task: rs.Task, Spec: rs.Spec, Mode: rs.Mode, Skills: rs.Skills, ToolGrants: rs.ToolGrants, Closes: rs.Closes, Refs: rs.Refs})
+		am.Respec = append(am.Respec, engine.PlanRespec{Task: rs.Task, Spec: rs.Spec, Mode: rs.Mode, Skills: rs.Skills, ToolGrants: rs.ToolGrants, Closes: rs.Closes, Refs: rs.Refs, CommitLines: rs.CommitLines})
 	}
 	for _, n := range req.Note {
 		am.Note = append(am.Note, engine.PlanNote{Task: n.Task, Note: n.Note})
@@ -434,6 +448,8 @@ func (s *Server) handlePlanAmend(w http.ResponseWriter, r *http.Request, id iden
 		Respecced:  res.Respecced,
 		Noted:      res.Noted,
 		Reasons:    res.Reasons,
+		Shape:      res.Shape,
+		Growth:     res.Growth,
 	}
 	for _, t := range res.Added {
 		out.Added = append(out.Added, planCreatedTask{TaskID: t.TaskID, Name: t.Name, JobID: t.JobID})
@@ -511,6 +527,8 @@ type planRespecBody struct {
 	// keeps each list, [] clears it.
 	Closes []int64 `json:"closes"`
 	Refs   []int64 `json:"refs"`
+	// CommitLines are the task's required commit lines (§6.1).
+	CommitLines []string `json:"commit_lines"`
 }
 
 type planRetierBody struct {
@@ -540,7 +558,9 @@ type planRetargetBody struct {
 	Continue string `json:"continue,omitempty"`
 }
 
-// planAmendResponse names what the amendment did.
+// planAmendResponse names what the amendment did, the kept shape it leaves
+// the plan with, and that shape's growth against the plan's approved
+// shape.
 type planAmendResponse struct {
 	PlanID     int64             `json:"plan_id"`
 	State      string            `json:"state"`
@@ -553,6 +573,12 @@ type planAmendResponse struct {
 	Started    []planCreatedTask `json:"started,omitempty"`
 	Held       []planHeldTask    `json:"held,omitempty"`
 	Reasons    []string          `json:"reasons,omitempty"`
+	// Shape is the kept shape the amendment leaves (§6.2 "Plan shape"),
+	// and Growth its compact growth summary (§6.3 "Summaries and
+	// invariants"): baseline, current and exceeded, exceeded an empty list
+	// and never null.
+	Shape  engine.PlanShape     `json:"shape"`
+	Growth engine.GrowthSummary `json:"growth"`
 }
 
 // planHeldTask is one added or respecified task a plan rule held, with the rule's name.
@@ -582,7 +608,9 @@ func (s *Server) handlePlanAccept(w http.ResponseWriter, r *http.Request, id ide
 	}
 	var project int64
 	err = s.st.View(r.Context(), func(tx *sql.Tx) error {
-		return tx.QueryRow("SELECT project_id FROM plans WHERE id = ?", planID).Scan(&project)
+		var err error
+		project, err = engine.PlanProjectIDTx(tx, planID)
+		return err
 	})
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

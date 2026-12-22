@@ -151,44 +151,20 @@ func validateSkills(skills []Skill) ([]Skill, []string, error) {
 	return in, names, nil
 }
 
-// ImportSkills replaces the repo's project's skills with an import of its
-// skills directory (§5.10): every SKILL.md as text, with its name,
-// description, digest and tree digest, read and sent by the client. A
-// skill absent from the import is gone after it. One refused skill —
-// over the 4096 byte bound, not UTF-8, a NUL, a bad name, a name given
-// twice — refuses the import whole, truncates nothing and leaves the
-// previous skills in effect. A re-import changes future resolutions
-// only, never a created task.
-func (e *Engine) ImportSkills(ctx context.Context, repoURL string, skills []Skill) ([]Skill, error) {
-	if repoURL == "" {
-		return nil, fmt.Errorf("%w: repo URL is required (product §5 rule 4: repos are addressed by URL)", ErrInvalidSetting)
-	}
-	if _, cerr := Canonicalize(repoURL); cerr != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidSetting, cerr)
-	}
-	in, names, err := validateSkills(skills)
-	if err != nil {
-		return nil, err
-	}
-	err = e.store.Update(ctx, func(tx *sql.Tx) error {
-		_, _, err := e.importSkillsTx(tx, repoURL, in, names, nil)
-		return err
-	})
-	if err != nil {
-		if errors.Is(err, ErrInvalidSetting) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("import the skills of the project of %s: %w", RedactRepoURL(repoURL), err)
-	}
-	return e.Skills(ctx, repoURL)
-}
-
-// importSkillsTx is ImportSkills' store step inside one transaction, with
-// the skills already validated (validateSkills fills their defaults), so
-// the whole-project import (ImportProject) shares the transaction the
-// skills write rides and rolls back with it. A skill whose stored text a
-// landed retro wrote follows §14.4 (RetroPrecedence, with ancestors the
-// client's answer on the retro's commit): unchanged, it keeps the retro
+// importSkillsTx is the import's skills step inside one transaction,
+// with the skills already validated (validateSkills fills their
+// defaults), so the whole-project import (ImportProject) shares the
+// transaction the skills write rides and rolls back with it. It replaces
+// the repo's project's skills with an import of its skills directory
+// (§5.10): every SKILL.md as text, with its name, description, digest
+// and tree digest, read and sent by the client; a skill absent from the
+// import is gone after it. A refused skill — over the 4096 byte bound,
+// not UTF-8, a NUL, a bad name, a name given twice — refuses the import
+// whole before this step, truncates nothing and leaves the previous
+// skills in effect. A re-import changes future resolutions only, never a
+// created task. A skill whose stored text a landed retro wrote follows
+// §14.4 (RetroPrecedence, with ancestors the client's answer on the
+// retro's commit): unchanged, it keeps the retro
 // text and source and takes the file's tree digest; behind, it keeps the
 // stored row whole and is returned in behind; an edit applies and is
 // returned in applied, naming the retro text it replaces. A skill a
@@ -196,7 +172,7 @@ func (e *Engine) ImportSkills(ctx context.Context, repoURL string, skills []Skil
 // retro when the working copy lacks its commit, and stays as stored;
 // with the commit present its file was deleted or the retro reverted,
 // and it goes as any skill missing from an import does.
-func (e *Engine) importSkillsTx(tx *sql.Tx, repoURL string, in []Skill, names []string, ancestors RetroAncestors) (applied []ConfigChange, behind []RetroBehindItem, err error) {
+func (e *Engine) importSkillsTx(tx *sql.Tx, repoURL, branch string, in []Skill, names []string, ancestors RetroAncestors) (applied []ConfigChange, behind []RetroBehindItem, err error) {
 	now := e.cfg.Now()
 	if _, err := e.sweepTx(tx, now); err != nil {
 		return nil, nil, err
@@ -205,7 +181,7 @@ func (e *Engine) importSkillsTx(tx *sql.Tx, repoURL string, in []Skill, names []
 	err = lookupProjectTx(tx, repoURL, "id", &project)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		project, err = createProjectTx(tx, repoURL, setupDefaultBranch, "", "", now)
+		project, err = createProjectTx(tx, repoURL, branch, "", "", now)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -771,25 +747,37 @@ func taskWorkerGuidanceTx(tx *sql.Tx, taskID int64) ([]prompt.Option, string, er
 		return nil, "", err
 	}
 	// The task's pending note (§6.2) rides every worker prompt composed
-	// for it, the next job's included.
+	// for it, the next job's included, after the notes already given to
+	// its earlier jobs, so a fix round or an automatic restart repeats them.
 	note, err := taskNoteTx(tx, taskID)
 	if err != nil {
 		return nil, "", err
 	}
+	given, err := givenNotesTx(tx, taskID)
+	if err != nil {
+		return nil, "", err
+	}
+	// The lines the task requires in its commit message (§6.1).
+	var rawLines string
+	if err := tx.QueryRow(`SELECT commit_lines FROM tasks WHERE id = ?`, taskID).Scan(&rawLines); err != nil {
+		return nil, "", fmt.Errorf("read the commit_lines of task %d: %w", taskID, err)
+	}
+	lines := prompt.WithCommitLines(parseCommitLines(rawLines))
 	// A retro's prompts carry its evidence and no role text or skill
-	// (§14.2); the note rides them as any worker prompt's.
+	// (§14.2); the notes ride them as any worker prompt's.
 	if retro, baseVersion, ok, err := retroGuidanceTx(tx, taskID); err != nil {
 		return nil, "", err
 	} else if ok {
-		return append(retro, prompt.WithTaskNote(note)), marshalPromptMeta(promptMeta{Template: prompt.RetroWorkerTemplateVersion, BaseVersion: baseVersion}), nil
+		return append(retro, prompt.WithGivenNotes(given), prompt.WithTaskNote(note), lines), marshalPromptMeta(promptMeta{Template: prompt.RetroWorkerTemplateVersion, BaseVersion: baseVersion}), nil
 	}
-	return append(workerGuidance(ti), prompt.WithSkillsDir(dir), prompt.WithTaskNote(note)), marshalPromptMeta(workerPromptMeta(ti)), nil
+	return append(workerGuidance(ti), prompt.WithSkillsDir(dir), prompt.WithGivenNotes(given), prompt.WithTaskNote(note), lines), marshalPromptMeta(workerPromptMeta(ti)), nil
 }
 
 // taskReviewerGuidanceTx reads the snapshot a task recorded as a review
 // prompt takes it, with the meta the job records beside the prompt: the
-// reviewer's own text beside the convention the author followed, and
-// the reviewer's skills.
+// reviewer's own text beside the convention the author followed, the
+// reviewer's skills, and the notes the work under review was given (§6.2),
+// so the reviewer judges corrected work against the corrected spec.
 func taskReviewerGuidanceTx(tx *sql.Tx, taskID int64) ([]prompt.Option, string, error) {
 	ti, err := taskSnapshotTx(tx, taskID)
 	if err != nil {
@@ -810,7 +798,14 @@ func taskReviewerGuidanceTx(tx *sql.Tx, taskID int64) ([]prompt.Option, string, 
 		}
 		return append(retro, outside), marshalPromptMeta(promptMeta{Template: prompt.RetroReviewTemplateVersion, BaseVersion: baseVersion}), nil
 	}
-	return append(reviewerGuidance(ti), prompt.WithSkillsDir(dir)), marshalPromptMeta(reviewerPromptMeta(ti)), nil
+	// The given notes (§6.2) ride the review so the reviewer reads the
+	// corrections the work was given; a still-pending note does not, the
+	// work under review having been done without it.
+	given, err := givenNotesTx(tx, taskID)
+	if err != nil {
+		return nil, "", err
+	}
+	return append(reviewerGuidance(ti), prompt.WithSkillsDir(dir), prompt.WithGivenNotes(given)), marshalPromptMeta(reviewerPromptMeta(ti)), nil
 }
 
 // reresolveTaskInstructionsTx re-resolves what a task that has not

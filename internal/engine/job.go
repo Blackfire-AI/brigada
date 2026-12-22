@@ -36,6 +36,7 @@ type jobRow struct {
 	Result         string
 	FirstLeased    string
 	LastLeased     string
+	HardCapParts   string // what the current lease's hard cap is made of, as stored (§5.6, jobHardCap); '' = the kind's cap
 	QueuedAt       string
 	CapHeldAt      string // when a lease poll last found the job held by a full cap layer (§8.1)
 	CapHeldLayer   string // the layer that held it; the job_cap_held event moves with a change
@@ -46,7 +47,7 @@ type jobRow struct {
 	Model          string // a foreman turn's model; '' = none recorded (see foremanPairTx)
 	Labels         string
 	Restart        bool
-	Retry          bool // an engine retry that spends no budget: a fix round's retry after a transient CLI failure (§3), or a setup retry (§5.7), a restart the restart cap does not count
+	Retry          bool // an engine retry that spends no budget: a fix round's retry after a transient CLI failure (§3), or a setup or extra heavy retry, a restart the restart cap does not count (§5.7, §8)
 	ReleasedBy     int64
 	ReleasedUntil  string
 	ReleaseNote    string
@@ -69,9 +70,13 @@ type jobRow struct {
 	// the landing of a job that carries the mark spends it. False on
 	// every other job.
 	DropWaitingRef bool
-	// SeedBranch is the branch a restart's fresh work job starts its
-	// worktree from instead of the task's base (§5.6): the pushed branch
-	// of the run a stop-running restart stopped. '' for every other job.
+	// DropWaitingCommit is the forgotten commit named by the stale-ref
+	// mark. Empty for an unconditional mark.
+	DropWaitingCommit string
+	// SeedBranch is the branch a restart's fresh work job or an answer's
+	// fix job starts its worktree from instead of the task's base (§5.6,
+	// §5.4): the stopped run's pushed branch or the asking run's salvage.
+	// '' for every other job.
 	SeedBranch string
 	// Round is the rounds budget the job spent (§7, §6.1): fix_rounds,
 	// review_rounds, conflict_rounds, restart, or '' for none.
@@ -84,11 +89,18 @@ type jobRow struct {
 	// conflict round's worktree, recorded from the job's result when it
 	// completes; '' until then and for every other job.
 	MergedHead string
+	// IsAnswer marks the fix job that carries the foreman's answer to the
+	// worker's question (§3): its worker runs even when a conflict merge
+	// is clean, so the answer reaches it. False on every other job.
+	IsAnswer bool
+	// AnswerMergeAborted says the asking run's salvage aborted an
+	// unfinished merge; the answer's base note names the lost resolutions.
+	AnswerMergeAborted bool
 }
 
 // jobColumns reads a job whole; COALESCE turns NULL into the zero value
 // so every scan is into plain fields.
-const jobColumns = `id, project_id, COALESCE(task_id, 0), kind, key, mode, prompt, status,
+const jobColumns = `id, COALESCE(project_id, 0), COALESCE(task_id, 0), kind, key, mode, prompt, status,
 	COALESCE(agent_id, 0), exclude_family, exclude_agents, COALESCE(require_agent, 0),
 	COALESCE(lease_id, ''), COALESCE(lease_owner, 0), COALESCE(lease_expires_at, ''), COALESCE(lease_epoch, 0),
 	COALESCE(fence_token, 0), followup, attempts, COALESCE(branch, ''), COALESCE(result, ''),
@@ -97,8 +109,8 @@ const jobColumns = `id, project_id, COALESCE(task_id, 0), kind, key, mode, promp
 	COALESCE(leased_seconds, 0), harness, model, effort, labels, restart, retry,
 	COALESCE(released_by, 0), COALESCE(released_until, ''), COALESCE(release_note, ''),
 	COALESCE(released_lease, ''), COALESCE(done_lease, ''), COALESCE(not_before, ''), COALESCE(prompt_meta, ''),
-	skip_land_ready, drop_waiting_ref, COALESCE(seed_branch, ''),
-	round, COALESCE(conflict_ref, ''), COALESCE(merged_head, '')`
+	skip_land_ready, drop_waiting_ref, drop_waiting_commit, COALESCE(seed_branch, ''),
+	round, COALESCE(conflict_ref, ''), COALESCE(merged_head, ''), COALESCE(hard_cap_parts, ''), is_answer, answer_merge_aborted`
 
 // scanJob scans one job from a *sql.Row or *sql.Rows.
 func scanJob(row interface{ Scan(dest ...any) error }) (*jobRow, error) {
@@ -112,8 +124,8 @@ func scanJob(row interface{ Scan(dest ...any) error }) (*jobRow, error) {
 		&j.CapHeldAt, &j.CapHeldLayer, &j.CapHeldKey,
 		&j.LeasedSeconds, &j.Harness, &j.Model, &j.Effort, &j.Labels, &j.Restart, &j.Retry,
 		&j.ReleasedBy, &j.ReleasedUntil, &j.ReleaseNote, &j.ReleasedLease,
-		&j.DoneLease, &j.NotBefore, &j.PromptMeta, &j.SkipLandReady, &j.DropWaitingRef, &j.SeedBranch,
-		&j.Round, &j.ConflictRef, &j.MergedHead)
+		&j.DoneLease, &j.NotBefore, &j.PromptMeta, &j.SkipLandReady, &j.DropWaitingRef, &j.DropWaitingCommit, &j.SeedBranch,
+		&j.Round, &j.ConflictRef, &j.MergedHead, &j.HardCapParts, &j.IsAnswer, &j.AnswerMergeAborted)
 	if err != nil {
 		return nil, err
 	}
@@ -178,19 +190,49 @@ func labelsCover(offered, required []string) bool {
 	return true
 }
 
-// affinityFreeTx reports whether a session-mode job for key is visible
-// to owner: a live session pinned to another runner hides it (§8, §12.1).
-func affinityFreeTx(tx *sql.Tx, key string, owner int64) (bool, error) {
-	var runner int64
+// sessionTieTx decides the tie that binds a session-mode job's key to a
+// runner (§8, §12.1): the runner the next lease must hand the job to, or
+// no tie. What ties it rides beside the runner id — the harness session
+// id this turn would resume — for the park reason to name.
+//
+// A key's sessions row ties only while it is active and names a runner.
+// A foreman's turn is tied only when the row holds a session id the turn
+// would resume: with none there is nothing to resume, and any runner
+// offering the harness/model pair may take the turn — a foreman switch or
+// rotation clears the stored id, and the tie ends there. A task job (work,
+// fix, review) keeps the row's tie whole: its session belongs to its key
+// whoever resumes it.
+func sessionTieTx(tx *sql.Tx, j *jobRow) (runner int64, tie string, ok bool, err error) {
+	var sid string
 	var state string
-	err := tx.QueryRow("SELECT COALESCE(runner_id, 0), state FROM sessions WHERE key = ?", key).Scan(&runner, &state)
+	err = tx.QueryRow("SELECT COALESCE(runner_id, 0), state, COALESCE(harness_session_id, '') FROM sessions WHERE key = ?", j.Key).
+		Scan(&runner, &state, &sid)
 	if errors.Is(err, sql.ErrNoRows) {
-		return true, nil
+		return 0, "", false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("read session %s: %w", key, err)
+		return 0, "", false, fmt.Errorf("read session %s: %w", j.Key, err)
 	}
-	return state != "active" || runner == 0 || runner == owner, nil
+	if state != "active" || runner == 0 {
+		return 0, "", false, nil
+	}
+	if j.Kind != KindForeman {
+		return runner, "", true, nil
+	}
+	if sid != "" {
+		return runner, "its session " + sid, true, nil
+	}
+	return 0, "", false, nil
+}
+
+// affinityFreeTx reports whether a session-mode job is visible to owner:
+// a live session tied to another runner hides it (§8, §12.1).
+func affinityFreeTx(tx *sql.Tx, j *jobRow, owner int64) (bool, error) {
+	runner, _, tied, err := sessionTieTx(tx, j)
+	if err != nil {
+		return false, err
+	}
+	return !tied || runner == owner, nil
 }
 
 // usesKeySession reports whether a job runs in the session its key holds
@@ -241,8 +283,13 @@ func errorJSON(msg string) string {
 // time. The lease id stays: it is what tells a late holder their own
 // sweep, not another runner, ended the job. A failure ends the turn, so
 // whatever wrote it — a hard cap, the queue TTL, lost runners — revokes
-// the job's lease-scoped foreman token in the same transaction.
-func failJobTx(tx *sql.Tx, id int64, msg string, accrue int64, now time.Time) error {
+// the job's lease-scoped foreman token in the same transaction. ended is
+// when a lease in force ended, the cap's moment for a capped job; a job
+// that was only queued has none to end (jobLeaseEndedTx).
+func failJobTx(tx *sql.Tx, id int64, msg string, accrue int64, ended, now time.Time) error {
+	if err := jobLeaseEndedTx(tx, id, ended); err != nil {
+		return err
+	}
 	_, err := tx.Exec(`UPDATE jobs SET status = 'failed', result = ?, lease_expires_at = NULL,
 		last_leased = NULL, queued_at = NULL, leased_seconds = leased_seconds + ?, updated_at = ?
 		WHERE id = ?`, errorJSON(msg), accrue, fmtTime(now), id)

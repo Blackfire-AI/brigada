@@ -254,6 +254,27 @@ func TestStartOnDemand(t *testing.T) {
 	}
 }
 
+// TestStartOnDemandWaitsForASlowEngine: the on-demand start's default
+// wait outlasts an engine that answers only after several seconds, the
+// way one does on a slow or loaded host: no Wait is passed, so the
+// product default is what waits.
+func TestStartOnDemandWaitsForASlowEngine(t *testing.T) {
+	bin := testsupport.BuildBrigada(t)
+	state := testsupport.ShortStateDir(t)
+	killEngineOnCleanup(t, state)
+	slow := filepath.Join(t.TempDir(), "slow-brigada")
+	if err := testsupport.WriteExecutable(slow, []byte("#!/bin/sh\nsleep 6\nexec '"+bin+"' \"$@\"\n")); err != nil {
+		t.Fatal(err)
+	}
+	paths := lifecycle.PathsOf(state)
+	if err := lifecycle.EnsureEngine(context.Background(), lifecycle.StartOptions{Socket: paths.Socket, StateDir: state, Binary: slow}); err != nil {
+		t.Fatalf("an engine answering after 6s did not count as started: %v", err)
+	}
+	if !lifecycle.EngineRunning(context.Background(), paths.Socket) {
+		t.Fatal("no engine answers after the start")
+	}
+}
+
 func TestNoStartRefusesWithoutAnEngine(t *testing.T) {
 	bin := testsupport.BuildBrigada(t)
 	state := testsupport.ShortStateDir(t)

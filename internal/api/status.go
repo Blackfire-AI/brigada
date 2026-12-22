@@ -27,7 +27,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, id identit
 	if err != nil {
 		return
 	}
-	if id.role == roleForeman {
+	if id.walled() {
 		if project != 0 && !id.mayTouchProject(project) {
 			writeError(w, http.StatusForbidden, codeForbidden, "foreman token is scoped to its project")
 			return
@@ -54,17 +54,16 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, id identit
 		writeJSON(w, http.StatusOK, st)
 		return
 	}
-	withText := r.URL.Query().Get("instructions") != ""
-	all := r.URL.Query().Get("all") != ""
-	var st engine.StatusInfo
-	switch {
-	case all:
-		st, err = s.eng.StatusAll(r.Context(), project, withText)
-	case withText:
-		st, err = s.eng.StatusWithInstructions(r.Context(), project)
-	default:
-		st, err = s.eng.Status(r.Context(), project)
+	// `agents` adds the broken agents' entries to a project's needs-you
+	// queue (§10), so `brigada top --project` reads them in its one status
+	// call; an unscoped view lists them anyway. A walled caller's view
+	// stays its project's.
+	opts := engine.StatusOptions{
+		Instructions: r.URL.Query().Get("instructions") != "",
+		All:          r.URL.Query().Get("all") != "",
+		Agents:       r.URL.Query().Get("agents") != "" && !id.walled(),
 	}
+	st, err := s.eng.StatusWith(r.Context(), project, opts)
 	if err != nil {
 		s.writeInternal(w, r, "read status", err)
 		return

@@ -1,0 +1,8 @@
+{
+  "harness": "opencode",
+  "model": "opencode-go/glm-5.3",
+  "job_id": 1,
+  "plan_id": 1,
+  "task_id": 1,
+  "state_sha256": "23f98ce0e6c2ad742016aa8077aa70763dbe95b5559cc238b8bcd731de39beb2"
+}

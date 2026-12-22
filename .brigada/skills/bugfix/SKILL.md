@@ -15,6 +15,7 @@ description: Correcting behavior that fails for a particular case.
 4. Run new test around fix: must fail before fix, pass
    after it. Run package's other tests too.
 5. Update docs when fix changes documented behavior.
-   Leave CHANGELOG.md to changelog task foreman plans.
+   Add a CHANGELOG.md entry only when the task's spec
+   asks for one.
 
 If tools can run relevant tests, commands or checks, run them; else verify by inspection and say so in summary.

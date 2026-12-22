@@ -263,6 +263,23 @@ func (e *testEnv) doJSON(method, path, token, body string, out any) {
 type runnerProc struct {
 	cancel context.CancelFunc
 	done   chan error
+	// exited closes when Run has returned. done holds one value for
+	// whoever receives it first, so the cleanup cannot wait on it.
+	exited chan struct{}
+}
+
+// awaitExit cancels the runner and waits until Run has returned, its
+// jobs with it. startRunner registers it as a cleanup: a test that ends
+// without stop would otherwise remove its directories while a job still
+// works in them.
+func (p *runnerProc) awaitExit(t *testing.T) {
+	t.Helper()
+	p.cancel()
+	select {
+	case <-p.exited:
+	case <-time.After(waitBudget):
+		t.Errorf("the runner loop was still running %s after its test ended and cancelled it", waitBudget)
+	}
 }
 
 func (p *runnerProc) stop(t *testing.T) {
@@ -277,14 +294,20 @@ func (p *runnerProc) stop(t *testing.T) {
 
 // startRunner runs Run against the env with the fake adapter driving
 // script, at the given heartbeat cadence. Each adjust func, if any, is
-// applied to the Config before the loop starts.
+// applied to the Config before the loop starts. The loop is stopped and
+// waited for when the test ends, if the test has not stopped it itself.
 func (e *testEnv) startRunner(script string, heartbeatEvery time.Duration, adjust ...func(*Config)) *runnerProc {
 	e.t.Helper()
 	ad := &fake.Adapter{Script: script}
 	testName := e.t.Name()
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &runnerProc{cancel: cancel, done: make(chan error, 1)}
+	p := &runnerProc{cancel: cancel, done: make(chan error, 1), exited: make(chan struct{})}
+	// Cleanups run last in, first out: this one runs before those that
+	// close the API server and the store and remove the temp dirs, all
+	// registered before the runner started.
+	e.t.Cleanup(func() { p.awaitExit(e.t) })
 	go func() {
+		defer close(p.exited)
 		cfg := Config{
 			Socket:         e.socket,
 			Token:          e.secrets["r1"],
@@ -308,10 +331,40 @@ func (e *testEnv) startRunner(script string, heartbeatEvery time.Duration, adjus
 	return p
 }
 
+// TestStartRunnerCleanupWaitsForRun: a test that ends without stop
+// leaves no runner behind it — by the time its cleanups are done, Run
+// has returned.
+func TestStartRunnerCleanupWaitsForRun(t *testing.T) {
+	t.Parallel()
+	var p *runnerProc
+	t.Run("ends without stop", func(t *testing.T) {
+		e := newTestEnv(t, engine.Config{})
+		p = e.startRunner("", 100*time.Millisecond)
+		e.waitUntil("the runner to take its state directory", func() bool {
+			_, err := os.Stat(filepath.Join(e.stateDir, "runner.lock"))
+			return err == nil
+		})
+	})
+	if p == nil {
+		t.Fatal("no runner was started")
+	}
+	select {
+	case <-p.exited:
+	default:
+		t.Error("the subtest ended while its runner still ran")
+	}
+}
+
+// waitBudget is how long waitJob and waitUntil give their condition. It
+// is generous: parallel tests share the machine, and one job's clone,
+// setup, worker and check can take most of a minute under -race on a
+// loaded host.
+const waitBudget = 60 * time.Second
+
 // waitJob polls the job until cond holds, failing with the last state.
 func (e *testEnv) waitJob(job int64, cond func(*engine.JobInfo) bool) *engine.JobInfo {
 	e.t.Helper()
-	deadline := time.Now().Add(30 * time.Second) // generous: parallel tests share the machine
+	deadline := time.Now().Add(waitBudget)
 	for {
 		jobInfo, err := e.eng.Job(e.ctx, job)
 		if err != nil {
@@ -328,18 +381,44 @@ func (e *testEnv) waitJob(job int64, cond func(*engine.JobInfo) bool) *engine.Jo
 	}
 }
 
-// waitUntil polls cond until it holds or the deadline passes. The
-// ceiling is generous — seconds of spawn under a loaded machine are not
-// the condition failing — and what it waits on stays the check.
+// waitUntil polls cond until it holds or waitBudget passes. Seconds of
+// spawn under a loaded machine are not the condition failing, and what
+// it waits on stays the check.
 func (e *testEnv) waitUntil(what string, cond func() bool) {
 	e.t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
+	deadline := time.Now().Add(waitBudget)
 	for !cond() {
 		if time.Now().After(deadline) {
 			e.t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+}
+
+// waitParked waits for the task to park after its setup retries. Each
+// retry is held on a growing engine-clock delay (§3, issue #46), so clk,
+// the engine's clock, is stepped to the queued retry's not_before and no
+// further: a clock that ran on while a retry was still waiting for its
+// lease or running would expire its queue TTL or lease on a slow host.
+func (e *testEnv) waitParked(clk *manualClock, task int64) {
+	e.t.Helper()
+	e.waitUntil("the task to park after its retries", func() bool {
+		if e.strOf("SELECT state FROM tasks WHERE id = ?", task) == "needs_foreman" {
+			return true
+		}
+		held := e.strOf("SELECT MAX(not_before) FROM jobs WHERE task_id = ? AND status = 'queued'", task)
+		if held == "" {
+			return false // no retry is waiting: one is running
+		}
+		until, err := time.Parse(engine.TimeLayout, held)
+		if err != nil {
+			e.t.Fatalf("not_before %q: %v", held, err)
+		}
+		if d := until.Sub(clk.Now()); d > 0 {
+			clk.Advance(d)
+		}
+		return false
+	})
 }
 
 // int64Of reads one integer column from the store.
@@ -461,11 +540,18 @@ func (e *testEnv) assertNoWorktrees() {
 	})
 }
 
+// writeExecutable writes data to path with the executable bit: the
+// fork-lock dance that keeps an exec off a still-open write descriptor
+// lives in testsupport.WriteExecutable.
+func writeExecutable(path string, data []byte) error {
+	return testsupport.WriteExecutable(path, data)
+}
+
 // writeWorkerScript writes one scripted fake CLI.
 func writeWorkerScript(t *testing.T, body string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "worker.sh")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+	if err := writeExecutable(path, []byte("#!/bin/sh\n"+body)); err != nil {
 		t.Fatalf("write worker script: %v", err)
 	}
 	return path
@@ -525,7 +611,7 @@ git add -A
 git commit -qm 'fake work: add work.txt'
 echo '{"type":"tool_end","name":"Edit"}'
 br=$(git rev-parse --abbrev-ref HEAD)
-printf '{"type":"result","text":"added work.txt: {\\"status\\":\\"done\\",\\"summary\\":\\"added work.txt\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
+printf '{"type":"result","text":"added work.txt: {\\"status\\":\\"done\\",\\"summary\\":\\"added work.txt\\",\\"commit_message\\":\\"feat: work\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
 `
 
 const pushingWorker = `
@@ -541,7 +627,7 @@ else
 fi
 echo '{"type":"tool_end","name":"Edit"}'
 br=$(git rev-parse --abbrev-ref HEAD)
-printf '{"type":"result","text":"done and pushed: {\\"status\\":\\"done\\",\\"summary\\":\\"pushed work.txt\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
+printf '{"type":"result","text":"done and pushed: {\\"status\\":\\"done\\",\\"summary\\":\\"pushed work.txt\\",\\"commit_message\\":\\"feat: work\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
 `
 
 // editOnlyWorker has no shell of its own, as a worker that may only
@@ -648,6 +734,15 @@ func (a envAdapter) Command(job adapter.Job, workdir, resume string) (*exec.Cmd,
 	}
 	cmd.Env = append(cmd.Env, testVarsOf(a.test)...)
 	return cmd, nil
+}
+
+// ExplainFailure passes the optional adapter.FailureExplainer through
+// the wrapper.
+func (a envAdapter) ExplainFailure(run adapter.FailedRun, ev adapter.Event) (adapter.Event, error) {
+	if x, ok := a.Adapter.(adapter.FailureExplainer); ok {
+		return x.ExplainFailure(run, ev)
+	}
+	return ev, nil
 }
 
 // sub replaces $TEST_MARKERS_DIR in a command the runner will run as a
@@ -871,8 +966,9 @@ func TestRunnerSalvagesFailedWork(t *testing.T) {
 		{name: "failed with edits", worker: "echo edited > work.txt\n" + fakeResultScript(`{"status":"failed","summary":"unfinished"}`), status: statusFailed, existing: true, wantSaved: true},
 		{name: "no result on existing branch without changes", worker: noResultWorker, status: statusFailed, reason: reasonNoResult, existing: true},
 		{name: "no result already pushed", worker: "echo edited > work.txt\ngit add -A\ngit commit -qm work\ngit push -q __REMOTE__ HEAD:refs/heads/__BRANCH__\n" + noResultWorker, status: statusFailed, reason: reasonNoResult, pushed: true},
-		{name: "needs help with edits", worker: "echo edited > work.txt\n" + fakeResultScript(`{"status":"needs_help","summary":"waiting","question":"what next?"}`), status: statusNeedsHelp, existing: true},
+		{name: "needs help with edits", worker: "echo committed > committed.txt\ngit add committed.txt\ngit commit -qm work\necho edited > work.txt\n" + fakeResultScript(`{"status":"needs_help","summary":"waiting","question":"what next?"}`), status: statusNeedsHelp, existing: true, wantSaved: true},
 		{name: "salvage push rejected", worker: "echo edited > work.txt\n" + noResultWorker, status: statusFailed, reason: reasonNoResult, existing: true, rejectPush: true},
+		{name: "needs help salvage rejected", worker: "echo edited > work.txt\n" + fakeResultScript(`{"status":"needs_help","summary":"waiting","question":"what next?"}`), status: statusNeedsHelp, existing: true, rejectPush: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			remote := newRemote(t)
@@ -887,7 +983,7 @@ func TestRunnerSalvagesFailedWork(t *testing.T) {
 			}
 			if tt.rejectPush {
 				hook := filepath.Join(strings.TrimPrefix(remote, "file://"), "hooks", "pre-receive")
-				if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+				if err := writeExecutable(hook, []byte("#!/bin/sh\nexit 1\n")); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -905,6 +1001,19 @@ func TestRunnerSalvagesFailedWork(t *testing.T) {
 				t.Errorf("the failed run ran a check: %s", done.CheckResult)
 			}
 			salvage := fmt.Sprintf("%s-salvage-%d", branch, job)
+			if tt.status == statusNeedsHelp {
+				if tt.wantSaved && (res.SalvageBranch != salvage || res.SalvageGuardRefused || res.SalvageFailed) {
+					t.Errorf("question salvage outcome = %+v, want a clean save on %s", res, salvage)
+				}
+				if tt.rejectPush {
+					if !res.SalvageFailed || res.SalvageBranch != "" || !strings.Contains(res.Summary, "the edits were not saved") {
+						t.Errorf("rejected question salvage = %+v, want a structured failure saying the edits were not saved", res)
+					}
+					if got := e.int64Of("SELECT COUNT(*) FROM events WHERE kind = 'task_needs_help' AND task_id = ?", task); got != 1 {
+						t.Errorf("the question reached the foreman %d times, want once", got)
+					}
+				}
+			}
 			if got := remoteBranchCommit(t, remote, salvage); (got != "") != tt.wantSaved {
 				t.Fatalf("salvage branch commit = %q, want saved=%v", got, tt.wantSaved)
 			}
@@ -917,8 +1026,17 @@ func TestRunnerSalvagesFailedWork(t *testing.T) {
 				if data, err := os.ReadFile(filepath.Join(clone, "work.txt")); err != nil || string(data) != "edited\n" {
 					t.Errorf("salvage lost the worker's edit: %q (%v)", data, err)
 				}
+				if tt.status == statusNeedsHelp {
+					if data, err := os.ReadFile(filepath.Join(clone, "committed.txt")); err != nil || string(data) != "committed\n" {
+						t.Errorf("salvage lost the worker's own commit: %q (%v)", data, err)
+					}
+					if got := git(t, clone, "log", "--format=%s", "-2"); !strings.Contains(got, "work\n") {
+						t.Errorf("salvage history = %q, want the worker's own commit", got)
+					}
+				}
 			} else if tt.rejectPush {
-				if !strings.Contains(res.Summary, "edits could not be saved on branch "+salvage) || !strings.Contains(res.Summary, "trust me") {
+				if !strings.Contains(res.Summary, "edits could not be saved on branch "+salvage) ||
+					(tt.reason == reasonNoResult && !strings.Contains(res.Summary, "trust me")) {
 					t.Errorf("summary does not retain the failure and rejected salvage: %q", res.Summary)
 				}
 			} else if strings.Contains(res.Summary, "edits saved") {
@@ -1001,16 +1119,19 @@ func TestRunnerHeartbeatCancelledKillsWorker(t *testing.T) {
 
 func TestRunnerLeaseLostMidRun(t *testing.T) {
 	remote := newRemote(t)
-	// A lease shorter than the runner's heartbeat cadence: the lease
+	// A lease much shorter than the runner's heartbeat cadence: the lease
 	// lapses between beats, a second runner takes the job, and our
-	// runner's next heartbeat answers lost (§12.3).
+	// runner's next heartbeat answers lost (§12.3). r2 can win only
+	// between a lapse and the next beat, which re-extends or revives the
+	// lease, so the beat is ten times the lease: on a slow, loaded host a
+	// short gap there is missed by r2's poll again and again.
 	e := newTestEnv(t, engine.Config{LeaseTTL: 300 * time.Millisecond})
 	e.seedProject(remote)
 	task := e.seedTask("", "true")
 	job := e.submitWork(task, prompt.ComposeWorkerPrompt("Take your time.", "", ""))
 	markers := markerDir(t)
 
-	p := e.startRunner(writeWorkerScript(t, slowWorker), 600*time.Millisecond)
+	p := e.startRunner(writeWorkerScript(t, slowWorker), 3*time.Second)
 	defer p.stop(t)
 
 	e.waitUntil("the worker to start", func() bool {
@@ -1018,12 +1139,13 @@ func TestRunnerLeaseLostMidRun(t *testing.T) {
 		return err == nil
 	})
 
-	// The second runner long-polls until the lapse hands it the job.
+	// The second runner long-polls until the lapse hands it the job: the
+	// poll answers as soon as it does, so its wait is the engine's cap.
 	r2 := api.NewClient(e.socket, e.secrets["r2"])
 	if err := r2.Register(e.ctx, nil, 0); err != nil {
 		t.Fatalf("register r2: %v", err)
 	}
-	grant, err := r2.Lease(e.ctx, 5*time.Second, nil, nil)
+	grant, err := r2.Lease(e.ctx, 30*time.Second, nil, nil)
 	if err != nil || grant == nil {
 		t.Fatalf("r2 never took over the job: grant=%v err=%v", grant, err)
 	}
@@ -1361,7 +1483,7 @@ case "$prompt" in
 	git add -A
 	git commit -qm 'retro: point workers at the docs index'
 	br=$(git rev-parse --abbrev-ref HEAD)
-	printf '{"type":"result","text":"changed: {\\"status\\":\\"done\\",\\"summary\\":\\"pointed workers at the docs index\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
+	printf '{"type":"result","text":"changed: {\\"status\\":\\"done\\",\\"summary\\":\\"pointed workers at the docs index\\",\\"commit_message\\":\\"feat: work\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
 	;;
 *)
 	` + fakeResultScript(`{"status":"needs_help","question":"where is the docs index kept?"}`) + `
@@ -1707,7 +1829,7 @@ git add -A
 git commit -qm 'fake work'
 echo '{"type":"tool_end","name":"Edit"}'
 br=$(git rev-parse --abbrev-ref HEAD)
-printf '{"type":"result","text":"done: {\\"status\\":\\"done\\",\\"summary\\":\\"edited\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
+printf '{"type":"result","text":"done: {\\"status\\":\\"done\\",\\"summary\\":\\"edited\\",\\"commit_message\\":\\"feat: work\\",\\"branch\\":\\"%s\\"}"}\n' "$br"
 `
 	p := e.startRunner(writeWorkerScript(t, worker), 100*time.Millisecond,
 		func(c *Config) { c.GitEnv = []string{"BRIGADA_TEST_GITCRED=hush-hush"} })

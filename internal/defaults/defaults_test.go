@@ -115,7 +115,7 @@ func TestArchiveHoldsEveryVersionWhole(t *testing.T) {
 			want = append(want, r+".md")
 		}
 		for _, s := range Skills {
-			if since, ok := skillSince[s]; ok && ver < since {
+			if since, ok := skillSince[s]; ok && compareVersions(ver, since) < 0 {
 				continue
 			}
 			want = append(want, "skills/"+s+"/SKILL.md")

@@ -151,9 +151,11 @@ func TestPlanReviewApproveActivatesAndQueues(t *testing.T) {
 
 	// A rule the plan trips holds it for the user after the verdict.
 	e2 := newPlanReviewEnv(t)
+	// An answer task trips the class hold.
+	e2.setSettings(`{"approval_classes": ["implement", "review"]}`)
 	e2.offerForeman(e2.runner1)
 	e2.offerReviewer()
-	held := e2.createPlan([]PlanTask{{Spec: "deploy it", Class: "deploy"}})
+	held := e2.createPlan([]PlanTask{{Spec: "deploy it", Class: "answer"}})
 	g2 := e2.lease(e2.runner2, nil, nil)
 	e2.reviewVerdict(g2, verdictApprove, theFindings)
 	if got := e2.str("SELECT state FROM plans WHERE id = ?", held.PlanID); got != planAwaitingApproval {
@@ -284,6 +286,8 @@ func TestPlanReviewCancelAnswerProceeds(t *testing.T) {
 // on. Cancel, re-point and retier never trigger a review.
 func TestPlanReviewAmendmentHoldsAddedTasks(t *testing.T) {
 	e := newPlanReviewEnv(t)
+	// An answer task trips the class hold.
+	e.setSettings(`{"approval_classes": ["implement", "review"]}`)
 	e.offerForeman(e.runner1)
 	e.offerReviewer()
 	// A single review-class task skips the creation review (§6.2),
@@ -295,7 +299,7 @@ func TestPlanReviewAmendmentHoldsAddedTasks(t *testing.T) {
 	am, err := e.eng.AmendPlan(e.ctx, e.project, res.PlanID, PlanAmendment{
 		Add: []PlanTask{
 			{Name: "plain", Spec: "add the feature"},
-			{Name: "gated", Spec: "touch infra/deploy.sh", Class: "deploy"},
+			{Name: "gated", Spec: "touch infra/deploy.sh", Class: "answer"},
 		},
 	})
 	if err != nil {
@@ -331,7 +335,7 @@ func TestPlanReviewAmendmentHoldsAddedTasks(t *testing.T) {
 	if got := e.str("SELECT state FROM plans WHERE id = ?", res.PlanID); got != "active" {
 		t.Fatalf("plan state after approve = %q, want active", got)
 	}
-	// The plain addition started; the deploy-class one holds alone.
+	// The plain addition started; the answer-class one holds alone.
 	if got := e.str("SELECT state FROM tasks WHERE name = 'plain' AND plan_id = ?", res.PlanID); got != taskReady {
 		t.Errorf("plain addition = %s, want ready and queued", got)
 	}
@@ -341,7 +345,7 @@ func TestPlanReviewAmendmentHoldsAddedTasks(t *testing.T) {
 	if got := e.str("SELECT state FROM tasks WHERE name = 'gated' AND plan_id = ?", res.PlanID); got != taskNeedsForeman {
 		t.Errorf("gated addition = %s, want needs_foreman at the plan gate", got)
 	}
-	if got := e.int("SELECT COUNT(*) FROM events WHERE kind = ? AND payload LIKE '%class deploy%'", evTaskPlanHeld); got != 1 {
+	if got := e.int("SELECT COUNT(*) FROM events WHERE kind = ? AND payload LIKE '%class answer%'", evTaskPlanHeld); got != 1 {
 		t.Errorf("task_plan_held events = %d, want the gated addition's", got)
 	}
 
@@ -496,7 +500,7 @@ func TestComposePlanReviewInput(t *testing.T) {
 		ID: 7, Title: "other plan",
 		Tasks: []otherPlanTaskView{{ID: 3, Name: "running one", State: "running", Branch: "brigada/task-3"}},
 	}}
-	got := composePlanReviewInput(1, plan, others, "", "")
+	got := composePlanReviewInput(1, plan, nil, others, nil, "", "")
 	for _, want := range []string{
 		"round 1 of 2",
 		`plan 12 "ship it", 2 tasks`,
@@ -515,12 +519,12 @@ func TestComposePlanReviewInput(t *testing.T) {
 	if strings.Contains(got, "previous round") {
 		t.Errorf("round 1 names a previous round:\n%s", got)
 	}
-	again := composePlanReviewInput(2, plan, nil, verdictChanges, theFindings)
+	again := composePlanReviewInput(2, plan, nil, nil, nil, verdictChanges, theFindings)
 	if !strings.Contains(again, "round 2 of 2") || !strings.Contains(again, "The previous round's verdict was changes.") ||
 		!strings.Contains(again, theFindings) || !strings.Contains(again, "no other active plans") {
 		t.Errorf("round 2 input lacks the round, verdict, findings or empty-others note:\n%s", again)
 	}
-	if composePlanReviewInput(1, plan, others, "", "") != got {
+	if composePlanReviewInput(1, plan, nil, others, nil, "", "") != got {
 		t.Error("the input is not a pure function of its views")
 	}
 }
@@ -528,7 +532,9 @@ func TestComposePlanReviewInput(t *testing.T) {
 // TestPlanShapeOf (§6.2): the structural preflight's arithmetic — the task
 // count, the critical path (the longest dependency chain), the expected
 // worker, fix and review invocations from the round caps and the restart
-// allowance, and the planned verification runs (the review-class tasks).
+// allowance, and the planned verification runs: the design's six rows,
+// one task alone in a view — review-class, or wait_landed set, whatever
+// the class, counts once.
 func TestPlanShapeOf(t *testing.T) {
 	view := planReviewPlanView{
 		RoundCaps: RoundCaps{Fix: 2, Review: 2, Restart: 3},
@@ -555,38 +561,149 @@ func TestPlanShapeOf(t *testing.T) {
 		t.Errorf("invocations = worker %d, fix %d, review %d; want 18, 42, 36", got.worker, got.fix, got.review)
 	}
 	if got.verify != 1 {
-		t.Errorf("verification runs = %d, want 1 (task 3 is review-class)", got.verify)
+		t.Errorf("verification runs = %d, want 1 (task 3 is review-class; no task sets the barrier)", got.verify)
+	}
+
+	// The design's table: verification_runs counts a task once if and
+	// only if its class is review or its wait_landed barrier is set,
+	// whatever its class, so a review task with the barrier is one run.
+	for _, row := range []struct {
+		class      string
+		waitLanded bool
+		want       int
+	}{
+		{class: classImplement, waitLanded: false, want: 0},
+		{class: classImplement, waitLanded: true, want: 1},
+		{class: classReview, waitLanded: false, want: 1},
+		{class: classReview, waitLanded: true, want: 1},
+		{class: classAnswer, waitLanded: false, want: 0},
+		{class: classAnswer, waitLanded: true, want: 1},
+	} {
+		one := planReviewPlanView{Tasks: []planReviewTaskView{{ID: 1, Class: row.class, WaitLanded: row.waitLanded}}}
+		if got := planShapeOf(one).verify; got != row.want {
+			t.Errorf("class %s, wait_landed %v: verification runs = %d, want %d", row.class, row.waitLanded, got, row.want)
+		}
+	}
+	// A barrier task in each class: one run per task, and an empty class
+	// reads implement, its barrier counting too.
+	barriers := planReviewPlanView{Tasks: []planReviewTaskView{
+		{ID: 1, Class: classImplement, WaitLanded: true},
+		{ID: 2, Class: classReview, WaitLanded: true},
+		{ID: 3, Class: classAnswer, WaitLanded: true},
+		{ID: 4, Class: "", WaitLanded: true},
+	}}
+	if got := planShapeOf(barriers).verify; got != 4 {
+		t.Errorf("a barrier in every class: verification runs = %d, want 4, each task once", got)
 	}
 }
 
 // TestComposePlanReviewInputShapeSection (§6.2): the input carries the
-// plan's deterministic shape — the task count, the critical path, the
-// expected invocations with the formula, and the planned verification
-// runs — beside the project's approval controls.
+// plan's kept shape as a Plan shape: block — the twelve fields in the
+// spelling of the status shape: line (PlanShapeLine), so the two surfaces
+// cannot drift: every estimate range set, each as low..high; a range the
+// estimator cannot compute reading insufficient_history in its place; the
+// estimate ranges the block did not show before. The invocations' formula
+// and the project's approval controls stay beside the block.
 func TestComposePlanReviewInputShapeSection(t *testing.T) {
 	plan := planReviewPlanView{
 		ID: 12, Title: "ship it",
-		RoundCaps: RoundCaps{Fix: 2, Review: 2, Restart: 3},
-		MaxTasks:  3,
-		Budget:    "2000000",
+		MaxTasks: 3,
+		Budget:   "2000000",
+		Shape: PlanShape{
+			Tasks: 3, CriticalPath: 3, ExpectedWork: 12, ExpectedFix: 24, ExpectedReview: 24, VerificationRuns: 1,
+			EstTokensLow: int64Ptr(1000), EstTokensHigh: int64Ptr(2000),
+			EstUSDLow: float64Ptr(1.5), EstUSDHigh: float64Ptr(2.25),
+			EstWallSecondsLow: float64Ptr(600), EstWallSecondsHigh: float64Ptr(1200),
+		},
 		Tasks: []planReviewTaskView{
 			{ID: 1, Name: "base", Class: ""},
 			{ID: 2, Name: "top", Class: "deploy", DepIDs: []int64{1}},
 			{ID: 3, Name: "check", Class: "review", DepIDs: []int64{2}},
 		},
 	}
-	got := composePlanReviewInput(1, plan, nil, "", "")
+	got := composePlanReviewInput(1, plan, nil, nil, nil, "", "")
+	// The same twelve fields, in the same order and spelling as the
+	// status line, under the block's own label.
+	fields := strings.TrimPrefix(PlanShapeLine(plan.Shape), "shape: ")
+	if want := "Plan shape: " + fields + "\n"; !strings.Contains(got, want) {
+		t.Errorf("input lacks the Plan shape: block %q:\n%s", want, got)
+	}
 	for _, want := range []string{
-		"Plan shape: 3 tasks; critical path 3 tasks (the longest dependency chain); expected invocations 60; planned verification runs 1 (review-class tasks).",
-		"Expected invocations are the sum over the tasks of (1 worker + fix_rounds fixes + review_rounds reviews), times the restart allowance (restart + 1).",
-		"Approval controls: approval_max_tasks 3, approval_budget 2000000.",
+		"Plan shape: tasks 3; critical_path 3; expected_work 12; expected_fix 24; expected_review 24; verification_runs 1; est_tokens 1000..2000; est_usd 1.5..2.25; est_wall_seconds 600..1200\n",
+		"critical_path is the longest dependency chain; verification_runs counts tasks of the review class and tasks whose wait_landed barrier is set, each once; an est_* range is a heuristic historical estimate, never a guarantee or a budget cap, or insufficient_history where too few finished tasks exist to estimate it.\n",
+		"Expected invocations are the sum over the tasks of (1 worker + fix_rounds fixes + review_rounds reviews), times the restart allowance (restart + 1).\n",
+		"Approval controls: approval_max_tasks 3, approval_budget 2000000.\n",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("input lacks %q:\n%s", want, got)
 		}
 	}
+	// The block, then its reading, the formula and the controls, in that
+	// order and each once.
+	block := "Plan shape: " + fields + "\n" +
+		"critical_path is the longest dependency chain; verification_runs counts tasks of the review class and tasks whose wait_landed barrier is set, each once; an est_* range is a heuristic historical estimate, never a guarantee or a budget cap, or insufficient_history where too few finished tasks exist to estimate it.\n" +
+		"Expected invocations are the sum over the tasks of (1 worker + fix_rounds fixes + review_rounds reviews), times the restart allowance (restart + 1).\n" +
+		"Approval controls: approval_max_tasks 3, approval_budget 2000000.\n"
+	if strings.Count(got, block) != 1 || strings.Count(got, "Plan shape:") != 1 {
+		t.Errorf("the shape block stands whole %d times and its label %d times, want once each:\n%s", strings.Count(got, block), strings.Count(got, "Plan shape:"), got)
+	}
+	// The kept shape comes from the rows, not from the view's task list:
+	// a task list the block's counts disagree with changes nothing.
+	plan.Tasks = append(plan.Tasks, planReviewTaskView{ID: 4, Name: "gone", State: taskCancelled})
+	if again := composePlanReviewInput(1, plan, nil, nil, nil, "", ""); !strings.Contains(again, block) {
+		t.Errorf("a task of the view moved the kept shape:\n%s", again)
+	}
+	// An unknown range reads insufficient_history where the status line
+	// prints it; the counts stand as they are.
+	plan.Shape = PlanShape{Tasks: 3, CriticalPath: 3, ExpectedWork: 12, ExpectedFix: 24, ExpectedReview: 24, VerificationRuns: 2}
+	if unknown := composePlanReviewInput(1, plan, nil, nil, nil, "", ""); !strings.Contains(unknown,
+		"Plan shape: tasks 3; critical_path 3; expected_work 12; expected_fix 24; expected_review 24; verification_runs 2; est_tokens insufficient_history; est_usd insufficient_history; est_wall_seconds insufficient_history\n") {
+		t.Errorf("input lacks the block with insufficient_history in an unknown range's place:\n%s", unknown)
+	}
 	if got := approvalControlsText(0, ""); got != "approval_max_tasks off, approval_budget none" {
 		t.Errorf("controls off = %q, want the off and none words", got)
+	}
+}
+
+// TestComposePlanReviewInputGrowth (§6.3 "Summaries and invariants"): a
+// round that reviews an amendment carries the same compact growth fields
+// as the plan_amend result — baseline, current and exceeded, as JSON —
+// beside the shape, before the approval controls; a plan with no baseline
+// reads null with exceeded an empty list, never null; and a creation's
+// round carries no growth at all.
+func TestComposePlanReviewInputGrowth(t *testing.T) {
+	plan := planReviewPlanView{ID: 12, Title: "ship it", Shape: PlanShape{Tasks: 8}}
+	growth := GrowthSummary{
+		Baseline: &approvedShape{Tasks: 5, VerificationRuns: 1, EstTokensHigh: int64Ptr(1000)},
+		Current:  approvedShape{Tasks: 8, VerificationRuns: 1, EstTokensHigh: int64Ptr(1500)},
+		Exceeded: []string{"tasks"},
+	}
+	got := composePlanReviewInput(1, plan, []int64{6, 7, 8}, nil, &growth, "", "")
+	const lead = "Amendment growth, the plan's approved shape (baseline) against its kept shape after the amendment (current) and the dimensions over amendment_growth_max_pct's allowance (exceeded): "
+	want := lead + `{"baseline":{"tasks":5,"verification_runs":1,"est_tokens_high":1000},"current":{"tasks":8,"verification_runs":1,"est_tokens_high":1500},"exceeded":["tasks"]}` + "\n"
+	if !strings.Contains(got, want) {
+		t.Errorf("an amendment's round lacks the growth line %q:\n%s", want, got)
+	}
+	// The line stands between the invocations' formula and the approval
+	// controls, once.
+	if !strings.Contains(got, "times the restart allowance (restart + 1).\n"+want+"Approval controls: ") || strings.Count(got, "Amendment growth") != 1 {
+		t.Errorf("the growth line does not stand once, before the approval controls:\n%s", got)
+	}
+
+	// No baseline: null, current still filled, exceeded an empty list.
+	none := GrowthSummary{Current: approvedShape{Tasks: 3}, Exceeded: []string{}}
+	if got := composePlanReviewInput(1, plan, []int64{2, 3}, nil, &none, "", ""); !strings.Contains(got,
+		lead+`{"baseline":null,"current":{"tasks":3,"verification_runs":0},"exceeded":[]}`+"\n") {
+		t.Errorf("a round without a baseline lacks the null baseline and the empty list:\n%s", got)
+	}
+
+	// A creation's round carries no growth fields.
+	creation := composePlanReviewInput(1, plan, nil, nil, nil, "", "")
+	if strings.Contains(creation, "Amendment growth") || strings.Contains(creation, "baseline") {
+		t.Errorf("a creation's round carries growth fields:\n%s", creation)
+	}
+	if !strings.Contains(creation, "Expected invocations are the sum over the tasks of (1 worker + fix_rounds fixes + review_rounds reviews), times the restart allowance (restart + 1).\nApproval controls: approval_max_tasks off, approval_budget none.\n") {
+		t.Errorf("a creation's round lost the formula or the controls:\n%s", creation)
 	}
 }
 
@@ -674,16 +791,19 @@ func TestPlanReviewInputMarksDoneAndRetiredTasks(t *testing.T) {
 // TestPlanReviewAmendedCreationRunsWholePlanRules: a creation review the
 // foreman answers by adding a task reviews the whole plan again in round
 // 2, and its approve runs the whole-plan rules (§6.3), so an added
-// deploy task holds the plan for the user instead of only itself.
+// answer task, outside approval_classes, holds the plan for the user
+// instead of only itself.
 func TestPlanReviewAmendedCreationRunsWholePlanRules(t *testing.T) {
 	e := newPlanReviewEnv(t)
+	// An answer task trips the class hold.
+	e.setSettings(`{"approval_classes": ["implement", "review"]}`)
 	e.offerForeman(e.runner1)
 	e.offerReviewer()
 	res := e.createPlan([]PlanTask{{Name: "a", Spec: "do a"}, {Name: "b", Spec: "do b"}})
 	e.reviewVerdict(e.lease(e.runner2, nil, nil), verdictChanges, theFindings)
 
 	if _, err := e.eng.AmendPlan(e.ctx, e.project, res.PlanID, PlanAmendment{
-		Add: []PlanTask{{Name: "c", Spec: "deploy it", Class: "deploy"}},
+		Add: []PlanTask{{Name: "c", Spec: "deploy it", Class: "answer"}},
 	}); err != nil {
 		t.Fatalf("amend the reviewing plan: %v", err)
 	}
@@ -877,10 +997,12 @@ func TestPlanReviewAmendDuringLiveRoundChangesDefers(t *testing.T) {
 // with the started work.
 func TestPlanReviewNoReviewerAmendment(t *testing.T) {
 	e := newPlanReviewEnv(t)
+	// An answer task trips the class hold.
+	e.setSettings(`{"approval_classes": ["implement", "review"]}`)
 	e.offerForeman(e.runner1) // no agent of another family
 	res := e.createPlan([]PlanTask{{Name: "a", Spec: "do a"}})
 	am, err := e.eng.AmendPlan(e.ctx, e.project, res.PlanID, PlanAmendment{
-		Add: []PlanTask{{Name: "c", Spec: "deploy it", Class: "deploy"}, {Name: "d", Spec: "do d"}},
+		Add: []PlanTask{{Name: "c", Spec: "deploy it", Class: "answer"}, {Name: "d", Spec: "do d"}},
 	})
 	if err != nil {
 		t.Fatalf("amend: %v", err)
@@ -889,7 +1011,7 @@ func TestPlanReviewNoReviewerAmendment(t *testing.T) {
 		t.Errorf("amend result state = %q, want active", am.State)
 	}
 	if got := e.str("SELECT state FROM plans WHERE id = ?", res.PlanID); got != "active" {
-		t.Fatalf("plan state = %q, want active (only the deploy task holds)", got)
+		t.Fatalf("plan state = %q, want active (only the answer task holds)", got)
 	}
 	if got := e.str("SELECT state FROM tasks WHERE plan_id = ? AND name = 'c'", res.PlanID); got != taskNeedsForeman {
 		t.Errorf("task c = %s, want held at %s", got, taskNeedsForeman)
@@ -960,13 +1082,15 @@ func TestPlanReviewLazyApproveIsNoVerdict(t *testing.T) {
 // answer's, so each still gets its per-task rules at the verdict.
 func TestPlanReviewAmendmentRoundTwoKeepsTheBatch(t *testing.T) {
 	e := newPlanReviewEnv(t)
+	// An answer task trips the class hold.
+	e.setSettings(`{"approval_classes": ["implement", "review"]}`)
 	e.offerForeman(e.runner1)
 	e.offerReviewer()
 	res := e.createPlan([]PlanTask{{Name: "a", Spec: "do a"}})
 	e.reviewVerdict(e.lease(e.runner2, nil, nil), verdictApprove, theFindings)
 
 	if _, err := e.eng.AmendPlan(e.ctx, e.project, res.PlanID, PlanAmendment{
-		Add: []PlanTask{{Name: "c", Spec: "deploy c", Class: "deploy"}, {Name: "d", Spec: "deploy d", Class: "deploy"}},
+		Add: []PlanTask{{Name: "c", Spec: "deploy c", Class: "answer"}, {Name: "d", Spec: "deploy d", Class: "answer"}},
 	}); err != nil {
 		t.Fatalf("amend: %v", err)
 	}
@@ -979,7 +1103,7 @@ func TestPlanReviewAmendmentRoundTwoKeepsTheBatch(t *testing.T) {
 	e.reviewVerdict(e.lease(e.runner2, nil, nil), verdictApprove, theFindings)
 	for _, name := range []string{"c", "d"} {
 		if got := e.str("SELECT state FROM tasks WHERE plan_id = ? AND name = ?", res.PlanID, name); got != taskNeedsForeman {
-			t.Errorf("task %s = %s, want held at %s by the deploy class", name, got, taskNeedsForeman)
+			t.Errorf("task %s = %s, want held at %s by the answer class", name, got, taskNeedsForeman)
 		}
 	}
 }

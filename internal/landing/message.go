@@ -49,6 +49,10 @@ type Task struct {
 	// trailers, in order (§7.1).
 	Closes []int
 	Refs   []int
+	// CommitLines are the lines the task requires (§6.1). Each that
+	// stands as a whole line of the worker's body is kept whole through
+	// the body's cut (§7.1); one the body lacks is never added.
+	CommitLines []string
 }
 
 // Message builds the squash commit message (§7.1): subject, indented
@@ -58,6 +62,10 @@ type Task struct {
 // the spec and summary parts, so no line of it can read as a trailer —
 // and the message otherwise keeps this shape. The second result names a
 // known family whose address brigada lacks; empty when none.
+//
+// The spec and worker summary parts are built only for a task with no
+// usable commit_message, which no landing reaches: the engine parks such
+// a task and `brigada land` refuses it (§7.1).
 func Message(t Task) (string, string) {
 	subject := Subject(t.Title, t.ID)
 	workerSubject, workerBody := splitCommitMessage(t.CommitMessage)
@@ -94,15 +102,21 @@ func Message(t Task) (string, string) {
 	}
 	spec := sanitize(firstParagraph(t.Spec))
 	summary := sanitize(t.Summary)
+	// The required lines the worker's body carries whole are never cut:
+	// they stay through the summary bound and the 4096 shrink, and even
+	// when the rest of the body goes (§7.1).
+	keptLines := commitLinesIn(workerBody, t.CommitLines)
 	// build writes the message with each body part cut to bodyMax; a
 	// bodyMax of zero leaves the summary (or the worker's body) out, and
-	// one below zero the spec too.
+	// one below zero the spec too. The required lines stay either way.
 	build := func(bodyMax int) string {
 		var b strings.Builder
 		if workerSubject != "" {
 			b.WriteString(workerSubject + "\n")
 			if workerBody != "" && bodyMax > 0 {
-				b.WriteString("\n" + indent(truncate(workerBody, bodyMax)) + "\n")
+				b.WriteString("\n" + indent(truncateKeeping(workerBody, bodyMax, t.CommitLines)) + "\n")
+			} else if len(keptLines) > 0 {
+				b.WriteString("\n" + indent(strings.Join(keptLines, "\n")) + "\n")
 			}
 		} else {
 			b.WriteString(subject + "\n")
@@ -136,11 +150,40 @@ func Message(t Task) (string, string) {
 	return msg, noAddr
 }
 
+// HasSubject reports whether a commit_message (§5.4) is usable: its
+// first line says something.
+func HasSubject(msg string) bool {
+	subject, _ := splitCommitMessage(msg)
+	return subject != ""
+}
+
+// MissingLines returns the required lines (§6.1) that are no whole line
+// of msg's body as Message writes it: after the subject, sanitized, the
+// whole body searched, so a line the worker wrote whole anywhere in the
+// body is present, even past the summary cut Message keeps it through.
+// Space around a line is not compared. None when every line is there.
+func MissingLines(msg string, required []string) []string {
+	if len(required) == 0 {
+		return nil
+	}
+	_, body := splitCommitMessage(msg)
+	have := map[string]bool{}
+	for _, l := range strings.Split(body, "\n") {
+		have[strings.TrimSpace(l)] = true
+	}
+	var missing []string
+	for _, l := range required {
+		if !have[strings.TrimSpace(sanitize(l))] {
+			missing = append(missing, l)
+		}
+	}
+	return missing
+}
+
 // splitCommitMessage splits the worker's commit message (§5.4) into its
 // subject and body: the first line, kept whole, and the
 // rest, sanitized like the summary. A message that is blank, or whose
-// first line says nothing, counts as absent: the caller then builds
-// today's format.
+// first line says nothing, counts as absent.
 func splitCommitMessage(msg string) (subject, body string) {
 	msg = strings.ReplaceAll(msg, "\r\n", "\n")
 	if i := strings.Index(msg, "\n"); i >= 0 {
@@ -225,6 +268,82 @@ func truncate(s string, max int) string {
 		cut--
 	}
 	return s[:cut] + TruncatedMark
+}
+
+// commitLinesIn returns the whole lines of body that the task requires,
+// in body order, compared trimmed as MissingLines compares them.
+func commitLinesIn(body string, required []string) []string {
+	if len(required) == 0 {
+		return nil
+	}
+	want := map[string]bool{}
+	for _, l := range required {
+		want[strings.TrimSpace(sanitize(l))] = true
+	}
+	var out []string
+	for _, l := range strings.Split(body, "\n") {
+		if want[strings.TrimSpace(l)] {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// truncateKeeping cuts s to at most max bytes like truncate, but every
+// whole line of s the task requires is kept whole at its place, in body
+// order; the cut applies to the rest. With no required line present it
+// is truncate itself.
+func truncateKeeping(s string, max int, keep []string) string {
+	if len(s) <= max {
+		return s
+	}
+	want := map[string]bool{}
+	for _, l := range keep {
+		want[strings.TrimSpace(sanitize(l))] = true
+	}
+	lines := strings.Split(s, "\n")
+	keptBytes := 0
+	for _, l := range lines {
+		if want[strings.TrimSpace(l)] {
+			keptBytes += len(l) + 1
+		}
+	}
+	if keptBytes == 0 {
+		return truncate(s, max)
+	}
+	budget := max - keptBytes - len(TruncatedMark)
+	if budget < 0 {
+		budget = 0
+	}
+	var out []string
+	cut := false
+	for _, l := range lines {
+		if want[strings.TrimSpace(l)] {
+			out = append(out, l)
+			continue
+		}
+		if cut {
+			continue
+		}
+		if len(l)+1 <= budget {
+			out = append(out, l)
+			budget -= len(l) + 1
+			continue
+		}
+		n := budget - 1
+		if n < 0 {
+			n = 0
+		}
+		if n > len(l) {
+			n = len(l)
+		}
+		for n > 0 && n < len(l) && !utf8.RuneStart(l[n]) {
+			n--
+		}
+		out = append(out, l[:n]+TruncatedMark)
+		cut = true
+	}
+	return strings.Join(out, "\n")
 }
 
 // IssueNumbers converts a task's issue numbers (§6.1), as the API

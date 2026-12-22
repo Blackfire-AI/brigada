@@ -368,7 +368,7 @@ func TestLandBatchLostPushResponseIsReconciled(t *testing.T) {
 	// remote holds the stack, the runner hears an error that names no
 	// rejection.
 	hook := "#!/bin/sh\nwhile read lref lsha rref rsha; do git push --quiet --no-verify origin \"$lsha:$rref\" || exit 2; done\nexit 1\n"
-	if err := os.WriteFile(filepath.Join(dir, ".git", "hooks", "pre-push"), []byte(hook), 0o755); err != nil {
+	if err := writeExecutable(filepath.Join(dir, ".git", "hooks", "pre-push"), []byte(hook)); err != nil {
 		t.Fatal(err)
 	}
 

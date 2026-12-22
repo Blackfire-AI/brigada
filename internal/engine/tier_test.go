@@ -368,7 +368,7 @@ func TestHeavyReviewWaitsForItsCoolingReviewer(t *testing.T) {
 	e := newEnv(t)
 	codex := e.addAgent(e.runner1, "codex", "gpt-5-pro", "codex")
 	e.addAgent(e.runner1, "opencode", "glm-5", "opencode")
-	e.coolUntil(codex, 3*24*time.Hour)
+	e.coolUntil(codex, 3*time.Hour)
 	job := e.tierReview("heavy")
 	if g := e.leaseAny(e.runner1); g != nil {
 		t.Fatalf("leased %+v below the heavy floor, want the cooling wait", g)
@@ -429,13 +429,13 @@ func TestEveryTierCoolingHoldsForTheEarliestReset(t *testing.T) {
 	}
 }
 
-// A pinned fix round never moves to another tier: it waits for its agent,
-// however long.
+// A pinned fix round never moves to another tier: it waits for its agent
+// while the reset lies within the cooling-wait bound.
 func TestPinnedFixWaitsForCooling(t *testing.T) {
 	e := newEnv(t)
 	haiku := e.addAgent(e.runner1, "claude", "haiku", "light")
 	e.addAgent(e.runner1, "claude", "sonnet", "standard")
-	e.coolUntil(haiku, 3*24*time.Hour)
+	e.coolUntil(haiku, 3*time.Hour)
 	job := e.pinnedFix(haiku)
 	if g := e.leaseAny(e.runner1); g != nil {
 		t.Fatalf("leased %+v while the pinned agent cools", g)

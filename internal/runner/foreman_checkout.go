@@ -88,6 +88,13 @@ func PrepareForemanCheckout(ctx context.Context, scratch, repoURL, landTarget, d
 	}
 	remoteRef := "refs/remotes/origin/" + branch
 	if _, err := git("-C", dir, "fetch", "--no-tags", "--prune", "origin", "+refs/heads/"+branch+":"+remoteRef); err != nil {
+		if branch == defaultBranch {
+			if merr := missingDefaultBranch(ctx, repoURL, defaultBranch, func(ctx context.Context, args ...string) ([]byte, error) {
+				return w.git(ctx, append([]string{"-C", dir}, args...)...)
+			}); merr != nil {
+				return foreman.Checkout{}, &infraError{merr}
+			}
+		}
 		return foreman.Checkout{}, &infraError{fmt.Errorf("fetch %s branch %s: %w", redactURL(repoURL), branch, err)}
 	}
 	if _, err := git("-C", dir, "checkout", "--force", "-B", branch, remoteRef, "--"); err != nil {

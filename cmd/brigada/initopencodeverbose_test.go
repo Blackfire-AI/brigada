@@ -73,7 +73,7 @@ func fakeOpenCodeVerbose(t *testing.T, modelsHelp, verbose string) string {
 		" models) printf 'fixture/gpt-5\\nfixture/glm-5.3\\n' ;;\n" +
 		" 'providers list') printf '● Provider one oauth\\n' ;;\n" +
 		" *) exit 89 ;;\nesac\n"
-	if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script), 0755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	return calls
@@ -194,7 +194,7 @@ func fakeOpenCodeVerbose2(t *testing.T, verbose string) {
 		" 'models --verbose') " + verbose + " ;;\n" +
 		" 'providers list') printf '● Provider one oauth\\n● Provider two api\\n' ;;\n" +
 		" *) exit 89 ;;\nesac\n"
-	if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script), 0755); err != nil {
+	if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 }

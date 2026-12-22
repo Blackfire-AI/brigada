@@ -43,10 +43,26 @@ type identity struct {
 }
 
 // mayTouchProject reports whether the identity may touch things that
-// belong to project. Every role but the foreman is unscoped; a foreman
-// token is walled into its own project (§12.1).
+// belong to project. A foreman token is walled into its own project
+// (§12.1); every other identity is unscoped.
 func (id identity) mayTouchProject(project int64) bool {
-	return id.role != roleForeman || id.project == project
+	return !id.walled() || id.project == project
+}
+
+// walled reports whether the identity is scoped to one project: a
+// foreman.
+func (id identity) walled() bool {
+	return id.role == roleForeman
+}
+
+// caller names who asked, as a plan amendment's cancels and a restart
+// record it (§9): the foreman for a foreman token, the user for any
+// other.
+func (id identity) caller() string {
+	if id.role == roleForeman {
+		return "foreman"
+	}
+	return "user"
 }
 
 // loadTokenFile reads the token file: one `name role[:project] secret`
@@ -176,7 +192,7 @@ func bearerSecret(r *http.Request) (string, bool) {
 // lease-scoped token minted with a foreman turn's lease, then the
 // hold-scoped token of an attach hold (§4.2 item 1). Either identity is
 // a foreman like any other, so mayTouchProject walls it into that
-// project unchanged; the engine checks the token's expiry, so one past
+// project unchanged. The engine checks the token's expiry, so one past
 // its lease or hold is refused here even before the sweep has collected
 // the row. A store failure fails closed like an unknown secret — logged,
 // but never with the secret in it.
@@ -195,9 +211,16 @@ func (s *Server) authenticateLeaseToken(r *http.Request, secret string) (identit
 		return identity{}, false
 	}
 	if ok {
+		s.markHoldUsed(r, hold)
 		return identity{name: fmt.Sprintf("hold:%d", hold), role: roleForeman, project: project}, true
 	}
 	return identity{}, false
+}
+
+// markHoldUsed marks the hold whose own token made r, telling whoami
+// apart: the bridge calls that by itself at its start, before any model ran.
+func (s *Server) markHoldUsed(r *http.Request, hold int64) {
+	s.eng.MarkHoldUsed(hold, r.Method == http.MethodGet && r.URL.Path == "/v1/whoami")
 }
 
 // handler is an endpoint that knows who is calling.
@@ -205,7 +228,7 @@ type handler func(w http.ResponseWriter, r *http.Request, id identity)
 
 // authed wraps a handler behind bearer authentication and a role check:
 // a missing or unknown token is 401, a known token in the wrong role is
-// 403. Empty roles admits any authenticated caller.
+// 403.
 func (s *Server) authed(roles []string, h handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, ok := s.authenticate(r)
@@ -238,6 +261,7 @@ func (s *Server) withRunner(h func(w http.ResponseWriter, r *http.Request, runne
 				"unknown runner "+id.name+"; register first")
 			return
 		}
+		s.eng.SetRunnerVersion(runnerID, r.Header.Get(VersionHeader))
 		h(w, r, runnerID)
 	}
 }

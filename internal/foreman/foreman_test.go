@@ -230,11 +230,11 @@ func TestEventsAnswerFramesEverySection(t *testing.T) {
 	if !strings.HasPrefix(both, eventsAnswerIntro) || strings.Index(both, "\n<event>\n") < len(eventsAnswerIntro)-1 {
 		t.Errorf("events answer does not open with the events' framing:\n%s", both)
 	}
-	if strings.Index(both, userMessagesIntro) > strings.Index(both, "<user-message>") {
+	if strings.Index(both, UserMessagesIntro) > strings.Index(both, "<user-message>") {
 		t.Errorf("the message section precedes its framing:\n%s", both)
 	}
 	only := EventsAnswer(nil, []UserMessage{{Text: "hi"}})
-	if strings.Contains(only, eventsAnswerIntro) || !strings.Contains(only, userMessagesIntro) {
+	if strings.Contains(only, eventsAnswerIntro) || !strings.Contains(only, UserMessagesIntro) {
 		t.Errorf("a message-only answer =\n%s", only)
 	}
 	if EventsAnswer(nil, nil) != "" {

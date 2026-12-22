@@ -17,6 +17,7 @@ import (
 
 	"github.com/Blackfire-AI/brigada/internal/adapter"
 	"github.com/Blackfire-AI/brigada/internal/api"
+	"github.com/Blackfire-AI/brigada/internal/engine"
 	"github.com/Blackfire-AI/brigada/internal/runnerstate"
 )
 
@@ -352,6 +353,12 @@ func runAgentsList(ctx context.Context, args []string, stdout, stderr io.Writer)
 	writeAgentsCache(rt, offer.cache(time.Now()))
 	registered := registeredAgents(lines)
 	printAgentsReport(stdout, offer, registered, diffAgents(offer, registered), rt.file.Caps.TierOf)
+	if bad, good := badClassLines(lines); len(bad) > 0 {
+		fmt.Fprintf(stdout, "\nSaved lines with an unknown class (%d):\n", len(bad))
+		for _, e := range bad {
+			fmt.Fprintf(stdout, "  %s\n", badClassFlag(e, good))
+		}
+	}
 	return 0
 }
 
@@ -499,6 +506,9 @@ func runAgentsAdd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return fail(stderr, err)
 	}
+	if err := checkBadClassLines(lines); err != nil {
+		return fail(stderr, err)
+	}
 	if len(lines) == 0 {
 		return fail(stderr, fmt.Errorf("no saved agents; run brigada init in a repository first"))
 	}
@@ -519,6 +529,10 @@ func runAgentsAdd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	line := spec.String()
 	var parsed agentSpecs
 	if err := parsed.Set(line); err != nil {
+		var unknown *unknownClassError
+		if errors.As(err, &unknown) {
+			return usagef(stderr, "--classes: %s", engine.ClassRefusal(unknown.class))
+		}
 		return usagef(stderr, "%v", err)
 	}
 	if _, adverts, err := resolveRunnerAgents(rt, parsed.specs, ""); err != nil {
@@ -592,34 +606,53 @@ func runAgentsRemove(ctx context.Context, args []string, stdout, stderr io.Write
 		return fail(stderr, fmt.Errorf("no saved agents; run brigada init in a repository first"))
 	}
 	// The pair matches every line that registers it, each read the way the
-	// runner reads the file at startup; a comment or a line of a newer
-	// format stays in the file and registers nothing here. left holds the
-	// agents the removal would leave, so the runner is never left with
-	// nothing to serve, and is the roster a foreman on the pair can be
-	// switched to.
+	// runner reads the file at startup, a bad-class line included; a comment
+	// or a line of a newer format stays in the file and registers nothing
+	// here. left holds the agents the removal would leave, so removing a
+	// good agent never leaves the runner nothing to serve, and is the roster
+	// a foreman on the pair can be switched to.
 	pair := harness + "/" + model
 	var matching []string
 	var saved []string
 	var left []agentSpec
+	var badLeft []*unknownClassError
+	removesBad := false
 	for _, line := range lines {
 		var one agentSpecs
-		if one.Set(line) != nil {
+		err := one.Set(line)
+		var unknown *unknownClassError
+		var have string
+		switch {
+		case errors.As(err, &unknown):
+			have = unknown.pair()
+		case err != nil:
 			continue
+		default:
+			have = agentPair(one.specs[0])
 		}
-		have := agentPair(one.specs[0])
 		saved = append(saved, have)
 		if have == pair {
+			removesBad = removesBad || unknown != nil
 			if !slices.Contains(matching, line) {
 				matching = append(matching, line)
 			}
 			continue
 		}
-		left = append(left, one.specs[0])
+		if unknown != nil {
+			badLeft = append(badLeft, unknown)
+		} else {
+			left = append(left, one.specs[0])
+		}
 	}
 	if len(matching) == 0 {
 		return fail(stderr, fmt.Errorf("agent %s is not registered; %s", pair, notRegisteredHint(pair, saved)))
 	}
-	if len(left) == 0 {
+	// A bad-class line is always removable: it is the way out of a file the
+	// runner will not start with.
+	if len(left) == 0 && !removesBad {
+		if len(badLeft) > 0 {
+			return fail(stderr, fmt.Errorf("removing %s would leave no agent for the runner to serve; first remove the line with an unknown class with brigada agents remove %s, or set agents again with brigada init --overwrite-config", pair, badLeft[0].pair()))
+		}
 		return fail(stderr, fmt.Errorf("removing %s would leave no agent for the runner to serve; add another agent first with brigada agents add <harness>/<model>", pair))
 	}
 	// Every line is out of the file before anything says so; a failure
@@ -641,7 +674,8 @@ func runAgentsRemove(ctx context.Context, args []string, stdout, stderr io.Write
 		}
 		fmt.Fprintf(stdout, "removed from %s: %s\n", path, line)
 	}
-	printRemovedForemen(ctx, rt, stdout, stderr, pair, harness, left)
+	// agents add refuses beside a bad-class line and on an empty file.
+	printRemovedForemen(ctx, rt, stdout, stderr, pair, harness, left, len(badLeft) > 0 || len(left) == 0)
 	return restartRunnerForAgents(ctx, rt, *now, stdout, stderr)
 }
 
@@ -762,7 +796,7 @@ func foremanTarget(left []agentSpec, harness string) string {
 // another registered agent offers the pair or the foreman is switched to a
 // pair an agent offers, so each name comes with the switch to one. An
 // engine that cannot be asked leaves it pointing at brigada project list.
-func printRemovedForemen(ctx context.Context, rt *runtime, stdout, stderr io.Writer, pair, harness string, left []agentSpec) {
+func printRemovedForemen(ctx context.Context, rt *runtime, stdout, stderr io.Writer, pair, harness string, left []agentSpec, addBlocked bool) {
 	answer, ok := askForemen(ctx, rt, stderr, pair)
 	if !ok {
 		fmt.Fprintln(stdout, "If this agent was a project's foreman, its turns wait until another registered agent offers the pair (brigada project list shows them).")
@@ -781,6 +815,10 @@ func printRemovedForemen(ctx context.Context, rt *runtime, stdout, stderr io.Wri
 	target := foremanTarget(left, harness)
 	for _, f := range named {
 		fmt.Fprintf(stdout, "  %s\n", f.repo)
+		if target == "" && addBlocked {
+			fmt.Fprintln(stdout, "    no registered agent offers a pair a foreman can run on; brigada init --overwrite-config sets agents again")
+			continue
+		}
 		if target == "" {
 			fmt.Fprintln(stdout, "    no registered agent offers a pair a foreman can run on; brigada agents add <harness>/<model> registers one")
 			continue
@@ -815,15 +853,20 @@ func notRegisteredHint(pair string, saved []string) string {
 // from the next start.
 func restartRunnerForAgents(ctx context.Context, rt *runtime, now bool, stdout, stderr io.Writer) int {
 	dir := runnerStateDir(rt)
+	saved, err := runnerstate.LoadAgents(dir)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	// A bad-class line is never dropped silently: the runner is handed no
+	// request and keeps what it has, and no start would serve the file.
+	if err := checkBadClassLines(saved); err != nil {
+		return fail(stderr, err)
+	}
 	if _, running, err := runnerstate.Running(dir); err != nil {
 		return fail(stderr, err)
 	} else if !running {
 		fmt.Fprintln(stdout, "No runner running; brigada start serves it.")
 		return 0
-	}
-	saved, err := runnerstate.LoadAgents(dir)
-	if err != nil {
-		return fail(stderr, err)
 	}
 	// The runner takes the lines it parses, as it does at its own
 	// startup; a comment or a line of a newer format stays in the file
@@ -903,6 +946,9 @@ func runAgentsUpdate(ctx context.Context, args []string, stdout, stderr io.Write
 	dir := runnerStateDir(rt)
 	lines, err := runnerstate.LoadAgents(dir)
 	if err != nil {
+		return fail(stderr, err)
+	}
+	if err := checkBadClassLines(lines); err != nil {
 		return fail(stderr, err)
 	}
 	if len(lines) == 0 {
@@ -1117,11 +1163,16 @@ func switchForemen(ctx context.Context, client *api.Client, c agentsUpdateCandid
 	harness, model, _ := strings.Cut(c.newPair, "/")
 	failed := 0
 	for _, f := range c.foremen {
-		if _, err := client.SetProjectForeman(ctx, f.repo, harness, model, keptEffort(c.newPair, f.effort)); err != nil {
+		creator, err := newProjectCreator(ctx, client, f.repo, "", nil, stderr)
+		if err == nil {
+			_, err = creator.SetProjectForeman(ctx, f.repo, harness, model, keptEffort(c.newPair, f.effort))
+		}
+		if err != nil {
 			fmt.Fprintf(stderr, "brigada: agents update: the foreman of %s was not switched to %s (%v); the rewrite stands, and %s switches it\n", f.repo, c.newPair, err, foremanSwitch(f.repo, c.newPair, f.effort))
 			failed++
 			continue
 		}
+		creator.created()
 		fmt.Fprintf(stdout, "foreman of %s switched to %s%s\n", f.repo, c.newPair, effortOutcome(c.newPair, f.effort))
 	}
 	return failed

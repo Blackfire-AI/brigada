@@ -15,6 +15,7 @@ import (
 
 	"github.com/Blackfire-AI/brigada/internal/api"
 	"github.com/Blackfire-AI/brigada/internal/runnerstate"
+	"github.com/Blackfire-AI/brigada/internal/testsupport"
 )
 
 // Re-exec the test binary as a lock-owning child. It does not need an engine,
@@ -85,7 +86,7 @@ func helperRunnerBinary(t *testing.T) string {
 	// The extra flags belong to the CLI being simulated, so pass them after --
 	// and let the helper read them itself instead of Go's testing flag parser.
 	script := "#!/bin/sh\nexec " + shellTestQuote(self) + " -test.run=^TestDetachedRunnerHelper$ -- \"$@\"\n"
-	if err := os.WriteFile(binary, []byte(script), 0755); err != nil {
+	if err := testsupport.WriteExecutable(binary, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("BRIGADA_RUNNER_HELPER", "1")
@@ -160,7 +161,7 @@ func TestEnsureRunnerStaleAndRacingStarts(t *testing.T) {
 
 func TestEnsureRunnerStartupFailure(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "fails")
-	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 23\n"), 0755); err != nil {
+	if err := testsupport.WriteExecutable(binary, []byte("#!/bin/sh\nexit 23\n")); err != nil {
 		t.Fatal(err)
 	}
 	_, err := EnsureRunner(context.Background(), RunnerStartOptions{StateDir: t.TempDir(), Binary: binary, Wait: time.Second})

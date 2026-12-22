@@ -1,0 +1,21 @@
+# The paths scripts/export-release.sh treats apart from the rest of the
+# source commit. One entry per line, `<word> <path>`, the path relative to
+# the repository root; a path ending in / names a whole directory. Blank
+# lines and lines starting with # are ignored.
+#
+#   keep  the public repository's own version stays. One it lacks is not
+#         taken from the source commit either.
+#   omit  never part of the public tree.
+
+keep .brigada/project.yaml
+keep .guard-allow
+keep .github/gitleaks.toml
+keep .brigada/instructions/foreman.md
+keep .brigada/instructions/plan_review.md
+keep .brigada/instructions/worker.md
+keep .brigada/instructions/reviewer.md
+
+omit .brigada/areas/
+omit .github/workflows/ci-stuck.yml
+omit scripts/ci-stuck.sh
+omit internal/release/cistuck_test.go
