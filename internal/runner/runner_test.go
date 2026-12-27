@@ -32,9 +32,9 @@ import (
 // The runner's tests run against the real thing: an engine, its store
 // and its API in-process on a temp Unix socket, a local bare repo as
 // the task's remote, and the fake adapter driving a scripted worker.
-// The engine's clock is real — the runner's heartbeats are — so the
-// timings that matter (lease TTL against heartbeat cadence) are set
-// per test instead.
+// The engine's clock is real, so the lease TTL is set per test; a test
+// whose turn of events must not depend on when a heartbeat falls
+// injects the runner's clock (Config.Clock) and fires the beats itself.
 
 const e2eSeedTS = "2026-10-12T12:00:00.000000000Z"
 
@@ -540,6 +540,47 @@ func (e *testEnv) assertNoWorktrees() {
 	})
 }
 
+// holdLease keeps the lease client holds on job alive until the returned
+// stop is called. The engine's clock is real, so a lease nobody beats
+// lapses back into the queue, where any runner may take it — the one
+// that lost it included (§12.3). A beat goes out every cadence and each
+// must answer ok; the first that does not ends the hold. stop waits for
+// the goroutine and reports that beat's failure, nil when every beat
+// held; it may be called more than once.
+func holdLease(ctx context.Context, client *api.Client, jobID int64, leaseID string, cadence time.Duration) (stop func() error) {
+	quit := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		tk := time.NewTicker(cadence)
+		defer tk.Stop()
+		for {
+			select {
+			case <-quit:
+				done <- nil
+				return
+			case <-tk.C:
+			}
+			bctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			ans, _, err := client.Heartbeat(bctx, jobID, leaseID, api.Progress{})
+			cancel()
+			if err != nil {
+				done <- err
+				return
+			}
+			if ans != engine.AnsOK {
+				done <- fmt.Errorf("the engine answered %s", ans)
+				return
+			}
+		}
+	}()
+	var once sync.Once
+	var err error
+	return func() error {
+		once.Do(func() { close(quit); err = <-done })
+		return err
+	}
+}
+
 // writeExecutable writes data to path with the executable bit: the
 // fork-lock dance that keeps an exec off a still-open write descriptor
 // lives in testsupport.WriteExecutable.
@@ -660,6 +701,22 @@ echo '{"type":"assistant","text":"starting"}'
 i=0
 while [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done
 ` + fakeResultScript(`{"status":"done","summary":"finally done"}`) + `: > "$BRIGADA_TEST_MARKERS/finished"
+`
+
+// gatedWorker is a worker with no clock of its own: it reports started
+// with its pid and ends only when a `release` marker appears in its
+// markers directory — or once the directory is gone, as it is when a
+// test that ended without it cleaned up. A test that asserts a kill
+// runs it in place of slowWorker: however loaded the host, the worker
+// cannot reach its own end before the assertion, and a `finished`
+// marker can only be a released worker's. Its result line goes through
+// fakeResultScript for slowWorker's reason.
+var gatedWorker = `
+cat > /dev/null
+echo '{"type":"assistant","text":"starting"}'
+echo $$ > "$BRIGADA_TEST_MARKERS/started"
+while [ ! -e "$BRIGADA_TEST_MARKERS/release" ] && [ -d "$BRIGADA_TEST_MARKERS" ]; do sleep 0.1; done
+` + fakeResultScript(`{"status":"done","summary":"released"}`) + `: > "$BRIGADA_TEST_MARKERS/finished"
 `
 
 // The per-test variables: what a test used to put in the process
@@ -1119,28 +1176,30 @@ func TestRunnerHeartbeatCancelledKillsWorker(t *testing.T) {
 
 func TestRunnerLeaseLostMidRun(t *testing.T) {
 	remote := newRemote(t)
-	// A lease much shorter than the runner's heartbeat cadence: the lease
-	// lapses between beats, a second runner takes the job, and our
-	// runner's next heartbeat answers lost (§12.3). r2 can win only
-	// between a lapse and the next beat, which re-extends or revives the
-	// lease, so the beat is ten times the lease: on a slow, loaded host a
-	// short gap there is missed by r2's poll again and again.
-	e := newTestEnv(t, engine.Config{LeaseTTL: 300 * time.Millisecond})
+	// The lease lapses while our runner's worker runs, a second runner
+	// takes the job over, and our runner's next heartbeat answers lost
+	// (§12.3). Nothing in it turns on the host's speed. The engine's
+	// clock is real and the lease short, but our runner's clock is the
+	// test's (§5.6): its beats fire when the test advances the clock,
+	// never on their own, so the lapsed lease stays lapsed until r2's
+	// long poll takes it — there is no window between a lapse and the
+	// next beat for r2 to hit. And the worker is gatedWorker: it cannot
+	// run to its end while the test waits, however long that takes.
+	e := newTestEnv(t, engine.Config{LeaseTTL: 2 * time.Second})
 	e.seedProject(remote)
 	task := e.seedTask("", "true")
 	job := e.submitWork(task, prompt.ComposeWorkerPrompt("Take your time.", "", ""))
 	markers := markerDir(t)
 
-	p := e.startRunner(writeWorkerScript(t, slowWorker), 3*time.Second)
+	clk := newManualClock()
+	const beat = 3 * time.Second
+	p := e.startRunner(writeWorkerScript(t, gatedWorker), beat, func(c *Config) { c.Clock = clk.Clock() })
 	defer p.stop(t)
 
-	e.waitUntil("the worker to start", func() bool {
-		_, err := os.Stat(filepath.Join(markers, "started"))
-		return err == nil
-	})
+	e.waitUntil("the worker to start", func() bool { return markerHoldsPID(markers, "started") })
+	worker := readMarkerPID(t, markers, "started")
 
-	// The second runner long-polls until the lapse hands it the job: the
-	// poll answers as soon as it does, so its wait is the engine's cap.
+	// The second runner long-polls until the lapse hands it the job.
 	r2 := api.NewClient(e.socket, e.secrets["r2"])
 	if err := r2.Register(e.ctx, nil, 0); err != nil {
 		t.Fatalf("register r2: %v", err)
@@ -1153,10 +1212,37 @@ func TestRunnerLeaseLostMidRun(t *testing.T) {
 		t.Fatalf("r2 leased job %d, want %d", grant.JobID, job)
 	}
 
-	// Our runner kills its worker, cleans up, and never completes.
+	// r2 holds the lease it took, beat until the assertions are done.
+	// Left alone it would lapse like our runner's did, the job would go
+	// back into the queue, and our runner — its worker killed and its
+	// worktree down — polls again at once and leases the job a third
+	// time: a second run of the worker, in the same worktree, leaving
+	// the same markers as the first. Re-leasing a job whose lease was
+	// lost is the engine's design (§12.3); the hold keeps it out of
+	// this test, so every assertion below is about the run whose lease
+	// was lost, never a later one.
+	ans, _, err := r2.Heartbeat(e.ctx, job, grant.LeaseID, api.Progress{})
+	if err != nil || ans != engine.AnsOK {
+		t.Fatalf("r2's first beat on the lease it took: answer=%s err=%v, want ok", ans, err)
+	}
+	stopHold := holdLease(e.ctx, r2, job, grant.LeaseID, e.eng.LeaseTTL()/4)
+	t.Cleanup(func() { _ = stopHold() })
+
+	// Our runner's next beat learns of the takeover.
+	clk.Advance(beat)
+
+	// It kills its worker — a gated one, so a group that is gone was
+	// killed — takes the worktree down, and never completes.
 	e.assertNoWorktrees()
+	e.waitUntil("the worker's process group to be gone", func() bool { return testsupport.GroupGone(worker) })
 	if _, err := os.Stat(filepath.Join(markers, "finished")); err == nil {
 		t.Fatal("the worker whose lease was lost ran to the end; it was not killed")
+	}
+	if err := stopHold(); err != nil {
+		t.Fatalf("the beat holding r2's lease failed: %v", err)
+	}
+	if got := e.int64Of("SELECT attempts FROM jobs WHERE id = ?", job); got != 2 {
+		t.Errorf("the job was leased %d times, want twice — by our runner and by r2; a third lease ran the worker again", got)
 	}
 	e.cancelJob(job)
 	final := e.waitJob(job, func(j *engine.JobInfo) bool { return j.Status == "cancelled" })

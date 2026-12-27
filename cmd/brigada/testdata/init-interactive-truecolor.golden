@@ -187,6 +187,8 @@ dsh (experimental): init can't check sign-in.
                                                             schema-migration[0m
     [38;2;95;215;95mnew[0m        .brigada/skills/surface-parity/SKILL.md      [38;2;138;143;152mdefault skill
                                                             surface-parity[0m
+    [38;2;95;215;95mnew[0m        .brigada/skills/verify/SKILL.md              [38;2;138;143;152mdefault skill
+                                                            verify[0m
     [38;2;138;143;152munchanged[0m  .git/info/exclude                            [38;2;138;143;152mremoves the exclude
                                                             line that hid the
                                                             private Claude Code
@@ -202,5 +204,5 @@ dsh (experimental): init can't check sign-in.
     ~/.local/state/brigada/runner.log; stop it with: [38;2;108;198;224mbrigada stop[0m). The engine
     starts when needed and stops after 30 idle minutes.
 
-[1mWrite 14 files, push and delete a scratch commit and start the runner? [0m[38;2;108;198;224m[y/N][0m[1m:[0m
+[1mWrite 15 files, push and delete a scratch commit and start the runner? [0m[38;2;108;198;224m[y/N][0m[1m:[0m
 Declined; nothing written or started.

@@ -273,6 +273,8 @@ func TestInitDiffProbe(t *testing.T) {
 		"                                                            schema-migration\n" +
 		"    new        .brigada/skills/surface-parity/SKILL.md      default skill\n" +
 		"                                                            surface-parity\n" +
+		"    new        .brigada/skills/verify/SKILL.md              default skill\n" +
+		"                                                            verify\n" +
 		"    unchanged  .git/info/exclude                            removes the exclude\n" +
 		"                                                            line that hid the\n" +
 		"                                                            private Claude Code\n" +

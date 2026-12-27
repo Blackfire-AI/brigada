@@ -47,6 +47,10 @@ func TestCreatingCallsTakeDefaultBranch(t *testing.T) {
 		"role instructions": func(c *Client, repo string) error {
 			return c.SetRoleInstructions(ctx, repo, map[string]string{"reviewer": "text"})
 		},
+		"wake budget": func(c *Client, repo string) error {
+			_, err := c.SetWakeBudget(ctx, repo, 5)
+			return err
+		},
 	}
 	branches := func() map[string]string {
 		t.Helper()
@@ -77,7 +81,7 @@ func TestCreatingCallsTakeDefaultBranch(t *testing.T) {
 		err := call(base.WithDefaultBranch("no good~name"), url("refused"))
 		var apiErr *StatusError
 		if err == nil || !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest {
-			t.Fatalf("%s with a refused name: err = %v, want a 400", name, err)
+			t.Errorf("%s with a refused name: err = %v, want a 400", name, err)
 		}
 		got := branches()
 		if got[repo("with")] != "master" || got[repo("without")] != "main" {

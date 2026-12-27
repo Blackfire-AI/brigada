@@ -54,7 +54,7 @@ func (s *Server) handleBudgetSet(w http.ResponseWriter, r *http.Request, _ ident
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	info, err := s.eng.SetWakeBudget(r.Context(), req.RepoURL, req.Wakes)
+	info, err := s.eng.SetWakeBudget(engine.WithDefaultBranch(r.Context(), req.DefaultBranch), req.RepoURL, req.Wakes)
 	if err != nil {
 		if errors.Is(err, engine.ErrInvalidSetting) || errors.Is(err, engine.ErrNoProject) ||
 			errors.Is(err, engine.ErrInvalidRepoURL) {
@@ -67,11 +67,13 @@ func (s *Server) handleBudgetSet(w http.ResponseWriter, r *http.Request, _ ident
 	writeJSON(w, http.StatusOK, info)
 }
 
-// budgetSetRequest is the PUT body's shape: which repo, and the daily
-// wake budget it takes.
+// budgetSetRequest is the PUT body's shape: which repo, the daily wake
+// budget it takes, and the default branch a new project records.
 type budgetSetRequest struct {
 	RepoURL string `json:"repo_url"`
 	Wakes   int    `json:"wakes"`
+	// DefaultBranch is recorded when the call creates the project.
+	DefaultBranch string `json:"default_branch,omitempty"`
 }
 
 // WakeBudget reads the project's foreman wake budget (§4.3): the
@@ -89,7 +91,7 @@ func (c *Client) WakeBudget(ctx context.Context, repoURL string) (*engine.WakeBu
 // re-evaluates the waiting wake (§4.3).
 func (c *Client) SetWakeBudget(ctx context.Context, repoURL string, wakes int) (*engine.WakeBudgetInfo, error) {
 	var out *engine.WakeBudgetInfo
-	if err := c.call(ctx, http.MethodPut, "/v1/budget", budgetSetRequest{RepoURL: repoURL, Wakes: wakes}, &out); err != nil {
+	if err := c.call(ctx, http.MethodPut, "/v1/budget", budgetSetRequest{RepoURL: repoURL, Wakes: wakes, DefaultBranch: c.defaultBranch}, &out); err != nil {
 		return nil, err
 	}
 	return out, nil

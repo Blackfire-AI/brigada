@@ -64,9 +64,16 @@ func runBudget(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		set  bool
 	)
 	if wakesSet {
-		if info, err = client.SetWakeBudget(ctx, repo, wakes); err != nil {
+		// The set can create the project, which records the remote's
+		// default branch.
+		creator, err := newProjectCreator(ctx, client, repo, "", nil, stderr)
+		if err != nil {
 			return fail(stderr, err)
 		}
+		if info, err = creator.SetWakeBudget(ctx, repo, wakes); err != nil {
+			return fail(stderr, err)
+		}
+		creator.created()
 		set = true
 	} else if info, err = client.WakeBudget(ctx, repo); err != nil {
 		return fail(stderr, err)

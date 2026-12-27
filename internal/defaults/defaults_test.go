@@ -12,7 +12,7 @@ import (
 
 func TestTexts(t *testing.T) {
 	roles := map[string]bool{"foreman.md": false, "plan_review.md": false, "worker.md": false, "reviewer.md": false}
-	skills := map[string]bool{"cli-flag": false, "config-setting": false, "bugfix": false, "surface-parity": false, "dependency": false, "schema-migration": false, "refactor": false, "docs-change": false, "early-verification": false}
+	skills := map[string]bool{"cli-flag": false, "config-setting": false, "bugfix": false, "surface-parity": false, "dependency": false, "schema-migration": false, "refactor": false, "docs-change": false, "early-verification": false, "verify": false}
 	err := fs.WalkDir(Texts, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -74,7 +74,7 @@ func TestDigest(t *testing.T) {
 
 // skillSince names the version that introduced a skill shipped after 1.0.0;
 // older directories never change, so they hold no such skill.
-var skillSince = map[string]string{"early-verification": "1.3.0"}
+var skillSince = map[string]string{"early-verification": "1.3.0", "verify": "1.15.0"}
 
 // TestArchiveHoldsEveryVersionWhole: every shipped version's directory
 // carries exactly the texts of its version — four roles and the skills it shipped — and
@@ -205,6 +205,7 @@ var skillPhrases = map[string][]string{
 	"refactor":           {"no public API change", "untouched", "renamed names"},
 	"schema-migration":   {"next migration number", "never renumber", "old data", "where the state lives"},
 	"surface-parity":     {"CLI", "API", "MCP", "UI", "why not"},
+	"verify":             {"user scenario", "in isolation", "free port", "edge case", "acceptance criterion", "stop what", "as a test or script", "verify by inspection", "user-visible", "wait_landed", "few commands", "20 minutes", "first review never sees"},
 }
 
 // TestSkillProcedures: every skill carries a concrete numbered procedure
