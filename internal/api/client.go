@@ -41,8 +41,8 @@ type Client struct {
 	// busyBudget overrides keyedBusyBudget; a test shortens it.
 	busyBudget time.Duration
 	// defaultBranch, when set, rides every call that can create a project
-	// (foreman, settings, import, role instructions): the branch a new
-	// project records. See WithDefaultBranch.
+	// (foreman, settings, import, role instructions, wake budget): the
+	// branch a new project records. See WithDefaultBranch.
 	defaultBranch string
 }
 

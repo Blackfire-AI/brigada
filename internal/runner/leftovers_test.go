@@ -45,8 +45,22 @@ func TestSuspectPath(t *testing.T) {
 		".brigada/areas/status/.env":             true,
 		".brigada/areas/status/server.key":       true,
 		".brigada/areas/status/credentials.json": true,
-		".brigada/skills/x/SKILL.md":             true,
-		".brigada/instructions/foreman.md":       true,
+		".brigada/skills/x/SKILL.md":             false,
+		".brigada/instructions/foreman.md":       false,
+		".brigada/skills/x/.env":                 true,
+		".brigada/skills/x/server.key":           true,
+		".brigada/skills/x/credentials.json":     true,
+		".brigada/instructions/.env":             true,
+		".brigada/instructions/server.key":       true,
+		".brigada/instructions/credentials.json": true,
+		".brigada/skills/x/.hidden/y":            true,
+		".brigada/instructions/.hidden":          true,
+		".brigada/skills":                        true,
+		".brigada/instructions":                  true,
+		".brigada/skills-old/x":                  true,
+		"sub/.brigada/skills/x":                  true,
+		"sub/.brigada/instructions/x":            true,
+		".brigada/other/x":                       true,
 		".brigada/project.yaml":                  true,
 		".brigada/areas":                         true,
 		"sub/.brigada/areas/x":                   true,
@@ -125,10 +139,11 @@ func TestEnsurePushedRefusesCredentialLookingLeftovers(t *testing.T) {
 	}
 }
 
-// TestEnsurePushedPublishesAreaLeftoversAndRefusesCredentials: the §20
-// area convention files under .brigada/areas/ ship like any open file,
-// while a credential-looking name in the same directory still stops the push.
-func TestEnsurePushedPublishesAreaLeftoversAndRefusesCredentials(t *testing.T) {
+// TestEnsurePushedPublishesBrigadaLeftoversAndRefusesCredentials: the
+// files under .brigada/areas/, .brigada/skills/ and .brigada/instructions/
+// ship like any open file, while a credential-looking name in the same
+// directories still stops the push.
+func TestEnsurePushedPublishesBrigadaLeftoversAndRefusesCredentials(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	remote := newRemote(t)
@@ -150,21 +165,23 @@ func TestEnsurePushedPublishesAreaLeftoversAndRefusesCredentials(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	areaFiles := []string{
+	openFiles := []string{
 		".brigada/areas/status/area.yaml",
 		".brigada/areas/status/state.md",
 		".brigada/areas/status/decisions/0001-version-reporting-is-additive.md",
+		".brigada/skills/x/SKILL.md",
+		".brigada/instructions/foreman.md",
 	}
-	for _, name := range areaFiles {
+	for _, name := range openFiles {
 		write(name)
 	}
 	git(t, ws.dir, "add", ".brigada/areas/status/state.md")
 	if err := ws.ensurePushed(ctx); err != nil {
-		t.Fatalf("ensurePushed refused area files: %v", err)
+		t.Fatalf("ensurePushed refused files under .brigada: %v", err)
 	}
 	clone := t.TempDir()
 	git(t, "", "clone", "-q", "--branch", ws.branch, remote, clone)
-	for _, name := range areaFiles {
+	for _, name := range openFiles {
 		if _, err := os.Stat(filepath.Join(clone, name)); err != nil {
 			t.Errorf("the pushed branch lacks %s: %v", name, err)
 		}
@@ -174,15 +191,24 @@ func TestEnsurePushedPublishesAreaLeftoversAndRefusesCredentials(t *testing.T) {
 		t.Fatal("the pushed branch is missing on the remote")
 	}
 
-	write(".brigada/areas/status/.env")
-	err = ws.ensurePushed(ctx)
-	if err == nil {
-		t.Fatal("ensurePushed shipped a credential-looking file under .brigada/areas")
-	}
-	if !strings.Contains(err.Error(), ".brigada/areas/status/.env") {
-		t.Errorf("error %q does not name .brigada/areas/status/.env", err)
-	}
-	if sha, _ := ws.remoteBranchSHA(ctx); sha != shipped {
-		t.Errorf("the remote branch moved to %s despite the refusal, want %s", sha, shipped)
+	for _, name := range []string{
+		".brigada/areas/status/.env",
+		".brigada/skills/x/credentials.json",
+		".brigada/instructions/server.key",
+	} {
+		write(name)
+		err = ws.ensurePushed(ctx)
+		if err == nil {
+			t.Fatalf("ensurePushed shipped the credential-looking file %s", name)
+		}
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("error %q does not name %s", err, name)
+		}
+		if sha, _ := ws.remoteBranchSHA(ctx); sha != shipped {
+			t.Errorf("the remote branch moved to %s despite the refusal, want %s", sha, shipped)
+		}
+		if err := os.Remove(filepath.Join(ws.dir, name)); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -5,6 +5,19 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-28
+
+Adds a tenth default skill, `verify`, with which a worker runs the user's scenario against the real program before it reports done, and fixes two bugs: `brigada budget --wakes` recorded `main` for a new project without asking the remote, and the runner refused new skill and role instruction files that a worker left uncommitted. No store migrations. Restart the engine and the runners after you upgrade.
+
+### Added
+
+- A tenth default skill, `verify`, for a change a user can see or run: run the user's scenario and one failure or edge case against the real program in isolation, compare the result with each acceptance criterion, and report the commands and results. It is provisional. The default instructions move to 1.15.0.
+
+### Fixed
+
+- `brigada budget --wakes` on a repository the engine does not know now records the remote's default branch in the project it creates, or warns that `main` is a guess, as the other creating commands do. Before, it recorded `main` without asking the remote. `PUT /v1/budget` takes an optional `default_branch`.
+- The runner refused to commit a new file under `.brigada/skills/` or `.brigada/instructions/` as hidden configuration, so a task that asked for a new skill or role instructions failed when the worker left the file uncommitted. Both directories are now treated like `.brigada/areas/`; env files, keys, `credentials*` files and hidden names under them are still refused.
+
 ## [1.10.0] - 2026-12-27
 
 A check can now say that it could not run: exit code 75 from a worker check or a land check is retried and then waits for the foreman, with the finished work kept, instead of counting as a failed check. On macOS, headless claude jobs with a `CLAUDE_CODE_OAUTH_TOKEN` no longer load your personal claude configuration. Two fixes sort a refused claude sign-in correctly and let `brigada agents update` skip a model that is already registered. Read the Changed section before you upgrade if you use claude on macOS with a token, and check that your check command does not exit 75 for another reason. No store migrations. Restart the engine and the runners after you upgrade.

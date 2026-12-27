@@ -2,6 +2,7 @@ package runner
 
 import (
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -71,19 +72,24 @@ var benignDotComponents = map[string]bool{
 // come in several spellings.
 var benignDotPrefixes = []string{".golangci.", ".prettierrc", ".eslintrc", ".stylelintrc", ".babelrc"}
 
+// openBrigadaDirs are the directories under .brigada/ whose new files
+// are open too: the §20 area convention's, the skills and the role
+// instructions. They are fixed: the configured paths are not read.
+var openBrigadaDirs = []string{".brigada/areas/", ".brigada/skills/", ".brigada/instructions/"}
+
 // suspectPath reports whether a new file at p looks like a credential or
 // a hidden file the repository did not ask for: an env file, a key or
 // certificate, a netrc, a credentials file, or any dotfile or dot
-// directory outside the well-known open ones.
+// directory outside the well-known open ones and openBrigadaDirs.
 func suspectPath(p string) bool {
 	parts := strings.Split(p, "/")
 	base := strings.ToLower(parts[len(parts)-1])
 	if envLike(base) {
 		return true
 	}
-	// The §20 area convention's files under .brigada/areas/ are open too.
+	open := slices.ContainsFunc(openBrigadaDirs, func(d string) bool { return strings.HasPrefix(p, d) })
 	for i, c := range parts {
-		if i == 0 && strings.HasPrefix(p, ".brigada/areas/") {
+		if i == 0 && open {
 			continue
 		}
 		if !strings.HasPrefix(c, ".") || c == "." || c == ".." {

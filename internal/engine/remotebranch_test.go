@@ -94,6 +94,10 @@ func TestCreatingCallsRecordDefaultBranch(t *testing.T) {
 			_, err := e.eng.SetProjectSettings(ctx, repo, map[string]string{SettingInstructions: "hi"})
 			return err
 		},
+		"wake budget": func(ctx context.Context, e *env, repo string) error {
+			_, err := e.eng.SetWakeBudget(ctx, repo, 5)
+			return err
+		},
 		"import": func(ctx context.Context, e *env, repo string) error {
 			canon, _ := Canonicalize(repo)
 			_, err := e.eng.ImportProject(ctx, repo, []byte("schema: 1\nrepo: "+canon+"\n"), nil, nil, nil, true)

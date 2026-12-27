@@ -188,6 +188,8 @@ Plan
                                                             schema-migration
     new        .brigada/skills/surface-parity/SKILL.md      default skill
                                                             surface-parity
+    new        .brigada/skills/verify/SKILL.md              default skill
+                                                            verify
     unchanged  .git/info/exclude                            removes the exclude
                                                             line that hid the
                                                             private Claude Code
@@ -203,5 +205,5 @@ Plan
     ~/.local/state/brigada/runner.log; stop it with: brigada stop). The engine
     starts when needed and stops after 30 idle minutes.
 
-Write 14 files, push and delete a scratch commit and start the runner? [y/N]:
+Write 15 files, push and delete a scratch commit and start the runner? [y/N]:
 Declined; nothing written or started.

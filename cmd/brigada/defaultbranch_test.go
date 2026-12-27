@@ -126,6 +126,11 @@ func TestNewProjectRecordsTheRemotesDefaultBranch(t *testing.T) {
 			code, out, errOut := runWithStdin(t, ctx, state, "", []string{"project", "import"})
 			return code, out + errOut
 		}},
+		{"budget --wakes", func(t *testing.T, remote string) (int, string) {
+			branchClone(t, remote)
+			code, out, errOut := runWithStdin(t, ctx, state, "", []string{"budget", "--repo", remote, "--wakes", "5"})
+			return code, out + errOut
+		}},
 		{"agents update --foremen", func(t *testing.T, remote string) (int, string) {
 			var out bytes.Buffer
 			failed := switchForemen(ctx, branchClient(t, state), agentsUpdateCandidate{
@@ -188,6 +193,9 @@ func TestExistingProjectAsksNoRemote(t *testing.T) {
 	wireWrite(t, dir, ".brigada/project.yaml", "schema: 1\nrepo: "+canon+"\ndefault_check: make all\n")
 	if errOut := do("y\n", "project", "import"); errOut != "" {
 		t.Errorf("project import on an existing project warns: %q", errOut)
+	}
+	if errOut := do("", "budget", "--repo", remote, "--wakes", "5"); errOut != "" {
+		t.Errorf("budget --wakes on an existing project warns: %q", errOut)
 	}
 	if got := recordedFor(t, state, remote); got != "master" {
 		t.Errorf("the branch became %q, want master", got)

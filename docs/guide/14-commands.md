@@ -58,7 +58,7 @@ A command's flags go after its name and before its positional arguments (`diff`,
 ### Deciding
 
 - `brigada plan approve [--and-stop-asking] <id>`, `brigada plan reject <id>`: your answer on a plan held at the plan gate; `--and-stop-asking` also changes the rule that held it, except a growth hold, which it releases with no setting change. See [section 7](07-plans.md#gates-and-rules).
-- `brigada budget [--repo URL] [--wakes N]`: show the project's foreman wake budget, with today's use and the UTC reset time; `--wakes N` (1 to 1000) sets it. See [section 4](04-while-work-runs.md#the-wake-budget).
+- `brigada budget [--repo URL] [--wakes N]`: show the project's foreman wake budget, with today's use and the UTC reset time; `--wakes N` (1 to 1000) sets it, and creates the project when the engine does not know the `--repo` repository. See [section 4](04-while-work-runs.md#the-wake-budget).
 - `brigada cancel <job-id>`: stop one live job. See [section 4](04-while-work-runs.md#cancelling-and-retiring).
 - `brigada review --branch <name> [--repo URL]`: review a branch with an agent of another family when available (`review.family=prefer`, the default; required with `review.family=require`), with no plan. See [section 7](07-plans.md#a-branch-with-no-plan).
 - `brigada task submit --repo URL --spec FILE|- [--base REF] [--check CMD] [--title T] [--harness H] [--tool-grant PATTERN]...`: submit one task directly, without the foreman. A debugging path; the base ref defaults to `main`. The base must be a branch name: the land job fetches branches by name, so a bare commit SHA (40 or 64 hex digits) is refused at submit, naming the SHA, as is a SHA given as a task's `base` in `plan_create` or `plan_amend`. Name a branch that contains the commit.

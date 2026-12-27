@@ -130,7 +130,7 @@ The foreman reaches you through its report, not through a task state: `ask_user`
 The foreman is woken headless on events: a plan done, a plan blocked (a dead dependency under done work, [section 7](07-plans.md#7-plans-checks-and-reviews)), a task parked, a question, an environment-failed landing (once per cause, listing its tasks, [section 5](05-landing.md#5-finishing-the-land-job)). Those wakes are limited per project per UTC day, 20 by default, so a loop cannot spend your subscription unseen.
 
 - `brigada budget` shows the budget, today's use, the reset time and how many events wait.
-- `brigada budget --wakes N` (1 to 1000) sets the budget for the project, and at once wakes whatever the spent budget had parked.
+- `brigada budget --wakes N` (1 to 1000) sets the budget for the project, and at once wakes whatever the spent budget had parked. For a repository the engine does not know, named with `--repo`, it creates the project, which records [the remote's default branch](01-install.md#where-the-default-branch-comes-from).
 - `--repo URL` names the project; without it, the engine's only project is used.
 - Events a spent budget holds resume by themselves when the new UTC day starts, if the engine is running; a stopped engine wakes the foreman for them at its next start.
 - A message you send with `brigada ask` goes ahead even when the budget is spent, and a turn that carries your message is not counted in the day's use. Turns woken by events alone count, as do foreman jobs submitted by hand.
