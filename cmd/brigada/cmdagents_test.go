@@ -571,38 +571,52 @@ func TestAgentsHintReadsTheCache(t *testing.T) {
 	}
 }
 
-// The hint also counts registered models a newer version replaces, pointing
-// at brigada agents update; the cache is written, so no CLI ever runs.
+// The hint also counts registered models a newer version replaces: brigada
+// agents update for those it can move, brigada agents remove for those whose
+// newer model is already registered. The cache is written, so no CLI ever runs.
 func TestAgentsHintCountsSuperseded(t *testing.T) {
 	state := testsupport.ShortStateDir(t)
 	rt := &runtime{stateDir: state, paths: lifecycle.PathsOf(state)}
 	ctx := context.Background()
-
-	// Only superseded pairs: the new sentence, singular, on its own.
-	saveAgentLines(t, state, "harness=claude,model=claude-fable-5-1[1m]", "harness=claude,model=claude-fable-5-2[1m]")
-	writeAgentsCache(rt, agentsOffer{models: []string{"claude/claude-fable-5-2[1m]"}}.cache(time.Now()))
-	const wantSuperseded = "1 agent runs a model a newer version replaces: brigada agents update"
-	if hint := agentsHint(ctx, rt, false); hint != wantSuperseded {
-		t.Fatalf("hint = %q, want %q", hint, wantSuperseded)
+	check := func(offered []string, want string, lines ...string) {
+		t.Helper()
+		saveAgentLines(t, state, lines...)
+		writeAgentsCache(rt, agentsOffer{models: offered}.cache(time.Now()))
+		if hint := agentsHint(ctx, rt, false); hint != want {
+			t.Fatalf("hint = %q, want %q", hint, want)
+		}
 	}
 
-	// Both counts: unregistered first, then superseded.
-	saveAgentLines(t, state,
-		"harness=claude,model=claude-fable-5-1[1m]", "harness=claude,model=claude-fable-5-2[1m]",
+	// Newer pair offered but not registered: update, singular and plural.
+	check([]string{"claude/claude-fable-5-2[1m]"},
+		"1 model your harnesses offer but no agent registers: brigada agents\n"+
+			"1 agent runs a model a newer version replaces: brigada agents update",
+		"harness=claude,model=claude-fable-5-1[1m]", "harness=claude,model=sonnet")
+	check([]string{"claude/claude-fable-5-2[1m]", "codex/gpt-5.5"},
+		"2 models your harnesses offer but no agent registers: brigada agents\n"+
+			"2 agents run a model a newer version replaces: brigada agents update",
+		"harness=claude,model=claude-fable-5-1[1m]", "harness=codex,model=gpt-5")
+
+	// Newer pair registered: remove, on its own.
+	check([]string{"claude/claude-fable-5-2[1m]"},
+		"1 agent runs a model whose newer version is already registered: brigada agents remove claude/claude-fable-5-1[1m]",
+		"harness=claude,model=claude-fable-5-1[1m]", "harness=claude,model=claude-fable-5-2[1m]")
+	check([]string{"codex/gpt-5.5"},
+		"2 agents run models whose newer versions are already registered: brigada agents remove codex/gpt-5, brigada agents remove codex/gpt-5.4",
+		"harness=codex,model=gpt-5", "harness=codex,model=gpt-5.4", "harness=codex,model=gpt-5.5")
+
+	// All three: unregistered first, then the two superseded counts apart.
+	check([]string{"claude/claude-fable-5-2[1m]", "claude/opus", "codex/gpt-5.5"},
+		"2 models your harnesses offer but no agent registers: brigada agents\n"+
+			"1 agent runs a model a newer version replaces: brigada agents update\n"+
+			"1 agent runs a model whose newer version is already registered: brigada agents remove codex/gpt-5",
+		"harness=claude,model=claude-fable-5-1[1m]",
 		"harness=codex,model=gpt-5", "harness=codex,model=gpt-5.5")
-	writeAgentsCache(rt, agentsOffer{models: []string{"claude/claude-fable-5-2[1m]", "claude/opus", "codex/gpt-5.5"}}.cache(time.Now()))
-	const wantBoth = "1 model your harnesses offer but no agent registers: brigada agents\n" + "2 agents run a model a newer version replaces: brigada agents update"
-	if hint := agentsHint(ctx, rt, false); hint != wantBoth {
-		t.Fatalf("hint = %q, want %q", hint, wantBoth)
-	}
 
 	// Unregistered only: today's string, unchanged.
-	saveAgentLines(t, state, "harness=claude,model=sonnet")
-	writeAgentsCache(rt, agentsOffer{models: []string{"claude/sonnet", "claude/opus"}}.cache(time.Now()))
-	const want = "1 model your harnesses offer but no agent registers: brigada agents"
-	if hint := agentsHint(ctx, rt, false); hint != want {
-		t.Fatalf("hint = %q, want %q", hint, want)
-	}
+	check([]string{"claude/sonnet", "claude/opus"},
+		"1 model your harnesses offer but no agent registers: brigada agents",
+		"harness=claude,model=sonnet")
 }
 
 func TestAgentsListRefreshesTheCache(t *testing.T) {
@@ -839,17 +853,75 @@ func TestAgentsUpdateNothingSuperseded(t *testing.T) {
 	}
 }
 
-func TestAgentsUpdateRefusesAnAlreadyRegisteredNewPair(t *testing.T) {
-	fakeOpenCodeModels(t, "fixture/gpt-6-sol", "fixture/gpt-6.1-sol")
-	state := testsupport.ShortStateDir(t)
-	saved := []string{"harness=opencode,model=fixture/gpt-6-sol", "harness=opencode,model=fixture/gpt-6.1-sol"}
-	saveAgentLines(t, state, saved...)
-	code, out, errOut := agentsDo(t, "agents", "update", "--state-dir", state, "--yes")
-	if code != 1 || out != "" || !strings.Contains(errOut, "agent opencode/fixture/gpt-6.1-sol is already registered") {
-		t.Fatalf("code=%d stdout=%q stderr=%q", code, out, errOut)
+// Only pairs whose newer pair is already registered: each is skipped, and
+// nothing is changed, asked of the engine or restarted.
+func TestAgentsUpdateSkipsAnAlreadyRegisteredNewPair(t *testing.T) {
+	const skipGPT59 = "opencode/fixture/gpt-5.9-sol is superseded by opencode/fixture/gpt-6.1-sol, which is already registered: skipped; brigada agents remove opencode/fixture/gpt-5.9-sol retires it\n"
+	const skipGPT6 = "opencode/fixture/gpt-6-sol is superseded by opencode/fixture/gpt-6.1-sol, which is already registered: skipped; brigada agents remove opencode/fixture/gpt-6-sol retires it\n"
+	one := []string{"harness=opencode,model=fixture/gpt-6-sol", "harness=opencode,model=fixture/gpt-6.1-sol"}
+	several := append([]string{"harness=opencode,model=fixture/gpt-5.9-sol"}, one...)
+	for name, tc := range map[string]struct {
+		saved []string
+		flag  string
+		want  string
+	}{
+		"one":         {one, "--yes", skipGPT6 + "Nothing updated.\n"},
+		"prompting":   {one, "--foremen", skipGPT6 + "Nothing updated.\n"},
+		"dry run":     {one, "--dry-run", skipGPT6 + "Dry run: nothing written, nothing restarted.\n"},
+		"several old": {several, "--yes", skipGPT59 + skipGPT6 + "Nothing updated.\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeOpenCodeModels(t, "fixture/gpt-5.9-sol", "fixture/gpt-6-sol", "fixture/gpt-6.1-sol")
+			noEngine(t)
+			stubAgentsStdin(t, "")
+			state := testsupport.ShortStateDir(t)
+			saveAgentLines(t, state, tc.saved...)
+			// The whole output is pinned: it has no restart or runner line.
+			code, out, errOut := agentsDo(t, "agents", "update", "--state-dir", state, tc.flag)
+			if code != 0 || errOut != "" || out != tc.want {
+				t.Fatalf("code=%d stdout=%q stderr=%q, want stdout %q", code, out, errOut, tc.want)
+			}
+			if got := loadAgentLines(t, state); !reflect.DeepEqual(got, tc.saved) {
+				t.Fatalf("agents file changed: %q", got)
+			}
+		})
 	}
-	if got := loadAgentLines(t, state); !reflect.DeepEqual(got, saved) {
-		t.Fatalf("agents file changed: %q", got)
+}
+
+// A skipped pair does not hold back the other rewrites of the same run.
+func TestAgentsUpdateSkipsAndStillRewritesTheRest(t *testing.T) {
+	const skip = "opencode/fixture/gpt-6-sol is superseded by opencode/fixture/gpt-6.1-sol, which is already registered: skipped; brigada agents remove opencode/fixture/gpt-6-sol retires it\n"
+	saved := []string{"harness=opencode,model=fixture/gpt-6-sol", "harness=opencode,model=fixture/gpt-6.1-sol", "harness=opencode,model=fixture/glm-5.2"}
+	rewritten := []string{saved[0], saved[1], "harness=opencode,model=fixture/glm-5.3,classes=implement+review+answer"}
+	for name, tc := range map[string]struct {
+		flag string
+		want []string
+		says []string
+	}{
+		"applied": {"--yes", rewritten, []string{skip, "updated opencode/fixture/glm-5.2 → opencode/fixture/glm-5.3\n"}},
+		"dry run": {"--dry-run", saved, []string{skip, "opencode/fixture/glm-5.2 → opencode/fixture/glm-5.3\n", "Dry run: nothing written, nothing restarted.\n"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeOpenCodeModels(t, "fixture/gpt-6-sol", "fixture/gpt-6.1-sol", "fixture/glm-5.2", "fixture/glm-5.3")
+			noEngine(t)
+			state := testsupport.ShortStateDir(t)
+			saveAgentLines(t, state, saved...)
+			code, out, errOut := agentsDo(t, "agents", "update", "--state-dir", state, tc.flag)
+			if code != 0 || errOut != "" {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out, errOut)
+			}
+			for _, text := range tc.says {
+				if !strings.Contains(out, text) {
+					t.Errorf("output lacks %q:\n%s", text, out)
+				}
+			}
+			if strings.Contains(out, "updated opencode/fixture/gpt-6-sol") {
+				t.Errorf("the skipped pair was reported updated:\n%s", out)
+			}
+			if got := loadAgentLines(t, state); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("lines = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

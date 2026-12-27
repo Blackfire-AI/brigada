@@ -94,6 +94,10 @@ type Config struct {
 	// a test shortens it so a bound of minutes can be crossed in
 	// milliseconds. Zero is a minute.
 	checkUnit time.Duration
+	// checkRerunWait, when set, replaces the wait before a check's rerun
+	// (§5.5), so a test neither sleeps it out nor guesses it: it gets the
+	// wait's length and answers false when ctx ended it.
+	checkRerunWait func(ctx context.Context, d time.Duration) bool
 	// BackoffMin and BackoffMax bound the wait between lease attempts
 	// after a failure; zero keeps leaseBackoffMin and leaseBackoffMax.
 	// A test shortens them so a burst of transient failures on a loaded

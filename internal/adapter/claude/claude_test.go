@@ -505,8 +505,8 @@ func TestCommandWorkerHasNoBrigadaScope(t *testing.T) {
 // the engine's socket, anything BRIGADA-prefixed never reaches the job —
 // and runs with CLAUDE_CONFIG_DIR naming the brigada-owned directory,
 // never the user's claude home the ambient variable names. It builds for
-// linux on every host; TestDarwinHeadlessCommandKeepsTheUsersHome is the
-// macOS branch.
+// linux on every host; TestDarwinHeadlessCommandKeepsTheUsersHome and
+// TestDarwinHeadlessCommandWithATokenIsIsolated are the macOS branches.
 func TestCommandEnvIsTheRunnersMinusBrigada(t *testing.T) {
 	stubCLI(t)
 	t.Setenv("BRIGADA_RUNNER_TOKEN", "runner-secret-9")

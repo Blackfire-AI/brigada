@@ -16,6 +16,7 @@ The foreman is the only persistent agent, and its session, wake budget, ordinary
 | Event | Handled by | Action |
 |---|---|---|
 | check failed, rounds left | rule | fix round: same session, template + check output |
+| worker check exits 75 on 3 runs: it could not run (§5.5) | rule, then **foreman** | the runner runs it again twice inside the job; then the task parks with the published branch named (error kind `check_env`): no fix round, restart or escalation. Read `check_log`, and once the cause is gone restart with the continue option (§5.6), which keeps the published work; a plain restart discards it |
 | review "changes", rounds left | rule | fix round: same session, template + review text |
 | `done` with a branch that changes nothing against its base, on a class that lands: first time in the attempt, rounds left | rule | no review; a fix round on the same session says that nothing was published, followed by the feedback the run before it had. Not for a `wait_landed` task, a conflict round or a retro |
 | the same a second time in the attempt, or with no fix round left | **foreman** | no review, restart or escalation: restart with a note, or re-point the dependents and retire the task |
@@ -31,6 +32,7 @@ The foreman is the only persistent agent, and its session, wake budget, ordinary
 | landed, check on the result passed | rule | push, unless the push gate is `ask` → **user**, or `never` (§6.3, §7.1) |
 | land conflict, conflict rounds left | rule | conflict round: same session on the task's branch, the runner merges in the head the squash conflicted on, the landing's conflicting files named and the merge's own unmerged paths to resolve (§7.1) |
 | land conflict with conflict rounds spent, or the check failed on the landed result | **foreman** | no escalation step (§7.1); nothing is pushed; `land_retry` a failed check unrelated to the diff, restart the task with a note, re-plan, or ask the user (§7.1) |
+| land check exits 75 on 3 runs: it could not run (§5.5) | rule, then **foreman** | the runner runs it again twice inside the land job; then it is an environment failure of the landing: nothing is pushed, and every task it parks shares one wake (§7.1). Read `check_log`, and once the cause is gone `land_retry` each task |
 | foreman limit hit (§4.4) | **user** | wait, switch foreman, or continue without it |
 | job finished with `discoveries` (§5.4) | **foreman** | read them on the next turn as verbatim data in delimiters (§1.4); then `plan_amend`, put the fact into the spec of a task that hasn't started, or ignore it |
 | a plan closed with enough flagged tasks no retro has taken (§14.1) | rule, then **foreman** | the engine records the offer, `retro_offered`, a judgment event that wakes the foreman unless it is `limited` or out of budget, in which case no offer is made; an offer that gets no answer lapses at the next plan's close and is made again only on new flagged tasks. The foreman answers with a retro plan, `plan_create` with one `retro` task, or with `retro_decline` and a reason, after which the offer's tasks are never offered again. Its wake line ends with that answer note |

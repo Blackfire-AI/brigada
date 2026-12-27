@@ -182,17 +182,17 @@ type taskRestarter interface {
 // task_restart for the user — a fresh attempt for a task parked at
 // needs_foreman, the note handed to the worker verbatim. With
 // --continue-stopped the attempt starts from the pushed branch of the
-// time-capped or stalled run that parked the task instead of the base;
-// the engine refuses a task not parked by such a run. Task ids and flags
+// time-capped or stalled run, or the check that could not run, that parked
+// the task instead of the base; the engine refuses any other park. Task ids and flags
 // may interleave, as retire's do.
 func runTaskRestart(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("task restart",
 		"brigada task restart [--note TEXT] [--continue-stopped] [--no-start] <task-id>",
-		"Restart a parked task as a fresh attempt, optionally from its stopped run's pushed branch.")
+		"Restart a parked task as a fresh attempt, optionally from the pushed branch of the run that parked it.")
 	stderr = commandStderr(stderr, fs.Name())
 	common := addCommon(fs)
 	note := fs.String("note", "", "the note for the fresh attempt, handed to the worker verbatim; empty = none")
-	cont := fs.Bool("continue-stopped", false, "continue from the time_capped or stalled run's pushed branch instead of the base; refused when the task was not parked by such a run")
+	cont := fs.Bool("continue-stopped", false, "continue from the pushed branch of the time_capped or stalled run, or of the run whose check could not run, instead of the base; refused for any other park")
 	noStart := fs.Bool("no-start", false, "do not start the engine on demand; fail when none is running")
 	var rest []string
 	remaining := args

@@ -158,8 +158,9 @@ func (e *env) leaseWith(kind Kind, setup, check, checkTimeout string) *LeaseGran
 const setup15 = `{"command":"make deps","timeout_minutes":15}`
 
 // TestHardCapCountsWhatTheLeaseCarries: a work or fix job's cap is the
-// worker's plus the margin, the check's limit when there is a check, and
-// the setup's for each run the runner makes: two with a check, one
+// worker's plus the margin, the check's limit for each of its three
+// possible runs and the waits between them when there is a check, and the
+// setup's for each run the runner makes: two with a check, one
 // without. Every place that applies the cap agrees on both sides of it,
 // and the error names the parts.
 func TestHardCapCountsWhatTheLeaseCarries(t *testing.T) {
@@ -172,24 +173,24 @@ func TestHardCapCountsWhatTheLeaseCarries(t *testing.T) {
 		stored       bool
 		text         string
 	}{
-		{name: "setup and check", kind: KindWork, setup: setup15, check: "make check", limit: 105 * time.Minute, stored: true,
-			text: "hard cap exceeded: this work job was capped at 1h45m (worker 40m, setup 2 x 15m, check 30m, margin 5m)"},
-		{name: "fix job", kind: KindFix, setup: setup15, check: "make check", limit: 105 * time.Minute, stored: true,
-			text: "hard cap exceeded: this fix job was capped at 1h45m (worker 40m, setup 2 x 15m, check 30m, margin 5m)"},
+		{name: "setup and check", kind: KindWork, setup: setup15, check: "make check", limit: 171 * time.Minute, stored: true,
+			text: "hard cap exceeded: this work job was capped at 2h51m (worker 40m, setup 2 x 15m, check 3 x 30m, check waits 6m, margin 5m)"},
+		{name: "fix job", kind: KindFix, setup: setup15, check: "make check", limit: 171 * time.Minute, stored: true,
+			text: "hard cap exceeded: this fix job was capped at 2h51m (worker 40m, setup 2 x 15m, check 3 x 30m, check waits 6m, margin 5m)"},
 		{name: "setup and no check", kind: KindWork, setup: setup15, limit: 60 * time.Minute, stored: true,
 			text: "hard cap exceeded: this work job was capped at 1h0m (worker 40m, setup 15m, margin 5m)"},
-		{name: "check and no setup", kind: KindWork, check: "make check", limit: 75 * time.Minute, stored: true,
-			text: "hard cap exceeded: this work job was capped at 1h15m (worker 40m, check 30m, margin 5m)"},
+		{name: "check and no setup", kind: KindWork, check: "make check", limit: 141 * time.Minute, stored: true,
+			text: "hard cap exceeded: this work job was capped at 2h21m (worker 40m, check 3 x 30m, check waits 6m, margin 5m)"},
 		{name: "blank setup and check", kind: KindWork, setup: `{"command":"  ","timeout_minutes":15}`, check: "make check",
-			limit: 75 * time.Minute, stored: true,
-			text: "hard cap exceeded: this work job was capped at 1h15m (worker 40m, check 30m, margin 5m)"},
+			limit: 141 * time.Minute, stored: true,
+			text: "hard cap exceeded: this work job was capped at 2h21m (worker 40m, check 3 x 30m, check waits 6m, margin 5m)"},
 		{name: "neither", kind: KindWork, limit: 45 * time.Minute,
 			text: "hard cap exceeded: this work job was capped at 45m (worker 40m, margin 5m)"},
 		{name: "neither on a fix job", kind: KindFix, limit: 45 * time.Minute,
 			text: "hard cap exceeded: this fix job was capped at 45m (worker 40m, margin 5m)"},
 		{name: "a config with no worker cap", kind: KindWork, noClassCaps: true, setup: setup15, check: "make check",
-			limit: 105 * time.Minute, stored: true,
-			text: "hard cap exceeded: this work job was capped at 1h45m (worker and margin 45m, setup 2 x 15m, check 30m)"},
+			limit: 171 * time.Minute, stored: true,
+			text: "hard cap exceeded: this work job was capped at 2h51m (worker and margin 45m, setup 2 x 15m, check 3 x 30m, check waits 6m)"},
 		{name: "a config with no worker cap and neither", kind: KindWork, noClassCaps: true, limit: 45 * time.Minute,
 			text: "hard cap exceeded: this work job was capped at 45m (worker and margin 45m)"},
 	} {
@@ -216,9 +217,9 @@ func TestLeaseCapPartsReadsTheSetupAsTheRunnerDoes(t *testing.T) {
 		want               any
 	}{
 		{"blank setup, no check", " \t\n", "", nil},
-		{"blank setup and check", "  ", "make check", `{"worker":2400,"margin":300,"check":1800}`},
+		{"blank setup and check", "  ", "make check", `{"worker":2400,"margin":300,"check":1800,"check_runs":3,"check_waits":360}`},
 		{"setup, no check", "make deps", "", `{"worker":2400,"margin":300,"setup":900,"setup_runs":1}`},
-		{"setup and check", "make deps", "make check", `{"worker":2400,"margin":300,"setup":900,"setup_runs":2,"check":1800}`},
+		{"setup and check", "make deps", "make check", `{"worker":2400,"margin":300,"setup":900,"setup_runs":2,"check":1800,"check_runs":3,"check_waits":360}`},
 	} {
 		got, err := e.eng.leaseCapParts(KindWork, e.eng.classCap(KindWork), &SetupSpec{Command: tc.setup, TimeoutMinutes: 15}, tc.check, 30)
 		if err != nil || got != tc.want {
@@ -244,8 +245,8 @@ func TestLongSetupsWorkerAndCheckAreNotHardCapped(t *testing.T) {
 // finishes loses the job at the new total, to the sweep's tick or to the
 // very heartbeat that comes first, and the task goes to the foreman.
 func TestHeartbeatsDoNotOutliveTheHardCap(t *testing.T) {
-	const limit = 105 * time.Minute
-	const text = "hard cap exceeded: this work job was capped at 1h45m (worker 40m, setup 2 x 15m, check 30m, margin 5m)"
+	const limit = 171 * time.Minute
+	const text = "hard cap exceeded: this work job was capped at 2h51m (worker 40m, setup 2 x 15m, check 3 x 30m, check waits 6m, margin 5m)"
 	for _, tc := range []struct {
 		name  string
 		atCap func(e *env, g *LeaseGrant)
@@ -314,7 +315,7 @@ func TestHardCapIsFixedAtTheLease(t *testing.T) {
 	if g2 == nil || g2.JobID != g.JobID {
 		t.Fatalf("lease = %+v, want job %d again", g2, g.JobID)
 	}
-	if got, want := e.capParts(g2), `{"worker":2400,"margin":300,"check":600}`; got != want {
+	if got, want := e.capParts(g2), `{"worker":2400,"margin":300,"check":600,"check_runs":3,"check_waits":360}`; got != want {
 		t.Errorf("hard_cap_parts = %q on the next lease, want %q", got, want)
 	}
 
@@ -343,7 +344,7 @@ func TestNextLeaseTakesTheNewCheckTimeout(t *testing.T) {
 		t.Fatal("nothing to lease")
 	}
 	e.exec("UPDATE jobs SET leased_seconds = 0 WHERE id = ?", g.JobID) // this lease's alone
-	e.wantCappedAt(g, 55*time.Minute, "hard cap exceeded: this work job was capped at 55m (worker 40m, check 10m, margin 5m)")
+	e.wantCappedAt(g, 81*time.Minute, "hard cap exceeded: this work job was capped at 1h21m (worker 40m, check 3 x 10m, check waits 6m, margin 5m)")
 }
 
 // TestJobWithNoStoredPartsKeepsItsKindsCap: a job leased before the
@@ -355,6 +356,32 @@ func TestJobWithNoStoredPartsKeepsItsKindsCap(t *testing.T) {
 		g := e.leaseWith(KindWork, setup15, "make check", "30")
 		e.exec("UPDATE jobs SET hard_cap_parts = ? WHERE id = ?", stored, g.JobID)
 		e.wantCappedAt(g, 45*time.Minute, "hard cap exceeded: this work job was capped at 45m (worker 40m, margin 5m)")
+	}
+}
+
+// TestPartsOfAnOlderEngineAreOneCheckRun: parts stored before the check's
+// reruns were counted name neither runs nor waits, and are read as one run
+// of the check with none.
+func TestPartsOfAnOlderEngineAreOneCheckRun(t *testing.T) {
+	e := newCapEnv(t)
+	g := e.leaseWith(KindWork, setup15, "make check", "30")
+	e.exec("UPDATE jobs SET hard_cap_parts = ? WHERE id = ?",
+		`{"worker":2400,"margin":300,"setup":900,"setup_runs":2,"check":1800}`, g.JobID)
+	e.wantCappedAt(g, 105*time.Minute,
+		"hard cap exceeded: this work job was capped at 1h45m (worker 40m, setup 2 x 15m, check 30m, margin 5m)")
+}
+
+// TestThreeLongChecksAreNotHardCapped: a check that could not run twice
+// and then used its whole limit again, with the waits between, is in its
+// bounds.
+func TestThreeLongChecksAreNotHardCapped(t *testing.T) {
+	e := newCapEnv(t)
+	g := e.leaseWith(KindWork, setup15, "make check", "30")
+	for _, part := range []time.Duration{14, 39, 14, 29, 1, 29, 5, 29} {
+		e.beat(g, part*time.Minute)
+	}
+	if ans := e.complete(g, done()); ans != AnsOK {
+		t.Errorf("complete = %s, want ok", ans)
 	}
 }
 
@@ -427,7 +454,7 @@ func TestHostSleepKeepsTheStoredHardCap(t *testing.T) {
 	if got := e.capParts(g); got != parts {
 		t.Errorf("hard_cap_parts = %q after the sleep, want %q", got, parts)
 	}
-	e.beat(g, 95*time.Minute-defaultSweepInterval)
+	e.beat(g, 161*time.Minute-defaultSweepInterval)
 	e.clock.Advance(defaultSweepInterval)
 	if ans := e.heartbeat(g); ans != AnsLost {
 		t.Errorf("heartbeat = %s at the whole cap awake, want lost", ans)

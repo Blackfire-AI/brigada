@@ -7,7 +7,7 @@ description: Changing how brigada starts, isolates or reads an agent CLI under i
 
 The contract is the `Adapter` interface and its comments in `internal/adapter/adapter.go`. Read the methods you touch first.
 
-1. **Isolate headless jobs.** A headless command, foreman turns included, runs on what brigada gives it plus the user's sign-in. No personal plugin, hook, instruction, memory or settings file may reach it. A CLI that cannot be isolated refuses every job with a `*SettingError` before any process starts.
+1. **Isolate headless jobs.** A headless command, foreman turns included, runs on what brigada gives it plus the user's sign-in. No personal plugin, hook, instruction, memory or settings file may reach it. A CLI that cannot be isolated refuses every job with a `*SettingError` before any process starts. The one exception is claude on macOS without a `CLAUDE_CODE_OAUTH_TOKEN`, which keeps the user's own configuration directory so that it finds the Keychain sign-in (`.brigada/areas/adapters/decisions/0002-claude-darwin-token-isolates.md`). Do not extend it to another harness or system without a decision of its own.
 2. **Leave the attach alone.** `AttachCommand` is the user's own session with their own configuration. A headless change alters it only when the spec says so.
 3. **Never leak.** Add none of brigada's own secrets to a job's environment. A `SettingError` names the variable and the way back, never the value.
 4. **Drop nothing silently.** When the CLI cannot honour something the job asked for, refuse it or report it through `CommandNoter` or `EffortNoter`. Fields whose comment in `Job` says an adapter may ignore them are exempt.

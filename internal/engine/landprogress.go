@@ -165,8 +165,12 @@ func landBatchProgressTx(tx *sql.Tx, job int64) (map[int64]landProgress, error) 
 // stands as its own failure, a stored skip leaves it waiting, and a stored
 // publication intent requeues it — released for the next batch, whose
 // runner reconciles it from the remote, since its push may have published
-// — so only a member with no progress takes the error. requeued reports
-// that the member keeps its released gate for that next batch.
+// — so only a member with no progress takes the error. A check that could
+// not run (§5.5) is the exception: its attempt read the remote and
+// reconciled every published member before it checked, so an intent left by
+// an earlier attempt's rejected push publishes nothing and the member takes
+// the error. requeued reports that the member keeps its released gate for
+// that next batch.
 func (e *Engine) settleUnreportedTx(tx *sql.Tx, mj *jobRow, prog map[int64]landProgress, c Completion, now time.Time) (requeued bool, err error) {
 	p, ok := prog[mj.TaskID]
 	switch {
@@ -174,7 +178,7 @@ func (e *Engine) settleUnreportedTx(tx *sql.Tx, mj *jobRow, prog map[int64]landP
 		return false, e.landMemberOutcomeTx(tx, mj, p.result, nil, now)
 	case ok && p.outcome == landMemberDropped:
 		return true, nil // waits, done, for its dependency's landing (§6.3)
-	case ok && p.intent != "":
+	case ok && p.intent != "" && c.ErrorKind != ErrorKindCheckEnv:
 		return true, nil
 	}
 	return false, e.landErrorTx(tx, mj, c, now)

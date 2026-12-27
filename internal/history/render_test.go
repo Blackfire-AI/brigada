@@ -205,6 +205,29 @@ func TestStoppedWorkWording(t *testing.T) {
 	}
 }
 
+// TestCheckEnvWorkWording: the task_failed of a run whose check could not
+// run (§5.5) names the finished work, never a stopped run's, with the same
+// columns and work= as any branch on the event.
+func TestCheckEnvWorkWording(t *testing.T) {
+	it := Item{Type: TypeEvent, Kind: "task_failed", TaskID: 7,
+		Payload: []byte(`{"status":"needs_foreman","reason":"the check could not run: exit 75 on 3 runs","error_kind":"check_env","branch":"brigada/task-7","files_changed":3,"lines_added":120,"lines_removed":8}`)}
+	clock := func(s string) string { return s }
+	size := "branch brigada/task-7 (3 files changed, +120/-8 against the base)"
+	words := "#7 failed; the finished work, not checked, is on " + size
+	if got, _ := EventWords(it, clock); got != words {
+		t.Errorf("words = %q, want %q", got, words)
+	}
+	if got, _ := EventColumns(it, clock); got.What != "failed" || got.Subject != size {
+		t.Errorf("columns = %+v", got)
+	}
+	if got, want := summary(it), "status=needs_foreman reason=the check could not run: exit 75 on 3 runs work="+size; got != want {
+		t.Errorf("summary = %q, want %q", got, want)
+	}
+	if got, want := readableDetail(it, clock), words+": status=needs_foreman reason=the check could not run: exit 75 on 3 runs"; got != want {
+		t.Errorf("readable = %q, want %q", got, want)
+	}
+}
+
 // TestReadableStoppedRunFailure: the readable line names the stopped run's
 // branch and size once, in its words.
 func TestReadableStoppedRunFailure(t *testing.T) {

@@ -205,7 +205,7 @@ func (e *Engine) recordLandedTx(tx *sql.Tx, repoURL, branch string, landed []Lan
 	// landings blamed (issue #116): their causes end, so a recurrence
 	// wakes anew.
 	if len(newLanded) > 0 {
-		if err := e.recoverLandEnvCausesTx(tx, project, now); err != nil {
+		if err := e.recoverLandEnvCausesTx(tx, project, false, now); err != nil {
 			return err
 		}
 	}

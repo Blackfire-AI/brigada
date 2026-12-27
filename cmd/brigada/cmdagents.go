@@ -256,7 +256,25 @@ func supersededPairs(offered []string, registered []agentSpec) map[string]string
 	return out
 }
 
-// agentsHint is the one to two lines status and top show when the CLIs offer
+// splitSuperseded divides the superseded registered pairs, each group sorted:
+// update holds those brigada agents update rewrites, retire those whose newer
+// pair is already registered, which only brigada agents remove settles.
+func splitSuperseded(superseded map[string]string, registered []agentSpec) (update, retire []string) {
+	have := map[string]bool{}
+	for _, spec := range registered {
+		have[agentPair(spec)] = true
+	}
+	for _, oldPair := range slices.Sorted(maps.Keys(superseded)) {
+		if have[superseded[oldPair]] {
+			retire = append(retire, oldPair)
+		} else {
+			update = append(update, oldPair)
+		}
+	}
+	return update, retire
+}
+
+// agentsHint is the one to three lines status and top show when the CLIs offer
 // models no agent registers or when a newer model version replaces registered
 // ones, or "" when there is none to say. It never runs a CLI on its own: with
 // refresh it lists again when the cache is missing or older than the TTL, and
@@ -273,7 +291,8 @@ func agentsHint(ctx context.Context, rt *runtime, refresh bool) string {
 	if !ok {
 		return ""
 	}
-	d := diffAgents(cache.offer(), registeredAgents(lines))
+	registered := registeredAgents(lines)
+	d := diffAgents(cache.offer(), registered)
 	var hint []string
 	if n := len(d.unregistered); n > 0 {
 		noun := "models"
@@ -282,12 +301,24 @@ func agentsHint(ctx context.Context, rt *runtime, refresh bool) string {
 		}
 		hint = append(hint, fmt.Sprintf("%d %s your harnesses offer but no agent registers: brigada agents", n, noun))
 	}
-	if n := len(d.superseded); n > 0 {
+	update, retire := splitSuperseded(d.superseded, registered)
+	if n := len(update); n > 0 {
 		runs := fmt.Sprintf("%d agents run", n)
 		if n == 1 {
 			runs = "1 agent runs"
 		}
 		hint = append(hint, runs+" a model a newer version replaces: brigada agents update")
+	}
+	if n := len(retire); n > 0 {
+		runs := fmt.Sprintf("%d agents run models whose newer versions are", n)
+		if n == 1 {
+			runs = "1 agent runs a model whose newer version is"
+		}
+		commands := make([]string, n)
+		for i, pair := range retire {
+			commands[i] = "brigada agents remove " + pair
+		}
+		hint = append(hint, runs+" already registered: "+strings.Join(commands, ", "))
 	}
 	return strings.Join(hint, "\n")
 }
@@ -926,7 +957,7 @@ type agentsUpdateCandidate struct {
 func runAgentsUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("agents update",
 		"brigada agents update [--yes] [--dry-run] [--foremen] [--now]",
-		"Move registered agents to the newer model of their line the CLIs list: rewrite each superseded line of the agents file in place, keeping every other line, name the projects whose foreman is on a moved pair, and restart the runner to serve the new models.")
+		"Move registered agents to the newer model of their line the CLIs list: rewrite each superseded line of the agents file in place, keeping every other line, skip an agent whose newer model is already registered and say that brigada agents remove retires it, name the projects whose foreman is on a moved pair, and restart the runner to serve the new models.")
 	stderr = commandStderr(stderr, fs.Name())
 	common := addCommon(fs)
 	yes := fs.Bool("yes", false, "apply every update without prompting")
@@ -962,20 +993,16 @@ func runAgentsUpdate(ctx context.Context, args []string, stdout, stderr io.Write
 		fmt.Fprintln(stdout, "No agent runs a model a newer version replaces.")
 		return 0
 	}
-	// Every candidate is built and validated before anything is printed or
-	// written: one refusal fails the command with the file untouched. stay
-	// holds the pairs the file registers once the candidates so far are
-	// applied, so a rewrite never duplicates a line that stays. claimed
-	// holds the pairs accepted candidates so far claim, each mapped to the
-	// old pair that claimed it, so a collision between two candidates is
-	// told apart from a target the file itself registers.
-	stay := map[string]bool{}
+	// A pair whose newer pair is already registered has nothing to rewrite to:
+	// it is skipped and left to agents remove. Every other candidate is built
+	// and validated before anything is printed or written: one refusal fails
+	// the command with the file untouched. claimed holds the pairs the
+	// candidates so far claim, each mapped to the old pair that claimed it,
+	// so two candidates never write the same line twice.
+	update, retire := splitSuperseded(d.superseded, registered)
 	claimed := map[string]string{}
-	for _, spec := range registered {
-		stay[agentPair(spec)] = true
-	}
 	var candidates []agentsUpdateCandidate
-	for _, oldPair := range slices.Sorted(maps.Keys(d.superseded)) {
+	for _, oldPair := range update {
 		newPair := d.superseded[oldPair]
 		// A line the runner can no longer parse registers nothing here and
 		// is left alone. onPair counts the lines that register the old
@@ -999,9 +1026,6 @@ func runAgentsUpdate(ctx context.Context, args []string, stdout, stderr io.Write
 		}
 		if first, done := claimed[newPair]; done {
 			return fail(stderr, fmt.Errorf("%s and %s both update to %s; remove one line and run again", first, oldPair, newPair))
-		}
-		if stay[newPair] {
-			return fail(stderr, fmt.Errorf("agent %s is already registered; edit its line in %s to change it", newPair, initHomePath(filepath.Join(dir, "agents"))))
 		}
 		// The model is the pair's part after the first slash, so an
 		// opencode provider/model keeps its own slash.
@@ -1036,8 +1060,6 @@ func runAgentsUpdate(ctx context.Context, args []string, stdout, stderr io.Write
 			}
 			c.newLine, c.effortDropped = without, effort
 		}
-		delete(stay, oldPair)
-		stay[newPair] = true
 		claimed[newPair] = oldPair
 		candidates = append(candidates, c)
 	}
@@ -1089,6 +1111,9 @@ func runAgentsUpdate(ctx context.Context, args []string, stdout, stderr io.Write
 				fmt.Fprintf(stdout, "      with --foremen: switches the foreman to %s%s\n", c.newPair, effortOutcome(c.newPair, f.effort))
 			}
 		}
+	}
+	for _, oldPair := range retire {
+		fmt.Fprintf(stdout, "%s is superseded by %s, which is already registered: skipped; brigada agents remove %s retires it\n", oldPair, d.superseded[oldPair], oldPair)
 	}
 	if *dryRun {
 		for _, c := range candidates {

@@ -85,9 +85,14 @@ func TestJobMarkCallers(t *testing.T) {
 	if got := calls("jobrun.go", envs); len(got) != 0 {
 		t.Errorf("jobrun.go calls %q, want none: the worker check is marked through checkInSlot", got)
 	}
-	for _, file := range []string{"jobrun.go", "land.go"} {
-		if got := calls(file, `r\.checkInSlot\(`); len(got) != 1 {
-			t.Errorf("%s: calls of checkInSlot %q, want exactly one: the check this call site runs", file, got)
+	// Both checks reach the helper through the rerun layer (checkrerun.go).
+	for file, want := range map[string]string{
+		"jobrun.go":     "r.checkWithReruns(",
+		"checkrerun.go": "r.checkInSlot(",
+		"land.go":       "r.checkWithReruns(",
+	} {
+		if got := calls(file, `r\.(checkInSlot|checkWithReruns)\(`); len(got) != 1 || got[0] != want {
+			t.Errorf("%s: check calls %q, want exactly one %q", file, got, want)
 		}
 	}
 }

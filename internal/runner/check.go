@@ -75,7 +75,8 @@ func noteTimeout(res CheckResult, timeout time.Duration) CheckResult {
 
 // CheckResult is what the runner reports about a check it ran (§5.5):
 // the exit code, whether the timeout cut it short, and the last of its
-// output. A non-zero exit is a failed check whatever it printed.
+// output. A non-zero exit is a failed check whatever it printed, except the
+// code a check says with that it could not run (couldNotRun).
 type CheckResult struct {
 	ExitCode int    `json:"exit_code"`
 	TimedOut bool   `json:"timed_out"`

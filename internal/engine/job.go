@@ -75,8 +75,8 @@ type jobRow struct {
 	DropWaitingCommit string
 	// SeedBranch is the branch a restart's fresh work job or an answer's
 	// fix job starts its worktree from instead of the task's base (§5.6,
-	// §5.4): the stopped run's pushed branch or the asking run's salvage.
-	// '' for every other job.
+	// §5.4): the stopped run's pushed branch, a continue restart's, or the
+	// asking run's salvage. '' for every other job.
 	SeedBranch string
 	// Round is the rounds budget the job spent (§7, §6.1): fix_rounds,
 	// review_rounds, conflict_rounds, restart, or '' for none.

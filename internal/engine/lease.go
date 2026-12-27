@@ -110,8 +110,8 @@ type LeaseGrant struct {
 	// every other job.
 	ConflictRef string
 	// SeedBranch is, for a restart's work job or an answer's fix job, the
-	// stopped run's pushed branch or the asking run's salvage (§5.6, §5.4):
-	// the worktree starts at its head instead of BaseRef's, while BaseRef
+	// stopped run's pushed branch, a continue restart's, or the asking
+	// run's salvage (§5.6, §5.4): the worktree starts at its head instead of BaseRef's, while BaseRef
 	// stays the task's base. Empty for every other job.
 	SeedBranch string
 	// IsAnswer marks the fix job that carries the foreman's answer (§3):

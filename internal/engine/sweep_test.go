@@ -68,7 +68,7 @@ func TestSweepHardCaps(t *testing.T) {
 		{KindReview, 25 * time.Minute},
 	} {
 		t.Run(string(tc.kind), func(t *testing.T) {
-			e := newEnvCfg(t, func(c *Config) { c.LeaseTTL = time.Hour })
+			e := newEnvCfg(t, func(c *Config) { c.LeaseTTL = 2 * time.Hour })
 			p := e.work()
 			p.Kind = tc.kind
 			p.Mode = ModeSession
@@ -107,7 +107,7 @@ func TestSweepHardCaps(t *testing.T) {
 	t.Run("foreman cap from config", func(t *testing.T) {
 		e := newEnvCfg(t, func(c *Config) {
 			c.HardCaps = map[Kind]time.Duration{KindForeman: 5 * time.Minute}
-			c.LeaseTTL = time.Hour // the cap fires, not the expiry
+			c.LeaseTTL = 2 * time.Hour // the cap fires, not the expiry
 		})
 		e.seedAgent(e.runner1, "claude", "claude", "sonnet", "claude") // the project's foreman pair
 		r := e.submit(e.foremanTurn())
@@ -128,7 +128,7 @@ func TestSweepHardCaps(t *testing.T) {
 		// The lease must outlive the wakeful run-up, so the hard cap —
 		// not the lease expiry or the queue TTL — is what the heartbeat's
 		// own sweep does.
-		e := newEnvCfg(t, func(c *Config) { c.LeaseTTL = time.Hour })
+		e := newEnvCfg(t, func(c *Config) { c.LeaseTTL = 2 * time.Hour })
 		r := e.submit(e.work())
 		g := e.leaseAny(e.runner1)
 		// Wakefully to just under the cap, then one small gap past it, so
@@ -161,7 +161,7 @@ func TestSweepHardCaps(t *testing.T) {
 func TestSweepHardCapFromCurrentLease(t *testing.T) {
 	whole := DefaultConfig().HardCaps[KindWork] + fixtureCheck
 	ttl := DefaultConfig().LeaseTTL
-	e := newEnv(t) // default 90 s LeaseTTL, 45 m work cap plus the check's 10 m
+	e := newEnv(t) // default 90 s LeaseTTL, 45 m work cap plus the check's 36 m
 	r := e.submit(e.work())
 	e.leaseAny(e.runner1)
 	firstAt := e.str("SELECT first_leased FROM jobs WHERE id = ?", r.JobID)
@@ -193,7 +193,7 @@ func TestSweepHardCapFromCurrentLease(t *testing.T) {
 		fmtTime(e.clock.Now().Add(whole+time.Hour)), r.JobID)
 
 	// Past the first lease's whole cap — the re-lease is 91 s in, so
-	// 54 m more is 55 m 31 s from the first lease, past its cap — but
+	// 80 m more is 81 m 31 s from the first lease, past its cap — but
 	// inside the re-lease's: the sweep and the heartbeat leave it alone.
 	e.elapse(44*time.Minute + fixtureCheck)
 	if rep := e.mustSweep(); len(rep.HardCapped) != 0 {
@@ -208,7 +208,7 @@ func TestSweepHardCapFromCurrentLease(t *testing.T) {
 
 	// The full cap after the re-lease still kills it, banking the
 	// lapsed lease up to its expiry and the re-lease up to the cap.
-	e.clock.Advance(2 * time.Minute) // the re-lease is 56 m in, past its 55 m cap
+	e.clock.Advance(2 * time.Minute) // the re-lease is 82 m in, past its 81 m cap
 	rep := e.mustSweep()
 	if !slices.Contains(rep.HardCapped, r.JobID) {
 		t.Fatalf("sweep report hard-capped = %v, want job %d", rep.HardCapped, r.JobID)
@@ -259,7 +259,7 @@ func TestSweepQueueTTL(t *testing.T) {
 // other — the lease would never give it the job — so that job keeps the
 // plain TTL, while a job pinned to the polled harness keeps waiting.
 func testSweepQueueTTLNarrowedPoll(t *testing.T) {
-	e := newEnvCfg(t, func(c *Config) { c.LeaseTTL = time.Hour })
+	e := newEnvCfg(t, func(c *Config) { c.LeaseTTL = 2 * time.Hour })
 	e.seedAgent(e.runner1, "claude", "claude", "sonnet", "work")
 	e.seedAgent(e.runner1, "codex", "codex", "gpt", "other")
 	e.submit(e.work())
@@ -300,7 +300,7 @@ func testSweepQueueTTLNarrowedPoll(t *testing.T) {
 // runner-layer hold, and is parked only after a slot has been free for
 // the whole TTL. A job no runner can serve keeps the plain TTL.
 func testSweepQueueTTLBusyRunner(t *testing.T) {
-	e := newEnvCfg(t, func(c *Config) { c.LeaseTTL = time.Hour })
+	e := newEnvCfg(t, func(c *Config) { c.LeaseTTL = 2 * time.Hour })
 	e.seedAgent(e.runner1, "claude", "claude", "sonnet", "work")
 	e.submit(e.work())
 	g := e.leaseAny(e.runner1)
@@ -392,7 +392,7 @@ func checkSweptTaskParked(t *testing.T, e *env) {
 
 // TestSweepHardCapParksTask: a hard-capped task job parks its task.
 func TestSweepHardCapParksTask(t *testing.T) {
-	e := newEnvCfg(t, func(c *Config) { c.LeaseTTL = time.Hour }) // the cap fires, not the expiry
+	e := newEnvCfg(t, func(c *Config) { c.LeaseTTL = 2 * time.Hour }) // the cap fires, not the expiry
 	r := e.submit(e.work())
 	if g := e.leaseAny(e.runner1); g == nil {
 		t.Fatal("nothing to lease")

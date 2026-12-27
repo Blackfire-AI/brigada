@@ -781,9 +781,9 @@ type TaskRestartResult struct {
 // verbatim when there is one. stopRunning also restarts a task whose job
 // is live: a running job stops keeping its branch, and its end queues
 // the fresh attempt seeded from it. continueStopped starts the fresh
-// attempt from the pushed branch of the time-capped or stalled run that
-// parked the task, and is refused for a task not parked by such a run.
-// idemKey as in Answer.
+// attempt from the pushed branch of the time-capped or stalled run, or
+// of the check that could not run, that parked the task, and is refused
+// for any other park. idemKey as in Answer.
 func (c *Client) RestartTask(ctx context.Context, task int64, note string, stopRunning, continueStopped bool, idemKey string) (TaskRestartResult, error) {
 	var out taskRestartResponse
 	path := "/v1/tasks/" + strconv.FormatInt(task, 10) + "/restart"

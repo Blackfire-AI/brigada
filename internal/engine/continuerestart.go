@@ -12,17 +12,20 @@ import (
 )
 
 // The continue-from-stopped-run restart (§5.6): task_restart with the
-// continue option on a task a time-capped or stalled run parked. The
-// fresh attempt is seeded from what that run pushed — the result branch
-// its stalled completion names, or, for a run the branch guard refused,
-// the salvage branch the runner pushed its work to — through the same
-// seed a stop-running restart uses. Never automatic: the foreman asks.
+// continue option on a task parked by a time-capped or stalled run, or by
+// a run whose check could not run (§5.5). The fresh attempt is seeded from
+// what that run pushed — the result branch its stalled completion names,
+// for a run the branch guard refused the salvage branch the runner pushed
+// its work to, or the published branch the check_env park's task_failed
+// names — through the same seed a stop-running restart uses. Never
+// automatic: the foreman asks.
 
 // RestartOptions are task_restart's options (§5.6).
 type RestartOptions struct {
-	// Continue starts the fresh attempt from the stopped run's pushed
+	// Continue starts the fresh attempt from the parking run's pushed
 	// work instead of the task's base. Valid only for a task parked by a
-	// time-capped or stalled run that pushed work; refused otherwise.
+	// time-capped or stalled run, or a check that could not run, that
+	// pushed work; refused otherwise.
 	Continue bool
 	// StopRunning restarts a task whose job is still live (§5.6), as
 	// RestartTaskStopRunning describes; it never combines with Continue.
@@ -110,11 +113,16 @@ type diffstatFields struct {
 // on and its size, for the task_failed payload (§5.6): the result branch
 // a stopped completion names, with the diffstat the runner computed; or,
 // for a stopped run the branch guard refused, the salvage branch its
-// error names — the size is in the error's words then. Empty for any
-// other completion, and for a stopped run that pushed nothing.
+// error names — the size is in the error's words then. A run whose check
+// could not run (§5.5) names its published branch and size on the
+// completion itself. Empty for any other completion, and for a stopped run
+// that pushed nothing.
 func stoppedRunWork(job *jobRow, c Completion) (string, diffstatFields) {
 	if job.Kind != KindWork && job.Kind != KindFix {
 		return "", diffstatFields{}
+	}
+	if c.Error != "" && c.ErrorKind == ErrorKindCheckEnv {
+		return c.Branch, diffstatFields{Files: c.FilesChanged, Added: c.LinesAdded, Removed: c.LinesRemoved}
 	}
 	if isStopOutcome(c.Outcome) {
 		var wr struct {
@@ -161,27 +169,28 @@ type continueSeed struct {
 
 // continueSeedTx finds the branch a continue restart of the task seeds
 // from (§5.6). The task must be parked, and parked by a task_failed
-// whose job is a work or fix run the runner stopped — time-capped or
-// stalled — and that left work: the branch its stalled completion
-// pushed, or the salvage branch a branch-guard refusal of it names.
-// Anything else refuses with the reason.
+// whose job is a work or fix run that left work: one the runner stopped —
+// time-capped or stalled — with the branch its stalled completion pushed,
+// or the salvage branch a branch-guard refusal of it names; or one whose
+// check could not run, with the branch the task_failed names. Anything
+// else refuses with the reason.
 func continueSeedTx(tx *sql.Tx, project, taskID int64) (continueSeed, error) {
 	if err := parkedTaskTx(tx, project, taskID); err != nil {
 		return continueSeed{}, err
 	}
-	var kind string
+	var kind, payload string
 	var jobID int64
 	kinds := "'" + strings.Join(parkingEventKinds, "', '") + "'"
-	err := tx.QueryRow(`SELECT kind, COALESCE(job_id, 0) FROM events
+	err := tx.QueryRow(`SELECT kind, COALESCE(job_id, 0), payload FROM events
 		WHERE task_id = ? AND kind IN (`+kinds+`)
-		ORDER BY id DESC LIMIT 1`, taskID).Scan(&kind, &jobID)
+		ORDER BY id DESC LIMIT 1`, taskID).Scan(&kind, &jobID, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return continueSeed{}, fmt.Errorf("task %d is parked with no parking event", taskID)
 	}
 	if err != nil {
 		return continueSeed{}, fmt.Errorf("read what parked task %d: %w", taskID, err)
 	}
-	notStopped := fmt.Errorf("task %d is parked by %s, not by a time-capped or stalled run: there is no stopped run to continue; restart it without continue", taskID, kind)
+	notStopped := fmt.Errorf("task %d is parked by %s, not by a time-capped or stalled run or a check that could not run: there is no run to continue; restart it without continue", taskID, kind)
 	if kind != evTaskFailed || jobID == 0 {
 		return continueSeed{}, notStopped
 	}
@@ -191,6 +200,16 @@ func continueSeedTx(tx *sql.Tx, project, taskID int64) (continueSeed, error) {
 	}
 	if job == nil || (job.Kind != KindWork && job.Kind != KindFix) {
 		return continueSeed{}, notStopped
+	}
+	var p eventPayload
+	if err := json.Unmarshal([]byte(payload), &p); err != nil {
+		return continueSeed{}, fmt.Errorf("read the parking event of task %d: %w", taskID, err)
+	}
+	if p.ErrorKind == ErrorKindCheckEnv {
+		if p.Branch == "" {
+			return continueSeed{}, fmt.Errorf("task %d's check could not run (job %d) and the run published no branch to continue from; restart it without continue", taskID, jobID)
+		}
+		return continueSeed{Branch: p.Branch}, nil
 	}
 	noWork := fmt.Errorf("task %d's stopped run (job %d) pushed no work to continue from; restart it without continue", taskID, jobID)
 	switch job.Status {
@@ -210,7 +229,7 @@ func continueSeedTx(tx *sql.Tx, project, taskID int64) (continueSeed, error) {
 		}
 		_ = json.Unmarshal([]byte(job.Result), &stored)
 		if errKind != ErrorKindBranchGuard || !strings.Contains(stored.Error, StoppedRunText) {
-			return continueSeed{}, fmt.Errorf("task %d is parked by a failed run (job %d), not a time-capped or stalled one: there is no stopped run to continue; restart it without continue", taskID, jobID)
+			return continueSeed{}, fmt.Errorf("task %d is parked by a failed run (job %d), not a time-capped or stalled one or a check that could not run: there is no run to continue; restart it without continue", taskID, jobID)
 		}
 		branch := stoppedSalvage(job, errKind, stored.Error)
 		if branch == "" {

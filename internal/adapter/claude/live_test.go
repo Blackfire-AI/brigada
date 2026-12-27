@@ -14,9 +14,10 @@ package claude
 // stand-in's claude home and never reads it. Both variables start with
 // BRIGADA_ and so never reach the CLI. A missing binary, a CLI that is
 // not signed in or a provider's limit refusal skips the test with its
-// kind named: not proven live is not a failure. On macOS the test skips:
-// a headless job there keeps the user's own directory, so there is no
-// isolation to prove.
+// kind named: not proven live is not a failure. On macOS the test skips
+// unless CLAUDE_CODE_OAUTH_TOKEN is set: without a token a headless job
+// there keeps the user's own directory, so there is no isolation to
+// prove.
 
 import (
 	"bytes"
@@ -119,8 +120,8 @@ func TestLiveHeadlessJobLoadsNoPersonalConfig(t *testing.T) {
 	if binary == "" {
 		t.Skip("BRIGADA_TEST_CLAUDE names no claude binary; no session started")
 	}
-	if runtime.GOOS == "darwin" {
-		t.Skip("a headless claude job on macOS keeps the user's own configuration directory; no isolation to prove")
+	if runtime.GOOS == "darwin" && os.Getenv("CLAUDE_CODE_OAUTH_TOKEN") == "" {
+		t.Skip("a headless claude job on macOS without a sign-in token keeps the user's own configuration directory; no isolation to prove")
 	}
 	binPath := binary
 	if !strings.ContainsRune(binary, filepath.Separator) {

@@ -1,18 +1,19 @@
 // Package claude drives the Claude Code CLI headless (design §5.2):
 // one run per job, `claude -p` with stream-json output, resumed by
-// session id when the job carries one. Everywhere but on macOS a
-// headless job runs with CLAUDE_CONFIG_DIR naming a brigada-owned
+// session id when the job carries one. Everywhere but on macOS without
+// a sign-in token a headless job runs with CLAUDE_CONFIG_DIR naming a brigada-owned
 // directory (internal/adapter/harnesshome) that holds two links to
 // the user's sign-in file and session store and nothing of the user's
 // settings, plugins, hooks, instructions or skills, so the user's own
 // configuration is out of reach of a repository job, while brigada's
 // own BRIGADA_ share is taken back out of the environment. The
-// sign-in is still the user's: the linked file, or the key variables
-// of the ambient environment. On macOS the CLI keeps the sign-in in
+// sign-in is still the user's: the linked file, or the sign-in
+// variables of the environment. On macOS the CLI keeps the sign-in in
 // the Keychain, under an entry keyed to the configuration directory,
-// so a headless claude job there keeps the user's own directory and
-// still loads the user's claude settings, plugins, hooks and
-// instructions; the flags are the same on every system. The
+// so a headless claude job there with no CLAUDE_CODE_OAUTH_TOKEN keeps
+// the user's own directory and loads the user's claude settings,
+// plugins, hooks and instructions; with a token it runs in the
+// brigada-owned directory. The flags are the same on every system. The
 // interactive attach keeps the user's own directory and
 // configuration, whose settings it loads.
 package claude
@@ -56,16 +57,33 @@ type Adapter struct {
 	goos string
 }
 
-// keepsUserHome reports whether a headless job runs on the user's own
+// keepsUserHome reports whether the headless job runs on the user's own
 // claude configuration directory instead of a brigada-owned one: on
-// macOS, where the CLI's sign-in is a Keychain entry keyed to that
-// directory, so a job on another directory finds no sign-in.
-func (a *Adapter) keepsUserHome() bool {
+// macOS without a sign-in token, where the CLI's sign-in is a Keychain
+// entry keyed to that directory, so a job on another directory finds no
+// sign-in. The runner applies job.Env over the ambient environment, so
+// the token is read from the two in that order.
+func (a *Adapter) keepsUserHome(job adapter.Job) bool {
 	goos := a.goos
 	if goos == "" {
 		goos = runtime.GOOS
 	}
-	return goos == "darwin"
+	return goos == "darwin" && !hasOAuthToken(append(os.Environ(), job.Env...))
+}
+
+// oauthTokenVar is the variable that carries a claude sign-in token.
+const oauthTokenVar = "CLAUDE_CODE_OAUTH_TOKEN"
+
+// hasOAuthToken reports whether env's effective value of oauthTokenVar,
+// that of its last entry, is non-empty.
+func hasOAuthToken(env []string) bool {
+	set := false
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, oauthTokenVar+"="); ok {
+			set = v != ""
+		}
+	}
+	return set
 }
 
 // readScopeOn reports whether a foreman session installs the read-scope
@@ -173,18 +191,18 @@ func (a *Adapter) ProbeCommand(ctx context.Context) *exec.Cmd {
 // every BRIGADA_-prefixed variable is dropped, so no runner token or
 // engine secret rides along.
 //
-// On macOS that set is the whole environment: an ambient
-// CLAUDE_CONFIG_DIR passes through unchanged, none is added when none is
-// set, and no brigada-owned directory is made. The CLI keeps the sign-in
-// in the Keychain there, under an entry keyed to the configuration
-// directory (its documentation; not tried on a Mac), so a job on another
-// directory would find no sign-in. A headless job on macOS therefore
-// still loads the user's claude settings, plugins, hooks and
-// instructions through --setting-sources user; the flags below are the
-// same and bind it as elsewhere.
+// On macOS with no CLAUDE_CODE_OAUTH_TOKEN, in job.Env or else in the
+// ambient environment (an empty value is none), that set is the whole
+// environment: an ambient CLAUDE_CONFIG_DIR passes through unchanged,
+// none is added when none is set, and no brigada-owned directory is
+// made. The CLI keeps the sign-in in the Keychain there, under an entry
+// keyed to the configuration directory, so a job on another directory
+// would find no sign-in. Such a job therefore loads the user's claude
+// settings, plugins, hooks and instructions through --setting-sources
+// user; the flags below are the same and bind it as elsewhere.
 //
-// On every other system every headless kind runs with
-// CLAUDE_CONFIG_DIR naming a brigada-owned directory
+// On macOS with a token, and on every other system, every headless
+// kind runs with CLAUDE_CONFIG_DIR naming a brigada-owned directory
 // (internal/adapter/harnesshome) that holds two links,
 // .credentials.json to the user's sign-in file and projects to the
 // session store, each made only while its target exists, and nothing
@@ -197,20 +215,20 @@ func (a *Adapter) ProbeCommand(ctx context.Context) *exec.Cmd {
 // ambient entry is dropped and the adapter's appended once, and an
 // error ensuring the directory fails the command with the path named.
 // The sign-in is still the user's — the linked credential file or the
-// key variables of the ambient environment — while the interactive
+// sign-in variables of the environment — while the interactive
 // attach keeps the user's own CLAUDE_CONFIG_DIR and configuration.
 // .claude.json follows CLAUDE_CONFIG_DIR (settled live on claude
 // 2.1.350, which created <CLAUDE_CONFIG_DIR>/.claude.json and left
 // <HOME>/.claude.json's existence, mtime and size unchanged), so the
 // job's global CLI state stays in the brigada directory too. A live
-// worker run of claude 2.1.350 on this layout ended with a success
-// result line through the linked sign-in, ran no planted SessionStart
-// hook, printed none of the planted canary sentence or skill, plugin,
-// agent or rule names, and left its transcript under
-// <HOME>/.claude/projects through the projects link, with only the
-// two links and the CLI's own runtime state (.claude.json,
-// .last-cleanup, backups/, plugins/, sessions/) in the brigada
-// directory and no process left behind.
+// worker run of claude 2.1.350 on Linux on this layout ended with a
+// success result line through the linked sign-in, ran no planted
+// SessionStart hook, printed none of the planted canary sentence or
+// skill, plugin, agent or rule names, and left its transcript under
+// <HOME>/.claude/projects through the projects link, with only the two
+// links and the CLI's own runtime state (.claude.json, .last-cleanup,
+// backups/, plugins/, sessions/) in the brigada directory and no
+// process left behind.
 func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*exec.Cmd, error) {
 	binary := a.Binary
 	if binary == "" {
@@ -293,7 +311,7 @@ func (a *Adapter) Command(job adapter.Job, workdir, resumeSessionID string) (*ex
 		args = append(args, "--add-dir", dir)
 	}
 	env := workerEnv(os.Environ())
-	if !a.keepsUserHome() {
+	if !a.keepsUserHome(job) {
 		// The user's claude home is read from the ambient environment before
 		// CLAUDE_CONFIG_DIR gives the command the brigada-owned one.
 		user, err := userClaudeHome()
@@ -424,8 +442,8 @@ const envPrefix = "BRIGADA_"
 // brigada-prefixed. What is left is the machine's and the CLI's own —
 // PATH, HOME, the vendor's tokens, and the ambient CLAUDE_CONFIG_DIR
 // when one is set — which the worker needs to run and to push (§5.3).
-// On macOS Command runs a headless job on this set as it is;
-// elsewhere it adds the brigada-owned configuration directory after
+// On macOS without a sign-in token Command runs a headless job on this
+// set as it is; otherwise it adds the brigada-owned configuration directory after
 // this set, dropping that ambient CLAUDE_CONFIG_DIR entry and
 // appending the brigada directory's once; AttachCommand builds on
 // this set alone and keeps the user's own CLAUDE_CONFIG_DIR.
@@ -462,7 +480,7 @@ func userClaudeHome() (string, error) {
 	return filepath.Join(home, ".claude"), nil
 }
 
-// headlessEnv is workerEnv's set for a headless job off macOS, which
+// headlessEnv is workerEnv's set for an isolated headless job, which
 // runs with CLAUDE_CONFIG_DIR naming home, the brigada-owned
 // directory: the ambient entry of CLAUDE_CONFIG_DIR, which names the
 // user's, is dropped and the adapter's own appended once, so the
@@ -708,12 +726,30 @@ var errorPhrases = []adapter.ErrorPhrase{
 	// and Sonnet limits as applying only to requests to that model family.
 	{Kind: adapter.ErrLimit, Phrase: "hit your opus limit"},
 	{Kind: adapter.ErrLimit, Phrase: "hit your sonnet limit"},
+	// A login refresh that another process's lock held back
+	// (https://code.claude.com/docs/en/errors, read 2026-12-24: "This
+	// message doesn't mean your login was rejected", "usually transient;
+	// retry in a minute"), retried as infra with no strike. The page words
+	// the first two; the third is a CLI's wording of the same condition
+	// that the page does not list. They stand before the auth rows.
+	{Kind: adapter.ErrInfra, Phrase: "could not refresh your login because another claude code process is refreshing it"},
+	{Kind: adapter.ErrInfra, Phrase: "failed to refresh oauth token: another claude code process is refreshing it"},
+	{Kind: adapter.ErrInfra, Phrase: "oauth access token could not be refreshed: another claude code process is holding the refresh lock"},
 	// The CLI's login (§8): the agent is broken until a probe passes.
 	{Kind: adapter.ErrAuth, Phrase: "invalid api key"},
 	{Kind: adapter.ErrAuth, Phrase: "please run /login"},
 	{Kind: adapter.ErrAuth, Phrase: "not logged in"},
 	{Kind: adapter.ErrAuth, Phrase: "authentication"},
 	{Kind: adapter.ErrAuth, Phrase: "unauthorized"},
+	// A sign-in the service refused (https://code.claude.com/docs/en/errors,
+	// read 2026-12-24: "Your saved login is no longer valid", "the OAuth
+	// service rejected the stored refresh token", "this login reached its
+	// time limit"). Each is named with its cause, so that "Failed to
+	// authenticate" before a 5xx or a limit does not break the agent.
+	{Kind: adapter.ErrAuth, Phrase: "failed to authenticate: oauth session expired and could not be refreshed"},
+	{Kind: adapter.ErrAuth, Phrase: "failed to authenticate: oauth token revoked"},
+	{Kind: adapter.ErrAuth, Phrase: "failed to authenticate: this login reached its time limit"},
+	{Kind: adapter.ErrAuth, Phrase: "failed to authenticate. api error: 401 "},
 	// The vendor not answering (https://code.claude.com/docs/en/errors,
 	// read 2026-12-16), retried as infra with no strike: a 5xx answer
 	// ("Claude Code shows the status code and the API's error message for
@@ -784,9 +820,18 @@ var stderrPhrases = []adapter.ErrorPhrase{
 	// and Sonnet limits as applying only to requests to that model family.
 	{Kind: adapter.ErrLimit, Phrase: "hit your opus limit"},
 	{Kind: adapter.ErrLimit, Phrase: "hit your sonnet limit"},
+	// As in the broad table.
+	{Kind: adapter.ErrInfra, Phrase: "could not refresh your login because another claude code process is refreshing it"},
+	{Kind: adapter.ErrInfra, Phrase: "failed to refresh oauth token: another claude code process is refreshing it"},
+	{Kind: adapter.ErrInfra, Phrase: "oauth access token could not be refreshed: another claude code process is holding the refresh lock"},
 	{Kind: adapter.ErrAuth, Phrase: "invalid api key"},
 	{Kind: adapter.ErrAuth, Phrase: "please run /login"},
 	{Kind: adapter.ErrAuth, Phrase: "not logged in"},
+	// As in the broad table.
+	{Kind: adapter.ErrAuth, Phrase: "failed to authenticate: oauth session expired and could not be refreshed"},
+	{Kind: adapter.ErrAuth, Phrase: "failed to authenticate: oauth token revoked"},
+	{Kind: adapter.ErrAuth, Phrase: "failed to authenticate: this login reached its time limit"},
+	{Kind: adapter.ErrAuth, Phrase: "failed to authenticate. api error: 401 "},
 	// As in the broad table.
 	{Kind: adapter.ErrInfra, Phrase: "api error: 500 "},
 	{Kind: adapter.ErrInfra, Phrase: "api error: 502 "},

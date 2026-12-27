@@ -202,9 +202,10 @@ func resolveTrackerRef(refs map[string]string, host, name string, run SecretComm
 // envIsolationVars are the variables the isolation of a repository job
 // stands on (a repository job runs on what brigada gives it and the user's
 // sign-in, and loads no personal plugin, hook, instruction, memory file or
-// user settings file; a claude job on macOS is the exception, since its
-// Keychain sign-in is keyed to the configuration directory: it keeps the
-// user's own, and the names stay reserved there too). The adapters set a CLI's own
+// user settings file; a claude job on macOS without a sign-in token is
+// the exception, since its Keychain sign-in is keyed to the configuration
+// directory: it keeps the user's own, and the names stay reserved there
+// too). The adapters set a CLI's own
 // home and config variables — CLAUDE_CONFIG_DIR, CODEX_HOME and the rest — to a directory
 // of the job's, and a configured value rides last: the runner applies the
 // env.<harness>.<VAR> entries after the adapter built the command

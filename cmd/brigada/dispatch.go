@@ -26,7 +26,7 @@ var planCommands = map[string]command{
 
 var taskCommands = map[string]command{
 	"submit":  {name: "submit", description: "Submit one task directly, without the foreman.", run: runTaskSubmit},
-	"restart": {name: "restart", description: "Restart a parked task as a fresh attempt, optionally from its stopped run's pushed branch.", run: runTaskRestart},
+	"restart": {name: "restart", description: "Restart a parked task as a fresh attempt, optionally from the pushed branch of the run that parked it.", run: runTaskRestart},
 	"retire":  {name: "retire", description: "Retire tasks that will not land; their branches stay and their plans close.", run: runTaskRetire},
 }
 

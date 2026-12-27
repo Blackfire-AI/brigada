@@ -20,7 +20,7 @@ The chat and the headless turns are one transcript. Your next chat sees everythi
 Run `brigada` (or `brigada attach`) inside the repository. The foreman's own session opens in your terminal, and you talk with it until you leave the CLI.
 
 - **The project** is named by the repository's `origin` URL, or by its sole remote when it has no `origin`.
-- **The directory** is the foreman's reading checkout: a clone of your repository that brigada keeps under its state directory ([section 11](11-foreman-harness.md#11-the-foremans-harness)). The repository's own `CLAUDE.md`, `AGENTS.md` and `.claude/` load there as in any clone.
+- **The directory** is the foreman's reading checkout: a clone of your repository that brigada keeps under its state directory ([section 11](11-foreman-harness.md#11-the-foremans-harness)). The repository's own `CLAUDE.md`, `AGENTS.md` and `.claude/` load there as in any clone, except on opencode, which loads none of the repository's own instruction files ([section 11](11-foreman-harness.md#what-differs-between-the-foreman-harnesses)).
 - **No foreman yet:** attach tells you the `brigada project foreman` command to run first.
 - **One chat at a time.** Only one chat can be attached.
 - **A headless turn is running:** attach waits for it to finish. `brigada attach --force` cancels that turn instead.
@@ -294,11 +294,11 @@ A headless turn and an attached chat follow the same rules, with these differenc
 - A second restart before the stop completes is refused. Cancelling or retiring the task drops the restart.
 - `brigada history` shows the request as `task_stop_requested`.
 
-**`continue_stopped`** is for a task parked by a time-capped or stalled run that pushed work:
+**`continue_stopped`** is for a task parked by a time-capped or stalled run that pushed work, or by a [check that could not run](07-plans.md#a-check-that-could-not-run):
 
 - The fresh attempt starts from that run's pushed branch instead of the base. For a run the branch guard refused, that is its salvage branch.
 - The foreman weighs this by the branch and size that `task_failed` names in `status` and `history`.
-- It is refused when no such run parked the task or the run pushed no work. It cannot be combined with `stop_running`.
+- It is refused when the task was parked any other way or the run pushed no work. It cannot be combined with `stop_running`.
 
 The foreman picks by the state of the work:
 
@@ -306,15 +306,16 @@ The foreman picks by the state of the work:
 |---|---|
 | A run is on a wrong path, and its work is worth keeping | `task_restart` with `stop_running` |
 | The task is parked | a plain `task_restart` |
-| The task is parked by a stopped run that pushed work | `continue_stopped`, if it chooses to keep that work |
+| The task is parked by a stopped run or a check that could not run, with work pushed | `continue_stopped`, if it chooses to keep that work |
 | A hint for the next job is enough | a `plan_amend` note |
 
 #### Retrying a landing
 
-`land_retry` queues the landing of a parked task again. It works when the task was parked by a rejected push, an environment failure or a failed land check. The landing goes through the land rule, and every gate applies.
+`land_retry` queues the landing of a parked task again. It works when the task was parked by a rejected push, an [environment failure](05-landing.md#environment-failures) or a failed land check. The landing goes through the land rule, and every gate applies.
 
 - It answers `queued`, `held`, `stale_base` or `refused`.
 - It refuses a task whose landing is already recorded.
+- A land check that [could not run](07-plans.md#a-check-that-could-not-run) is an environment failure: retry the landing once the cause is gone. It does not count as a failed check.
 - A failed land check qualifies only when `check_log` shows the failure is unrelated to the task's diff, and for up to 3 failures on one approved head.
 - A conflict or a real check failure needs `task_restart`.
 

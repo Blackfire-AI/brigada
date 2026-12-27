@@ -88,7 +88,8 @@ type SubmitParams struct {
 	SkipLandReady bool
 	// SeedBranch is the branch a restart's work job or an answer's fix job
 	// starts its worktree from instead of the task's base (§5.6, §5.4): the
-	// stopped run's pushed branch or the asking run's salvage. '' otherwise.
+	// stopped run's pushed branch, a continue restart's, or the asking run's
+	// salvage. '' otherwise.
 	SeedBranch string
 	// ConflictRef is, for a conflict round's fix job (§7.1), the published
 	// ref the landing's squash conflicted on: the job's grant names it, and

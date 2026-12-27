@@ -80,8 +80,9 @@ Commands:
 	                debugging path).
 	task restart <task-id> [--note TEXT] [--continue-stopped]
 	                Restart a parked task as a fresh attempt; with
-	                --continue-stopped from its time-capped or stalled
-	                run's pushed branch instead of the base.
+	                --continue-stopped from the pushed branch of its
+	                time-capped or stalled run, or of a run whose check
+	                could not run, instead of the base.
 	task retire <task-id>... --reason TEXT
 	                Retire tasks that will not land: their jobs stop,
 	                their branches stay, a plan closes once nothing
@@ -143,7 +144,8 @@ Commands:
 	                serving it (--now).
 	agents update   Move registered agents to the newer model of their
 	                line the CLIs list (--yes, --dry-run, --foremen, --now);
-	                restart the runner to serve the new models.
+	                restart the runner to serve the new models. Skips an
+	                agent already on the newer model: see agents remove.
 	agents reset <harness>/<model>
 	                Clear a broken or cooling agent (old spelling:
 	                agent reset).

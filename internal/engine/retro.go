@@ -114,7 +114,7 @@ func settledAfterCursorTx(tx *sql.Tx, project int64) ([]settledTask, error) {
 // taskFlagsTx reads a task's flags from its events (§14.1), in flagOrder;
 // none when the record holds only what is not the work's failure: a
 // transient error, a quota limit, an infra, setup or publish failure and
-// the retries they cause, an escalation step a failed run or a missing
+// the retries they cause, a check that could not run (§5.5), an escalation step a failed run or a missing
 // result caused, an automatic or the user's restart, and a landing the
 // environment failed. Discoveries flag nothing: tasks that went well
 // report them too. A mark the foreman set (retro_marked) flags the task
