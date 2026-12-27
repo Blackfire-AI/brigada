@@ -15,8 +15,9 @@ import (
 // working directory of the foreman's harness, headless or attached: the
 // harness keys its sessions and project memory by it, and the
 // repository's own CLAUDE.md, AGENTS.md and .claude/ load there as in
-// any clone. Only this preparation writes the checkout; the foreman must
-// receive read-only access from its harness.
+// any clone, except on opencode, whose adapter keeps them out. Only this
+// preparation writes the checkout; the foreman must receive read-only
+// access from its harness.
 //
 // The checkout reads the project's land target (issue #122), so the
 // foreman sees what has landed even when the default branch lags it. An

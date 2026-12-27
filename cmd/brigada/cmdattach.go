@@ -237,7 +237,8 @@ func runAttachedSession(ctx context.Context, rt *runtime, client *api.Client, pr
 			// must run exactly there to be the same session — the one rule
 			// ForemanScratchDir and PrepareForemanCheckout share. The checkout
 			// is also what makes the chat feel like the user's own: the repo's
-			// CLAUDE.md, .claude/ and project memory load as in any clone.
+			// CLAUDE.md, .claude/ and project memory load as in any clone
+			// (opencode's adapter keeps them out).
 			scratch, err := runner.ForemanScratchDir(stateDir, project)
 			if err != nil {
 				return "", "", fmt.Errorf("make the foreman's scratch directory: %w", err)

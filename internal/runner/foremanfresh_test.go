@@ -266,9 +266,12 @@ func TestRunnerForemanTurnFreshFallbackTooBigHoldsForeman(t *testing.T) {
 	e := newTestEnv(t, engine.Config{Now: clk.Now})
 	e.seedProject("")
 	e.setForeman("opencode", "oc-1")
+	// The built-in instructions are in the prompt too, so the filler gives
+	// way as they grow and the prompt keeps its size.
+	filler := strings.Repeat("i", 122779-len(foreman.Instructions()))
 	if err := e.update(func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`INSERT INTO role_instructions (project_id, role, text, source, updated_at)
-			VALUES (?, 'foreman', ?, 'local', ?)`, e.project, strings.Repeat("i", 120900), e2eSeedTS); err != nil {
+			VALUES (?, 'foreman', ?, 'local', ?)`, e.project, filler, e2eSeedTS); err != nil {
 			return err
 		}
 		_, err := tx.Exec(`INSERT INTO sessions (key, harness_session_id, state, created_at)

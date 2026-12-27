@@ -268,6 +268,14 @@ type Completion struct {
 	// on every other completion.
 	PromptSize  int64
 	PromptLimit int64
+	// Branch and its size against the task's base (files changed, lines
+	// added and removed) ride with the error kind check_env (§5.5): the
+	// branch the runner published before the check that could not run.
+	// Empty on every other completion, whose branch its Result names.
+	Branch       string
+	FilesChanged int64
+	LinesAdded   int64
+	LinesRemoved int64
 	// StaleDropped names the target whose stale waiting ref a land job
 	// deleted.
 	StaleDropped string
@@ -292,6 +300,10 @@ func (c *Client) Complete(ctx context.Context, jobID int64, leaseID string, comp
 		LimitModel:      comp.LimitModel,
 		PromptSize:      comp.PromptSize,
 		PromptLimit:     comp.PromptLimit,
+		Branch:          comp.Branch,
+		FilesChanged:    comp.FilesChanged,
+		LinesAdded:      comp.LinesAdded,
+		LinesRemoved:    comp.LinesRemoved,
 		StaleDropped:    comp.StaleDropped,
 	}
 	return c.answer(ctx, "/v1/runner/complete", req)

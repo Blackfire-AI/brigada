@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -30,7 +29,8 @@ import (
 // waiting ref under ask and never — and only the published members are
 // landing records. A rejected push retries the remaining members from a
 // fresh fetch, up to landPushAttempts pushes in all; a transport or
-// credential failure is the environment's and stops the batch.
+// credential failure, or a check that could not run on any of its runs
+// (§5.5), is the environment's and stops the batch.
 
 // The member outcomes a batch completion reports (§12.3), the engine's
 // words.
@@ -258,11 +258,7 @@ func (r *jobRun) landBatchLoop(ctx context.Context, dir string, settled map[int6
 			// The batch stops (§7.1): every member it still owns and has
 			// not settled takes the job's error — an environment failure
 			// parks them all under its one cause.
-			var setup *landSetupError
-			if errors.As(err, &setup) {
-				kind = engine.ErrorKindSetup
-			}
-			return err.Error(), kind
+			return err.Error(), landErrorKind(err)
 		}
 		if !res.rejected {
 			break
@@ -565,7 +561,7 @@ func (r *jobRun) landBatchAttempt(ctx context.Context, dir string, settled map[i
 	}
 	for _, s := range res.survivors {
 		rec := &landRecordJSON{TargetBranch: target, Commit: s.commit, CheckPassed: true, RetroTexts: s.retroTexts,
-			CheckReusedJob: s.checkReused}
+			CheckReusedJob: s.checkReused, CheckRan: s.checkReused == 0 && grant.CheckCmd != ""}
 		switch grant.GatePush {
 		case engine.GateAsk:
 			rec.Pushed = "waiting"

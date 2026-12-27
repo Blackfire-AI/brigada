@@ -527,11 +527,14 @@ func TestRunnerWedgedReviewFailsFast(t *testing.T) {
 	task := e.seedTask("", `echo check >> "$TEST_MARKERS_DIR/checks"; test "$(cat work.txt)" = hello`)
 	work := e.submitWork(task, prompt.ComposeWorkerPrompt("the task spec", "", ""))
 
-	// The silence that ends the review is shorter than withReviewerAgent's
-	// default; the work round and the reviewer's reading report within
-	// milliseconds, far under it.
+	// The silence that ends the review. It bounds the work round too, whose
+	// worker can take seconds to start on a loaded host. The review's time
+	// cap is raised well past it, so that it cannot end the review first.
 	p := e.startReviewRunner(t, taskBranch(task, 1), reviewScript(reviewWedgedResult),
-		func(c *Config) { c.StallAfter = 1500 * time.Millisecond })
+		func(c *Config) {
+			c.StallAfter = 5 * time.Second
+			c.ClassCaps = map[string]ClassCaps{"review": {TimeCap: 25 * time.Second}}
+		})
 	defer p.stop(t)
 
 	e.waitJob(work, func(j *engine.JobInfo) bool { return j.Status == "done" })

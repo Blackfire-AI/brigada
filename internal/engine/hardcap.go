@@ -22,12 +22,18 @@ type capParts struct {
 	// runner makes: one before the worker, and one more before a check.
 	Setup     int64 `json:"setup,omitempty"`
 	SetupRuns int64 `json:"setup_runs,omitempty"`
-	Check     int64 `json:"check,omitempty"`
+	// Check is the limit of one run of the check and CheckRuns how many
+	// the runner makes at most, with CheckWaits between them for a check
+	// that could not run (§5.5). Parts an older engine stored name neither:
+	// one run and no waits.
+	Check      int64 `json:"check,omitempty"`
+	CheckRuns  int64 `json:"check_runs,omitempty"`
+	CheckWaits int64 `json:"check_waits,omitempty"`
 }
 
 // total is the cap the parts add up to.
 func (p capParts) total() time.Duration {
-	return secondsOf(p.Worker + p.Margin + p.WorkerAndMargin + p.Setup*p.SetupRuns + p.Check)
+	return secondsOf(p.Worker + p.Margin + p.WorkerAndMargin + p.Setup*p.SetupRuns + p.Check*max(p.CheckRuns, 1) + p.CheckWaits)
 }
 
 // text names the parts for capError; a part the lease did not carry is
@@ -47,7 +53,12 @@ func (p capParts) text() string {
 	case p.SetupRuns == 1:
 		add("setup", p.Setup)
 	}
-	add("check", p.Check)
+	if p.CheckRuns > 1 {
+		add(fmt.Sprintf("check %d x", p.CheckRuns), p.Check)
+	} else {
+		add("check", p.Check)
+	}
+	add("check waits", p.CheckWaits)
 	add("margin", p.Margin)
 	return strings.Join(out, ", ")
 }
@@ -76,7 +87,8 @@ func workerCapParts(limit, timeCap time.Duration) capParts {
 
 // leaseCapParts is the jobs.hard_cap_parts value of a work or fix job's
 // lease (§5.6), from the values its grant hands the runner: the kind's hard
-// cap, plus the check's limit when there is a check, plus the setup's for
+// cap, plus the check's limit for each run the runner may make of it and
+// the waits between them (§5.5) when there is a check, plus the setup's for
 // each run the runner makes of it — before the worker, and again before
 // the check when there is one. A setup with a blank command is none, as the
 // runner reads it. nil, the column's NULL, when the lease carries neither:
@@ -95,7 +107,8 @@ func (e *Engine) leaseCapParts(kind Kind, timeCap time.Duration, setup *SetupSpe
 		p.Setup, p.SetupRuns = int64(setup.TimeoutMinutes)*60, 1
 	}
 	if checkCmd != "" {
-		p.Check = int64(checkTimeoutMinutes) * 60
+		p.Check, p.CheckRuns = int64(checkTimeoutMinutes)*60, checkRunsMax
+		p.CheckWaits = wholeSeconds(checkWaitsTotal())
 		if hasSetup {
 			p.SetupRuns = 2
 		}

@@ -183,6 +183,9 @@ func stopSeed(job *jobRow, c Completion) string {
 	if job.Kind != KindWork && job.Kind != KindFix {
 		return ""
 	}
+	if c.Error != "" && c.ErrorKind == ErrorKindCheckEnv {
+		return c.Branch // finished and published; only its check could not run (§5.5)
+	}
 	wr, ok := parseWorkerResult(c.Result)
 	if !ok {
 		return ""

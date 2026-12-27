@@ -19,7 +19,7 @@ package claude
 // than 2 as non-blocking, so an unreadable payload, one that cannot
 // be parsed, or a matched tool call with no path argument to judge is
 // refused, never waved through. The settings also pin disableAllHooks
-// to false. Except on macOS, a headless job runs with
+// to false. Except on macOS without a sign-in token, a headless job runs with
 // CLAUDE_CONFIG_DIR naming a brigada-owned directory
 // (internal/adapter/harnesshome) that holds two links to the user's
 // sign-in file and session store and nothing of the user's settings,
@@ -27,8 +27,8 @@ package claude
 // configuration is out of reach of a repository job and no settings
 // file of theirs can switch every hook off (the sign-in is still the
 // user's: the linked file or the ambient key variables). A headless
-// job on macOS, where the sign-in is keyed to the configuration
-// directory, and an interactive attach keep the user's own directory
+// job on macOS with no sign-in token, where the sign-in is keyed to the
+// configuration directory, and an interactive attach keep the user's own directory
 // and load the user's own settings, which could switch every hook
 // off, and the flag's settings outrank them.
 
@@ -63,14 +63,16 @@ var unregisteredToolsMatcherPattern = "^(" + strings.Join(unregisteredTools, "|"
 // tools (an attach adds the unregistered-tools group in
 // attachSettingsWith), with the status line beside it when one is
 // set, and disableAllHooks pinned to false: a headless turn still
-// passes --setting-sources user, but except on macOS its
+// passes --setting-sources user, but except on macOS without a sign-in
+// token its
 // CLAUDE_CONFIG_DIR names a brigada-owned directory
 // (internal/adapter/harnesshome) holding two links to the user's
 // sign-in file and session store and keeping the user's settings,
 // plugins, hooks, instructions and skills out, so the user source
 // there loads no settings file of the user's that could switch the
 // hook off (the sign-in is still the user's: the linked file or the
-// ambient key variables). A headless turn on macOS and an attach keep
+// ambient key variables). A headless turn on macOS with no token and an
+// attach keep
 // the user's own directory and load their own settings, which could
 // switch the hook off with a single key, and the flag's settings
 // outrank theirs. Off installs no hook, and the settings keep only

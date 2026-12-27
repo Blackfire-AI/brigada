@@ -37,12 +37,13 @@ type Adapter interface {
 	// An adapter whose CLI it cannot isolate that way refuses every job
 	// with a *SettingError before any process starts, because an
 	// unisolated job never runs (the dsh adapter, until a verified
-	// mechanism exists). The one exception is claude on macOS: its
-	// Keychain sign-in is keyed to the configuration directory, so a
-	// headless claude job there keeps the user's own directory and still
-	// loads the user's claude settings, plugins, hooks and instructions,
-	// under the same flags as elsewhere. The adapter must not add
-	// brigada's own secrets to the environment. The runner enforces the line from its side:
+	// mechanism exists). The one exception is claude on macOS with no
+	// CLAUDE_CODE_OAUTH_TOKEN: its Keychain sign-in is keyed to the
+	// configuration directory, so such a headless claude job keeps the
+	// user's own directory and loads the user's claude settings, plugins,
+	// hooks and instructions, under the same flags as elsewhere. The
+	// adapter must not add brigada's own secrets to the environment. The
+	// runner enforces the line from its side:
 	// whatever variables its git credentials ride (Config.GitEnv) are
 	// stripped from the command's environment before it starts, whether
 	// the adapter put them there or they came from the ambient set.

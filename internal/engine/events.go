@@ -183,11 +183,11 @@ type eventPayload struct {
 	ExitCode    int    `json:"exit_code,omitempty"`
 	TimedOut    bool   `json:"timed_out,omitempty"`
 	CheckOutput string `json:"check_output,omitempty"`
-	Branch      string `json:"branch,omitempty"` // the task's result branch (§6.4); a stopped run's pushed or salvage branch on task_failed (§5.6); the new default branch on default_branch_corrected
+	Branch      string `json:"branch,omitempty"` // the task's result branch (§6.4); a stopped run's pushed or salvage branch on task_failed (§5.6), or the published one of a run whose check could not run (§5.5); the new default branch on default_branch_corrected
 	// FromBranch is the old default branch on default_branch_corrected.
 	FromBranch string `json:"from_branch,omitempty"`
-	// The size of a time-capped or stalled run's pushed branch against
-	// the task's base, on its task_failed (§5.6): files changed, lines
+	// The size of that task_failed's branch against the task's base
+	// (§5.6), when it is a pushed one: files changed, lines
 	// added and removed.
 	FilesChanged int64  `json:"files_changed,omitempty"`
 	LinesAdded   int64  `json:"lines_added,omitempty"`
@@ -248,7 +248,9 @@ type eventPayload struct {
 	// ErrorKind naming the failure's kind), restartEscalation or
 	// restartHeavyRetry (§14.2).
 	RestartClass string `json:"restart_class,omitempty"`
-	ErrorKind    string `json:"error_kind,omitempty"`
+	// ErrorKind is also on the task_failed of a run whose check could not
+	// run (§5.5), and on no other task_failed.
+	ErrorKind string `json:"error_kind,omitempty"`
 	// CommitMessageCleared is true on a task_restarted that dropped the
 	// message task_commit_message had recorded (§7.1).
 	CommitMessageCleared bool   `json:"commit_message_cleared,omitempty"`

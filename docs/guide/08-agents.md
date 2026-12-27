@@ -236,7 +236,7 @@ It runs the same cheap listings as init, and none makes a model call: the claude
 
 #### The hint in `status` and `top`
 
-`brigada status` and `brigada top` show a hint when the last listing found unregistered models, and another when a newer version replaces a registered one (`brigada agents update` moves it). Each is one sentence with a count, unregistered models first.
+`brigada status` and `brigada top` show a hint when the last listing found unregistered models, and another when a newer version replaces a registered one. Each is one sentence with a count, unregistered models first. An agent that `brigada agents update` can move is counted in a sentence that names that command. An agent whose newer model is already registered is counted apart, in a sentence that names `brigada agents remove <harness>/<model>` for each.
 
 - The listing is cached with its time in `runner/models-offered.json` in the state directory.
 - `status` lists again only when the cache is missing or older than 12 hours.
@@ -254,7 +254,7 @@ It runs the same cheap listings as init, and none makes a model call: the claude
 
 #### Update to newer models
 
-`brigada agents update` offers a rewrite for each agent the listing marks `superseded`. It asks about them one by one: `y` applies the rewrite, `n` (the default) skips it, and `a` applies it and all that remain.
+`brigada agents update` offers a rewrite for each agent the listing marks `superseded`, except one whose newer model is already registered. It skips that agent, says that `brigada agents remove <harness>/<model>` retires it, and still offers the other rewrites; it removes nothing itself. It asks about them one by one: `y` applies the rewrite, `n` (the default) skips it, and `a` applies it and all that remain.
 
 - `--yes` applies every rewrite without asking.
 - `--dry-run` prints the rewrites and stops. It writes nothing and does not restart the runner.
@@ -262,7 +262,7 @@ It runs the same cheap listings as init, and none makes a model call: the claude
 - If the new model refuses the saved effort, the line falls back to the CLI's own default, and the command says so.
 - An update stays on the same model line, and the new line carries no pin marker.
 
-Every rewrite is checked as `add` checks its line, before anything is written. One refusal fails the whole command and leaves the file as it was. A newer model that another line already registers is such a refusal.
+Every rewrite is checked as `add` checks its line, before anything is written. One refusal fails the whole command and leaves the file as it was. Two agents that would both move to the same unregistered model are such a refusal.
 
 **Foremen on an updated pair.** Each rewrite also names the projects whose foreman is on the old pair, `--dry-run` included, and prints the switch for each. Harness and model must both match, since one model name can sit on more than one harness. Once no other line or runner offers the old pair, that foreman's turns wait until you switch it.
 
@@ -559,32 +559,46 @@ brigada runner --agent 'harness=claude,tools=Bash(npm test:*)+Bash(npx jest:*)'
 
 #### What a headless job loads
 
-A headless job loads neither the repository's own harness settings nor, except for claude on macOS, your personal configuration. Its instructions come from brigada's prompt. What you configure for brigada still applies: `env.<harness>.<VAR>` and `OPENCODE_CONFIG_CONTENT`. An attached chat keeps your own configuration.
+A headless job loads neither the repository's own harness settings nor, except for claude on macOS without a sign-in token, your personal configuration. Its instructions come from brigada's prompt. What you configure for brigada still applies: `env.<harness>.<VAR>` and `OPENCODE_CONFIG_CONTENT`. An attached chat keeps your own configuration.
 
-**On macOS, a headless claude job still loads your claude settings, plugins, hooks and instructions,** because the Keychain sign-in is keyed to the configuration directory. brigada leaves `CLAUDE_CONFIG_DIR` as your environment has it and makes no directory for claude. The repository's own settings and every MCP server but brigada's stay out there too, and a foreman turn keeps its tool limits. What the rest of this part says of claude's directory holds on other systems.
+**On macOS, a headless claude job without a [sign-in token](#a-claude-sign-in-token-for-headless-jobs) still loads your claude settings, plugins, hooks and instructions,** because the Keychain sign-in is keyed to the configuration directory. brigada then leaves `CLAUDE_CONFIG_DIR` as your environment has it and makes no directory for claude. The repository's own settings and every MCP server but brigada's stay out there too, and a foreman turn keeps its tool limits. What the rest of this part says of claude's directory holds on other systems, and on macOS with a token.
 
 brigada gives each CLI a directory of its own. claude's is `<user cache dir>/brigada/harness-home/claude`.
 
 | Harness | Variable that names the directory | What the directory holds |
 |---|---|---|
-| claude (not on macOS) | `CLAUDE_CONFIG_DIR` | links to `.credentials.json` and `projects` in your claude home, each while its target exists |
+| claude (on macOS only with a token) | `CLAUDE_CONFIG_DIR` | links to `.credentials.json` and `projects` in your claude home, each while its target exists |
 | codex | `CODEX_HOME` | links to `auth.json` and `sessions` in your codex home |
 | kimi | `KIMI_CODE_HOME` | links to `credentials` and `oauth` in your kimi home, and a `config.toml` with only `default_model`, the `[models]` records and the `[providers]` records they name |
 | opencode | `OPENCODE_CONFIG_DIR` | nothing |
 
 Your own home is the directory the same variable names in your environment, or `~/.claude`, `~/.codex` or `~/.kimi-code`. qwen-code has [its own rules](#qwen-code-experimental).
 
-- **claude:** except on macOS, none of your settings, plugins, hooks, skills or instructions load, and `.claude.json` follows the variable. On every system the repository's `.claude/settings.json` and `.mcp.json` are ignored (`--setting-sources user` and `--strict-mcp-config`).
-- **codex:** the layout is documented, but unverified against the live CLI. The claude and kimi layouts are verified.
+- **claude:** except on macOS without a token, none of your settings, plugins, hooks, skills or instructions load, and `.claude.json` follows the variable. On every system the repository's `.claude/settings.json` and `.mcp.json` are ignored (`--setting-sources user` and `--strict-mcp-config`).
+- **codex:** the layout is documented, but unverified against the live CLI. The claude and kimi layouts are verified, for claude on [macOS with a token](#a-claude-sign-in-token-for-headless-jobs) too.
 - **kimi:** no hooks, services, MCP servers, permissions, thinking level, plugins, rules, instruction files, `config.d/` entries or `policy.toml` reach the job.
 - **opencode:** the repository's `opencode.json`, `.opencode/` and instruction files (`AGENTS.md`, `CLAUDE.md`) are ignored. The three `OPENCODE_DISABLE_CLAUDE_CODE*` switches keep out the `~/.claude` compatibility files, and `OPENCODE_CONFIG` is not set. The directory switch is verified on 2.x only.
 
 **A home with no session store yet.** Until the store exists, headless transcripts stay in brigada's directory:
 
-- **claude, no `projects` directory (not on macOS):** an attach's first resume of such a session starts fresh in place.
+- **claude, no `projects` directory (on macOS only with a token):** an attach's first resume of such a session starts fresh in place.
 - **codex, no `sessions` directory:** an attach cannot resume the thread.
 
 **dsh** jobs are [refused](#dsh-experimental). If they ran, every mode but `read-only` would set `GOCACHE` to a brigada directory under the temp directory, and `GIT_OPTIONAL_LOCKS=0`.
+
+#### A claude sign-in token for headless jobs
+
+Use a claude sign-in token when claude jobs fail with an expired or revoked sign-in while you also use claude yourself. Outside macOS a headless job runs in brigada's own `CLAUDE_CONFIG_DIR` with a link to your `.credentials.json` while that file exists. Claude Code keeps its token refresh lock, `.oauth_refresh.lock`, in its configuration directory, so your own sessions and brigada's jobs share one login but not one lock, and can refresh it at the same time. The separate lock paths are confirmed on claude 2.1.358; a collision is inferred.
+
+1. Run `claude setup-token` in a terminal and approve it in the browser. If the browser shows a code, paste it back at that command's prompt. The token is what the command prints, it starts with `sk-ant-oat`, and the command saves it nowhere.
+2. Save the token in a file of mode 0600, in a way that keeps it out of your shell history (for example, a non-echoing prompt that writes the file). Add `env.claude.CLAUDE_CODE_OAUTH_TOKEN = file:/home/you/.config/brigada/claude-token` to the config file; `~` is not expanded, so give an absolute path. On macOS, `keychain:<item>` names an item in the keychain instead.
+3. Run `brigada stop --engine --drain` and then `brigada start`. The runner reads the reference when it starts, so a change to the file reaches jobs only after the restart; an attached chat reads it when the attach starts.
+
+**On macOS the token also isolates headless claude jobs.** With a non-empty `CLAUDE_CODE_OAUTH_TOKEN`, configured as above or in the environment brigada runs in (the configured value wins), a headless job runs in brigada's own directory, and your claude settings, plugins and hooks no longer load in it. Configure explicitly what you relied on there: `model=`, `permission=`, `effort=` or `env.claude.<VAR>`. On claude 2.1.358, such a run signed in with no personal plugin, no hook events and no MCP servers, and a headless job on it ran no planted hook, printed no text of a planted personal `CLAUDE.md` and no planted skill, plugin or agent name, kept your files out of brigada's directory and left its transcript in your claude home through the `projects` link, where a headless session resumed it with its memory intact.
+
+A token lasts one year and needs a Claude subscription. Your own claude sessions keep their `/login`. A chat opened by `brigada attach` on claude uses the token too, and with it has no Remote Control and no claude.ai connectors. A key variable in the environment, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, comes before it.
+
+When the service refuses the token with a `Failed to authenticate ...` error, the agent is broken with reason `auth`. Make a new token, save it in the same file or keychain item, restart brigada, then run `brigada agents reset claude/<model>` for each broken claude model.
 
 #### opencode versions
 
@@ -869,6 +883,7 @@ These failures say nothing about the agent and do not count toward the two:
 - a failed setup command;
 - a push of the runner's that failed;
 - a branch the branch guard refused;
+- a check that [could not run](07-plans.md#a-check-that-could-not-run);
 - a prompt too big to start the CLI with;
 - a session the CLI no longer knows.
 

@@ -144,7 +144,7 @@ cat > /dev/null
 echo '{"type":"assistant","text":"starting"}'
 echo '{"type":"tool_start","name":"Bash"}'
 : > "$BRIGADA_TEST_MARKERS/started"
-sleep 3
+sleep 15
 echo hello > work.txt
 git add -A
 git commit -qm 'fake work: add work.txt'
@@ -315,7 +315,7 @@ func TestRunnerToolCallSuspendsStallClock(t *testing.T) {
 	// worker slow to start on a busy machine does not spend it before its
 	// tool_start lands.
 	p := e.startRunner(writeWorkerScript(t, longToolWorker), 100*time.Millisecond,
-		func(c *Config) { c.StallAfter = time.Second })
+		func(c *Config) { c.StallAfter = 5 * time.Second })
 	defer p.stop(t)
 
 	done := e.waitJob(job, func(j *engine.JobInfo) bool { return j.Status == "done" })

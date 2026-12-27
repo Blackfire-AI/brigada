@@ -52,8 +52,8 @@ func (s *Server) handleTaskAnswer(w http.ResponseWriter, r *http.Request, id ide
 // feedback. With stop_running a task whose job is live is restarted too:
 // a queued job is replaced now, a running one is asked to stop and push,
 // answering pending. With continue_stopped a task a time-capped or
-// stalled run parked restarts from that run's pushed branch instead of
-// the base; any other task is refused. Scoped and idempotent like the
+// stalled run, or a check that could not run, parked restarts from that
+// run's pushed branch instead of the base; any other task is refused. Scoped and idempotent like the
 // answer.
 func (s *Server) handleTaskRestart(w http.ResponseWriter, r *http.Request, id identity) {
 	if !requireMethod(w, r, http.MethodPost) {
@@ -72,7 +72,7 @@ func (s *Server) handleTaskRestart(w http.ResponseWriter, r *http.Request, id id
 		return
 	}
 	if req.Continue && req.StopRunning {
-		writeError(w, http.StatusBadRequest, codeBadRequest, "continue_stopped and stop_running cannot be combined: continue_stopped takes a task a time-capped or stalled run already parked, stop_running one whose job is still live")
+		writeError(w, http.StatusBadRequest, codeBadRequest, "continue_stopped and stop_running cannot be combined: continue_stopped takes a task a time-capped or stalled run or a check that could not run already parked, stop_running one whose job is still live")
 		return
 	}
 	// The caller recorded on task_restarted is the one that asked (§9):
@@ -360,8 +360,8 @@ type taskAnswerResponse struct {
 // default false: true stops a task's live job keeping its branch and
 // seeds the fresh attempt from it; and continue_stopped (§5.6), default
 // false: true starts the fresh attempt from the pushed branch of the
-// time-capped or stalled run that parked the task, instead of the base,
-// and is refused for a task not parked by such a run.
+// time-capped or stalled run, or the check that could not run, that
+// parked the task, instead of the base, and is refused for any other park.
 type taskRestartRequest struct {
 	Note        string `json:"note"`
 	StopRunning bool   `json:"stop_running,omitempty"`

@@ -113,6 +113,9 @@ func TestLandIdenticalTreeSkipsTheCheck(t *testing.T) {
 				t.Fatalf("landing = %+v, want it pushed past a passing check", rec)
 			}
 			runs := reuseRuns(t, counter)
+			if rec.CheckRan == c.reused {
+				t.Errorf("check_ran = %v beside a check reused %v", rec.CheckRan, c.reused)
+			}
 			if c.reused {
 				if rec.CheckReusedJob != 41 || runs != 0 {
 					t.Errorf("check_reused_job = %d with %d check runs, want job 41 reused and none run", rec.CheckReusedJob, runs)
@@ -187,6 +190,9 @@ func TestLandBatchIdenticalTreeSkipsTheCheck(t *testing.T) {
 	for task, want := range map[int64]int64{1: 11, 2: 12, 3: 0} {
 		if got := settled[task].Record.CheckReusedJob; got != want {
 			t.Errorf("task %d check_reused_job = %d, want %d", task, got, want)
+		}
+		if got := settled[task].Record.CheckRan; got != (want == 0) {
+			t.Errorf("task %d check_ran = %v, want it only without a reused check", task, got)
 		}
 	}
 	if runs := reuseRuns(t, counter); runs != 1 {

@@ -119,6 +119,26 @@ A check or a `setup` command finds no `origin/<branch>` in the worktree: before 
 
 If the check of an `implement` task fails and fix rounds are left, the worker gets the check's output and fixes on its own session. A failed check on a task of any other class gets no fix round: the task parks at `needs_foreman`.
 
+#### A check that could not run
+
+Exit code 75 from the worker check or the land check means that the check could not run and judged nothing: a database refuses connections, a disk is full. It is neither a pass nor a failed check. Only the exit code counts, never the output, and a check that timed out or was ended by a signal is a failed check.
+
+The runner runs the check again in the same worktree or landing clone, up to twice: 1 minute after the first run ended and 5 minutes after the second. The setup does not run again, and the check gives its `check_max_parallel` slot back for each wait. The first run that ends any other way is the result.
+
+When all three runs of a worker check exit 75, the finished work is published on the task's branch and the task parks at `needs_foreman` with `the check could not run: exit 75 on 3 runs`. The event names the branch and its size, and the job's check log holds the last run's output. No fix round is spent and the agent is not blamed.
+
+Once the cause is gone, restart the task with `brigada task restart --continue-stopped <task-id>`, or ask the foreman to (`continue_stopped`). That keeps the work: the fresh attempt starts from the published branch. A plain restart starts from the base and discards it.
+
+When all three runs of a land check exit 75, the landing failed on its environment, not on the task: nothing is pushed, and the task and every other task the land job still held wait at `needs_foreman` under one line and one wake ([section 5](05-landing.md#environment-failures)). Once the cause is gone, ask the foreman to retry the landing with `land_retry`: the approved work is kept, and the three runs do not count toward the 3 failed checks. A `time_cap_minutes.land` you set bounds the whole land job, these reruns and waits included.
+
+The check command itself must exit 75. `make` exits 2 when a recipe fails, whatever the recipe returned, so test the resource before it:
+
+```sh
+scripts/db-ready.sh && make check
+```
+
+Here `scripts/db-ready.sh` exits 75 when the database is not there. The code has this meaning for the worker check and the land check alone: in a setup, `land_ready`, `after_land` and `after_release`, and in the check `brigada land` runs by hand, it is read like any other exit code.
+
 ### An environment for checks and reviews
 
 A worktree is a fresh clone, with no `node_modules` or virtualenv. Set a `setup` command in `.brigada/project.yaml` (or with `brigada project set`), and the runner runs it in the worktree before the worker starts and again before the check. It runs as the runner itself, not under the worker's tool scope, with your environment less credentials such as `GH_TOKEN`, `SSH_AUTH_SOCK` and the cloud providers' keys, less the model sign-in variable families (`ANTHROPIC_*`, `CLAUDE_CODE_*`, `OPENAI_*`, `OPENCODE_*`, `DASHSCOPE_*`, `QWEN_*`, `KIMI_*`, `MOONSHOT_*` and `DEEPSEEK_*`), and without brigada's own variables. Checks run the same way; the project's `after_land` command runs with the same credential scrub and brigada variables removed, but keeps the model sign-in families as before. A review job gets the same environment before the reviewer starts.

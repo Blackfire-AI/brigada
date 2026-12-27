@@ -4,9 +4,10 @@ package claude
 // configuration: every headless job runs with CLAUDE_CONFIG_DIR naming a
 // brigada-owned directory holding links to the user's sign-in file and
 // session store, and the interactive attach is the user's own session.
-// macOS is the exception: a headless job there keeps the user's own
-// directory. Each test names the system it builds for, so both branches
-// are pinned on every host.
+// macOS without a sign-in token is the exception: a headless job there
+// keeps the user's own directory. Each test names the system it builds
+// for and sets or clears the token, so every branch is pinned on every
+// host.
 
 import (
 	"errors"
@@ -208,9 +209,9 @@ func TestForemanTurnCommandLoadsNoPersonalConfig(t *testing.T) {
 	assertClaudeLinks(t, home, userHome, userHome, false, []string{".credentials.json", "projects"})
 }
 
-// TestDarwinHeadlessCommandKeepsTheUsersHome: on macOS, where the CLI's
-// sign-in is a Keychain entry keyed to the configuration directory, a
-// worker's, a review's and a foreman turn's environment is the ambient
+// TestDarwinHeadlessCommandKeepsTheUsersHome: on macOS without a sign-in
+// token, where the CLI's sign-in is a Keychain entry keyed to the
+// configuration directory, a worker's, a review's and a foreman turn's environment is the ambient
 // set minus brigada's share and nothing else — an ambient
 // CLAUDE_CONFIG_DIR unchanged, none added when none is set — and no
 // harness home is made. The arguments are those of the other systems.
@@ -218,13 +219,18 @@ func TestDarwinHeadlessCommandKeepsTheUsersHome(t *testing.T) {
 	config := filepath.Join(t.TempDir(), "mcp.json")
 	writeTestFile(t, config, `{"mcpServers":{}}`)
 	own := t.TempDir()
+	// A nil token leaves that source unset; configured is job.Env's entry.
+	empty := ""
 	for _, ambient := range []struct {
-		name string
-		set  bool
-		want []string
+		name              string
+		set               bool
+		want              []string
+		token, configured *string
 	}{
 		{name: "ambient CLAUDE_CONFIG_DIR", set: true, want: []string{own}},
 		{name: "no ambient CLAUDE_CONFIG_DIR"},
+		{name: "empty ambient token", token: &empty},
+		{name: "empty configured token over an ambient one", token: ptr("ambient-token"), configured: &empty},
 	} {
 		for _, kind := range []struct {
 			name string
@@ -245,8 +251,13 @@ func TestDarwinHeadlessCommandKeepsTheUsersHome(t *testing.T) {
 					unsetEnv(t, "CLAUDE_CONFIG_DIR")
 				}
 				t.Setenv("BRIGADA_RUNNER_TOKEN", "a-token-of-the-test-s-own")
+				setOAuthToken(t, ambient.token)
+				job := kind.job
+				if ambient.configured != nil {
+					job.Env = []string{"CLAUDE_CODE_OAUTH_TOKEN=" + *ambient.configured}
+				}
 				workdir := t.TempDir()
-				cmd, err := (&Adapter{goos: "darwin"}).Command(kind.job, workdir, "sess-1")
+				cmd, err := (&Adapter{goos: "darwin"}).Command(job, workdir, "sess-1")
 				if err != nil {
 					t.Fatalf("Command: %v", err)
 				}
@@ -265,7 +276,7 @@ func TestDarwinHeadlessCommandKeepsTheUsersHome(t *testing.T) {
 				if _, err := os.Lstat(filepath.Join(cache, "brigada")); !errors.Is(err, fs.ErrNotExist) {
 					t.Errorf("a harness home was made under the cache (stat error %v)", err)
 				}
-				linux, err := (&Adapter{goos: "linux"}).Command(kind.job, workdir, "sess-1")
+				linux, err := (&Adapter{goos: "linux"}).Command(job, workdir, "sess-1")
 				if err != nil {
 					t.Fatalf("Command for linux: %v", err)
 				}
@@ -277,14 +288,147 @@ func TestDarwinHeadlessCommandKeepsTheUsersHome(t *testing.T) {
 	}
 }
 
+// TestDarwinHeadlessCommandWithATokenIsIsolated: on macOS a headless job
+// with a sign-in token, ambient or configured, runs on the brigada-owned
+// directory as on other systems, under the same arguments, none of which
+// carries the token. A session of the user's stays reachable through the
+// projects link. The choice is the job's: the same adapter then builds a
+// job without a token on the user's own directory.
+func TestDarwinHeadlessCommandWithATokenIsIsolated(t *testing.T) {
+	const token = "a-sign-in-token-of-the-test-s-own"
+	config := filepath.Join(t.TempDir(), "mcp.json")
+	writeTestFile(t, config, `{"mcpServers":{}}`)
+	for _, source := range []struct {
+		name                string
+		ambient, configured *string
+		relocate            bool
+	}{
+		{name: "ambient token", ambient: ptr(token)},
+		{name: "configured token", configured: ptr(token)},
+		{name: "configured token over an empty ambient one", ambient: ptr(""), configured: ptr(token), relocate: true},
+	} {
+		for _, kind := range []struct {
+			name string
+			job  adapter.Job
+		}{
+			{"worker", adapter.Job{Prompt: "p"}},
+			{"review", adapter.Job{Prompt: "p", Review: true}},
+			{"foreman turn", adapter.Job{Prompt: "p", Kind: adapter.JobForeman, MCPConfig: config}},
+		} {
+			t.Run(kind.name+", "+source.name, func(t *testing.T) {
+				stubCLI(t)
+				standIn := t.TempDir()
+				home := brigadaHomeUnder(t, standIn)
+				defaultClaude := filepath.Join(standIn, ".claude")
+				plantClaudeHome(t, defaultClaude, false)
+				userHome := defaultClaude
+				if source.relocate {
+					userHome = filepath.Join(standIn, "relocated-claude")
+					plantClaudeHome(t, userHome, false)
+					t.Setenv("CLAUDE_CONFIG_DIR", userHome)
+				} else {
+					unsetEnv(t, "CLAUDE_CONFIG_DIR")
+				}
+				setOAuthToken(t, source.ambient)
+				job := kind.job
+				if source.configured != nil {
+					job.Env = []string{"CLAUDE_CODE_OAUTH_TOKEN=" + *source.configured}
+				}
+				workdir := t.TempDir()
+				ad := &Adapter{goos: "darwin"}
+				ambient := os.Environ()
+				cmd, err := ad.Command(job, workdir, "old-session")
+				if err != nil {
+					t.Fatalf("Command: %v", err)
+				}
+				assertHeadlessClaudeEnv(t, cmd.Env, ambient, home)
+				assertClaudeLinks(t, home, userHome, defaultClaude, source.relocate, []string{"projects"})
+				if _, err := os.Stat(filepath.Join(home, "projects", "-work", "old-session.jsonl")); err != nil {
+					t.Errorf("a session of the user's directory does not resolve through the projects link: %v", err)
+				}
+				for _, arg := range cmd.Args {
+					if strings.Contains(arg, token) {
+						t.Error("an argument carries the token")
+					}
+				}
+				linux, err := (&Adapter{goos: "linux"}).Command(job, workdir, "old-session")
+				if err != nil {
+					t.Fatalf("Command for linux: %v", err)
+				}
+				if !slices.Equal(cmd.Args, linux.Args) {
+					t.Errorf("args =\n%q\nwant those of linux\n%q", cmd.Args, linux.Args)
+				}
+				if !slices.Equal(cmd.Env, linux.Env) {
+					t.Errorf("the environment differs from linux's (variables, never values): %v", envDiff(linux.Env, cmd.Env))
+				}
+
+				setOAuthToken(t, nil)
+				bare, err := ad.Command(kind.job, workdir, "old-session")
+				if err != nil {
+					t.Fatalf("Command without a token: %v", err)
+				}
+				var want []string
+				if source.relocate {
+					want = []string{userHome}
+				}
+				if got := envValues(bare.Env, "CLAUDE_CONFIG_DIR"); !slices.Equal(got, want) {
+					t.Errorf("without a token CLAUDE_CONFIG_DIR entries = %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestDarwinAttachWithATokenIsTheUsersOwnSession: a sign-in token changes
+// nothing of the attach on macOS.
+func TestDarwinAttachWithATokenIsTheUsersOwnSession(t *testing.T) {
+	stubCLI(t)
+	cache := testsupport.OwnCacheDir(t, t.TempDir())
+	own := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", own)
+	setOAuthToken(t, ptr("an-ambient-token"))
+	job := adapter.Job{MCPConfig: "/runner-state/mcp/config.json", Env: []string{"CLAUDE_CODE_OAUTH_TOKEN=a-configured-token"}}
+	cmd, err := (&Adapter{goos: "darwin"}).AttachCommand(job, t.TempDir(), "", "sess-new")
+	if err != nil {
+		t.Fatalf("AttachCommand: %v", err)
+	}
+	var wantEnv []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "BRIGADA_") {
+			wantEnv = append(wantEnv, kv)
+		}
+	}
+	wantEnv = append(wantEnv, job.Env...)
+	if !slices.Equal(cmd.Env, wantEnv) {
+		t.Errorf("the attach's environment changed (variables, never values): %v", envDiff(wantEnv, cmd.Env))
+	}
+	if _, err := os.Lstat(filepath.Join(cache, "brigada")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the attach made a harness home under the cache (stat error %v)", err)
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+// setOAuthToken sets the ambient sign-in token to *token, or unsets it
+// when token is nil, so no result depends on the host's.
+func setOAuthToken(t *testing.T, token *string) {
+	t.Helper()
+	if token == nil {
+		unsetEnv(t, "CLAUDE_CODE_OAUTH_TOKEN")
+		return
+	}
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", *token)
+}
+
 // TestZeroAdapterFollowsTheHostSystem: an Adapter that names no system,
 // as every one outside this package, makes the brigada-owned directory
-// except on a macOS host.
+// except on a macOS host without a sign-in token.
 func TestZeroAdapterFollowsTheHostSystem(t *testing.T) {
 	stubCLI(t)
 	home := brigadaHome(t)
 	own := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", own)
+	setOAuthToken(t, nil)
 	want := home
 	if runtime.GOOS == "darwin" {
 		want = own

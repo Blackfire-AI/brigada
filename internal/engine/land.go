@@ -59,6 +59,11 @@ type landRecord struct {
 	// and setup were the ones the land job would run, so no check ran
 	// here. 0 when the landing ran its check, or had none to run.
 	CheckReusedJob int64 `json:"check_reused_job,omitempty"`
+	// CheckRan is the runner's word that this landing's own check ran and
+	// passed; false when it was reused, when there was none, on a landing
+	// recognized by its trailers, and from a runner that does not say. Only
+	// it clears the cause of a check that could not run.
+	CheckRan bool `json:"check_ran,omitempty"`
 }
 
 // pushRecord is a push phase's completion (§7.1): the land job, reused
@@ -854,10 +859,11 @@ func (e *Engine) landErrorTx(tx *sql.Tx, job *jobRow, c Completion, now time.Tim
 	}
 	// The runner could not attempt the landing at all (git failed):
 	// an environment failure — a fetch that cannot reach the remote,
-	// refused credentials, a lost runner — parks under its cause key
+	// refused credentials, a check that could not run, a lost runner —
+	// parks under its cause key
 	// and wakes once per cause (issue #116); anything else waits for
 	// the foreman like any failure, one wake per task.
-	key, words, env, err := landEnvCauseTx(tx, job.ProjectID, c)
+	key, words, env, err := landEnvCauseTx(tx, job, c)
 	if err != nil {
 		return err
 	}
@@ -1132,8 +1138,14 @@ func pushRejected(msg string) bool {
 	return strings.Contains(msg, "rejected") || strings.Contains(msg, "non-fast-forward")
 }
 
+// landEnvCheck is the environment class of a land check that could not run
+// on any of its runs (§5.5).
+const landEnvCheck = "check"
+
 // landEnvClass names the environment class of a failed landing's error
-// (issue #116): a remote that cleanly lacks the recorded default branch,
+// (issue #116). A check that could not run (§5.5) is read from its kind
+// before any word of the message. Then come the message's words: a remote
+// that cleanly lacks the recorded default branch,
 // the auth markers git prints for refused credentials, the network's own
 // words for a host that will not resolve or answer, the remote's
 // operations — clone, fetch, the look-before-fetch — and, when
@@ -1145,6 +1157,9 @@ func pushRejected(msg string) bool {
 // trailing space where a word alone could match another's part ("clone"
 // in "the landing clone").
 func landEnvClass(kind, msg string) string {
+	if kind == ErrorKindCheckEnv {
+		return landEnvCheck
+	}
 	if _, ok := MissingDefaultBranchName(msg); ok {
 		return "remote"
 	}
@@ -1194,15 +1209,16 @@ func landEnvClass(kind, msg string) string {
 // task of a project landing on the one repo — so the same environment
 // failing task after task yields the same key. ok is false when the
 // failure is the landing's own content; words names the class and the
-// resource for the wake's line and the needs-you queue.
-func landEnvCauseTx(tx *sql.Tx, project int64, c Completion) (key, words string, ok bool, err error) {
+// resource for the wake's line and the needs-you queue, and for a check
+// that could not run the land job whose log check_log reads.
+func landEnvCauseTx(tx *sql.Tx, job *jobRow, c Completion) (key, words string, ok bool, err error) {
 	class := landEnvClass(c.ErrorKind, c.Error)
 	if class == "" {
 		return "", "", false, nil
 	}
 	var repo string
-	if err := tx.QueryRow("SELECT repo_url FROM projects WHERE id = ?", project).Scan(&repo); err != nil {
-		return "", "", false, fmt.Errorf("read the repo of project %d: %w", project, err)
+	if err := tx.QueryRow("SELECT repo_url FROM projects WHERE id = ?", job.ProjectID).Scan(&repo); err != nil {
+		return "", "", false, fmt.Errorf("read the repo of project %d: %w", job.ProjectID, err)
 	}
 	what := ""
 	switch class {
@@ -1214,6 +1230,8 @@ func landEnvCauseTx(tx *sql.Tx, project int64, c Completion) (key, words string,
 		what = fmt.Sprintf("the remote %s failed the landing", RedactRepoURL(repo))
 	case "setup":
 		what = fmt.Sprintf("the landing's setup failed on %s", RedactRepoURL(repo))
+	case landEnvCheck:
+		what = fmt.Sprintf("something the landing check needs is missing or exhausted (land job %d)", job.ID)
 	case "runner":
 		what = "the landing kept losing its runner"
 	}
@@ -1364,8 +1382,10 @@ func (e *Engine) attachLandEnvWakeTx(tx *sql.Tx, key string, now time.Time) erro
 // push, or a trailer the runner detected — proved the environment the
 // failed landings blamed, so every cause of the project whose episode is
 // still open gets its land_env_recovered event, log only, and a
-// recurrence after it wakes anew.
-func (e *Engine) recoverLandEnvCausesTx(tx *sql.Tx, project int64, now time.Time) error {
+// recurrence after it wakes anew. The cause of a check that could not run
+// ends only when checkRan says that the landing's own check ran and passed:
+// a push, a trailer or a reused check says nothing of what the check needs.
+func (e *Engine) recoverLandEnvCausesTx(tx *sql.Tx, project int64, checkRan bool, now time.Time) error {
 	rows, err := tx.Query(`SELECT cause FROM (
 			SELECT json_extract(payload, '$.cause') AS cause, MAX(id) AS last
 			FROM events WHERE project_id = ? AND kind IN (?, ?) GROUP BY cause)
@@ -1380,6 +1400,9 @@ func (e *Engine) recoverLandEnvCausesTx(tx *sql.Tx, project int64, now time.Time
 		if err := rows.Scan(&cause); err != nil {
 			rows.Close()
 			return fmt.Errorf("list the open land causes of project %d: %w", project, err)
+		}
+		if strings.HasPrefix(cause.String, landEnvCheck+":") && !checkRan {
+			continue
 		}
 		if cause.Valid && cause.String != "" {
 			causes = append(causes, cause.String)
@@ -1456,7 +1479,7 @@ func (e *Engine) landSucceededTx(tx *sql.Tx, job *jobRow, rec landRecord, now ti
 	}
 	// The landing proved the environment the failed landings blamed
 	// (issue #116): their causes end, so a recurrence wakes anew.
-	if err := e.recoverLandEnvCausesTx(tx, job.ProjectID, now); err != nil {
+	if err := e.recoverLandEnvCausesTx(tx, job.ProjectID, rec.CheckRan, now); err != nil {
 		return err
 	}
 	// A landing pushed to the target may settle the last waiting landing
@@ -1573,8 +1596,8 @@ func (e *Engine) pushCompletedTx(tx *sql.Tx, job *jobRow, existing *landingRow, 
 		return err
 	}
 	// The push proved the remote reachable (issue #116): the causes of
-	// failed landings end with it.
-	if err := e.recoverLandEnvCausesTx(tx, job.ProjectID, now); err != nil {
+	// failed landings end with it. It ran no check.
+	if err := e.recoverLandEnvCausesTx(tx, job.ProjectID, false, now); err != nil {
 		return err
 	}
 	// The push settled a waiting landing (§7.1): it may be the last of a

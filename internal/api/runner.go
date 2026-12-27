@@ -448,6 +448,12 @@ type completeRequest struct {
 	// argument was over it; omitted on every other completion.
 	PromptSize  int64 `json:"prompt_size,omitempty"`
 	PromptLimit int64 `json:"prompt_limit,omitempty"`
+	// Branch and its size ride with the error kind check_env (§5.5): the
+	// branch published before the check that could not run.
+	Branch       string `json:"branch,omitempty"`
+	FilesChanged int64  `json:"files_changed,omitempty"`
+	LinesAdded   int64  `json:"lines_added,omitempty"`
+	LinesRemoved int64  `json:"lines_removed,omitempty"`
 	// StaleDropped names the target whose stale waiting ref a land job
 	// deleted (§7.1).
 	StaleDropped string `json:"stale_dropped,omitempty"`
@@ -471,6 +477,11 @@ func (req completeRequest) completion() engine.Completion {
 		LimitModel:  req.LimitModel,
 		PromptSize:  req.PromptSize,
 		PromptLimit: req.PromptLimit,
+
+		Branch:       req.Branch,
+		FilesChanged: req.FilesChanged,
+		LinesAdded:   req.LinesAdded,
+		LinesRemoved: req.LinesRemoved,
 
 		StaleDropped: req.StaleDropped,
 	}
@@ -559,10 +570,10 @@ type jobGrant struct {
 	// merges its head into the worktree before the worker starts. Empty for
 	// every other job.
 	ConflictRef string `json:"conflict_ref,omitempty"`
-	// SeedBranch is the branch a stop-running restart's fresh work job or
-	// an answer's fix job starts its worktree from (§5.6, §5.4): the stopped
-	// run's pushed branch or the asking run's salvage, whose head replaces
-	// BaseRef's as the start. Empty for every other job.
+	// SeedBranch is the branch a restart's fresh work job or an answer's fix
+	// job starts its worktree from (§5.6, §5.4): the stopped run's pushed
+	// branch, a continue restart's, or the asking run's salvage, whose head
+	// replaces BaseRef's as the start. Empty for every other job.
 	SeedBranch string `json:"seed_branch,omitempty"`
 	// IsAnswer marks the fix job that carries the foreman's answer (§3):
 	// the runner runs its worker even when a conflict merge is clean, so

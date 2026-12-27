@@ -5,6 +5,23 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-27
+
+A check can now say that it could not run: exit code 75 from a worker check or a land check is retried and then waits for the foreman, with the finished work kept, instead of counting as a failed check. On macOS, headless claude jobs with a `CLAUDE_CODE_OAUTH_TOKEN` no longer load your personal claude configuration. Two fixes sort a refused claude sign-in correctly and let `brigada agents update` skip a model that is already registered. Read the Changed section before you upgrade if you use claude on macOS with a token, and check that your check command does not exit 75 for another reason. No store migrations. Restart the engine and the runners after you upgrade.
+
+### Added
+
+- Exit code 75 (`EX_TEMPFAIL`) from a worker check or a land check now means that the check could not run and judged nothing, such as when its database is down. The runner runs it again in place, 1 minute and then 5 minutes later, instead of reporting a failed check. After three such runs of a worker check the finished work is published and the task waits for the foreman with the error kind `check_env`, the branch and its size named; no round is spent and the agent is not blamed, and `task_restart` with `continue_stopped` (`brigada task restart --continue-stopped`) goes on from that branch. After three such runs of a land check nothing is pushed and the tasks of the landing wait under one environment cause, with one wake; `land_retry` lands them once the cause is gone, and the runs do not count toward the 3 failed checks on an approved head. A check that already exits 75 for another reason now gets this handling. The hard cap of a work or fix job with a check grows to three times `check_timeout_minutes` plus 6 minutes. (#287)
+
+### Changed
+
+- On macOS, a headless claude job (worker, fix, review, plan review or foreman turn) with a `CLAUDE_CODE_OAUTH_TOKEN`, configured as `env.claude.CLAUDE_CODE_OAUTH_TOKEN` or set in the environment, now runs in brigada's own configuration directory, as on other systems: your claude settings, plugins and hooks no longer load in it, so configure what you relied on with `model=`, `permission=`, `effort=` or `env.claude.<VAR>`. Without a token nothing changes, and `brigada attach` is unchanged (#183)
+
+### Fixed
+
+- A claude job whose sign-in the service refused ("Failed to authenticate: ...": an expired or revoked OAuth login, a login past its time limit, or an API 401) now ends with the error kind `auth` instead of `other`, so the agent is broken with the reason `auth` and you are told to log in. A login refresh that another Claude Code process held back is retried as `infra`.
+- `brigada agents update` no longer fails with "already registered" when the agents file registers both a superseded model and its replacement: it skips that agent, says that `brigada agents remove <harness>/<model>` retires it, and applies the other rewrites. The `status`/`top` hint names that command for such agents and counts them apart (#347).
+
 ## [1.9.0] - 2026-12-23
 
 Adds areas, a repository convention that gives each part of a project its paths, standards and decision record, and completes the retro, which turns problem runs into a task that improves the project's instructions. A release job that brings landed work to the default branch is new and experimental. Headless jobs no longer load your personal harness configuration (claude on macOS still does), opencode 2.x works beside 1.x, and a landed commit always carries a message that a worker or the foreman wrote. Much of the release is fixes: landing stacked work, jobs that outlive restarts and outages, and the usage limits of the agent CLIs. Thirty-eight store migrations (0104 to 0141): once a 1.9.0 engine has opened the store, an older binary refuses it. Read the Changed section before you upgrade: the task classes are a closed list, and `dsh` jobs are refused. Restart the engine and the runners after you upgrade.

@@ -48,12 +48,12 @@ func subject(it Item) string {
 // stay in the payload the JSON item shows; the rendering keeps to the
 // vocabulary every engine event uses. It is Render's raw key=value line,
 // the one that carries a failed check's command and exit code, a cooling's
-// identity and stored stamp, and a stopped run's work=.
+// identity and stored stamp, and a task_failed's work=.
 func summary(it Item) string { return summaryOf(it, true) }
 
 // summaryOf is summary; withWork says whether the line is Render's raw
 // key=value line, with a failed check's command and exit code, a cooling's
-// identity and stored stamp, and a stopped run's work=. RenderReadable
+// identity and stored stamp, and a task_failed's work=. RenderReadable
 // passes false and gets its text, which shows none of them.
 func summaryOf(it Item, withWork bool) string {
 	if it.Type == TypeMessage {
@@ -387,9 +387,9 @@ func summaryOf(it Item, withWork bool) string {
 		}
 	}
 	add("reason", p.Reason)
-	// A time-capped or stalled run's task_failed names the branch its
-	// work sits on and that branch's size against the task's base
-	// (§5.6): what the foreman weighs a continue restart by.
+	// The task_failed of a time-capped or stalled run (§5.6), and of a run
+	// whose check could not run (§5.5), names the branch its work sits on
+	// and that branch's size against the task's base.
 	if it.Kind == "task_failed" {
 		if withWork && p.Branch != "" {
 			parts = append(parts, "work="+StoppedWork(p.Branch, p.Files, p.Added, p.Removed))

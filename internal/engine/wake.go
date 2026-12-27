@@ -724,11 +724,15 @@ func retroAnswerNote() string {
 		" or do nothing: the offer lapses at the next plan's close and returns only on new flagged tasks."
 }
 
-// stoppedWorkNote names a stopped run's pushed work on its task_failed
-// line (§5.6): the branch, and its size against the base when the
-// payload carries it — what the foreman weighs a continue restart by.
+// stoppedWorkNote names the pushed work on a task_failed line (§5.6): the
+// branch, and its size against the base when the payload carries it — what
+// the foreman weighs a continue restart by. It is a stopped run's work, or
+// the finished work of a run whose check could not run (§5.5).
 func stoppedWorkNote(p eventPayload) string {
 	note := "; the stopped run's work is on branch " + p.Branch
+	if p.ErrorKind == ErrorKindCheckEnv {
+		note = "; the finished work, not checked, is on branch " + p.Branch
+	}
 	if p.FilesChanged != 0 || p.LinesAdded != 0 || p.LinesRemoved != 0 {
 		note += fmt.Sprintf(" (%d files changed, +%d/-%d against the base)", p.FilesChanged, p.LinesAdded, p.LinesRemoved)
 	}

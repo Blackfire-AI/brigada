@@ -31,6 +31,7 @@ type wordsPayload struct {
 	Files        int64   `json:"files_changed"`
 	Added        int64   `json:"lines_added"`
 	Removed      int64   `json:"lines_removed"`
+	ErrorKind    string  `json:"error_kind"`
 	Reason       string  `json:"reason"`
 	Commit       string  `json:"commit"`
 	CheckReused  int64   `json:"check_reused_job"`
@@ -111,8 +112,13 @@ func outsideColumns(task int64, p wordsPayload) EventCols {
 	return cols
 }
 
-// StoppedWork names a stopped run's pushed work on its task_failed event
-// (§5.6): the branch and, when known, its size against the base. It is
+// checkEnvKind is the error kind on the task_failed of a run that finished
+// its work but whose check could not run (§5.5).
+const checkEnvKind = "check_env"
+
+// StoppedWork names the pushed work on a task_failed event: a stopped run's
+// (§5.6), or the finished work of a run whose check could not run (§5.5).
+// It gives the branch and, when known, its size against the base. It is
 // the one wording history, top and status share; the needs-you line adds
 // its restart hint after it.
 func StoppedWork(branch string, files, added, removed int64) string {
@@ -224,6 +230,9 @@ func EventWords(it Item, clock func(stamp string) string) (string, bool) {
 	case "task_pushed":
 		return task + " pushed", true
 	case "task_failed":
+		if p.Branch != "" && p.ErrorKind == checkEnvKind {
+			return task + " failed; the finished work, not checked, is on " + StoppedWork(p.Branch, p.Files, p.Added, p.Removed), true
+		}
 		if p.Branch != "" {
 			return task + " failed; the stopped run's work is on " + StoppedWork(p.Branch, p.Files, p.Added, p.Removed), true
 		}

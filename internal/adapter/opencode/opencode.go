@@ -1196,7 +1196,11 @@ func (a *Adapter) WritebackSessionID(ctx context.Context, workdir, resumeSession
 
 // projectConfigSwitches are the two variables the CLI reads to skip the
 // repository's opencode.json and .opencode/ (plugins, agents, commands):
-// v2.4.2 under --standalone honours each of them alone, so both are set.
+// v2.4.2 under --standalone honours each of them alone for that
+// configuration, so both are set. The two together also keep out the
+// repository's instruction files: run live on 2.6.7, the CLI loads a
+// repository's AGENTS.md or CLAUDE.md without them and neither with both
+// set. Neither switch alone is observed for instruction files.
 var projectConfigSwitches = []string{"OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_CONFIG_PROJECT_DISABLE"}
 
 // workerEnv keeps the CLI's ambient sign-in — the auth.json of the CLI's

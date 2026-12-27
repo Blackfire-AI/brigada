@@ -193,8 +193,9 @@ func (e *env) exec(query string, args ...any) {
 }
 
 // fixtureCheck is what the fixture task's check adds to the hard cap of
-// its work and fix jobs: the default limit of one check.
-const fixtureCheck = defaultCheckTimeoutMinutes * time.Minute
+// its work and fix jobs: the default limit of one check for each of its
+// three possible runs, and the 6 minutes of waits between them (§5.5).
+const fixtureCheck = (3*defaultCheckTimeoutMinutes + 6) * time.Minute
 
 // work is the standard work-job submit for the fixture's task.
 func (e *env) work() SubmitParams {

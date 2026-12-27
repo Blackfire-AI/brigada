@@ -78,6 +78,11 @@ type landRecordJSON struct {
 	// CheckReusedJob is the job whose passing check the landing reused
 	// on an identical tree (§7.1), 0 when the check ran here.
 	CheckReusedJob int64 `json:"check_reused_job,omitempty"`
+	// CheckRan says that this landing's own check ran and passed: false
+	// when it was reused, when the project has none, and on a landing
+	// recognized by its trailers. Only such a landing clears the cause of
+	// a check that could not run (§7.1).
+	CheckRan bool `json:"check_ran,omitempty"`
 }
 
 // pushRecordJSON is a push phase's completion (§7.1): the landing
@@ -281,14 +286,29 @@ type landSetupError struct{ why string }
 
 func (e *landSetupError) Error() string { return e.why }
 
-// finishLandErr completes the land job with an attempt's error.
-func (r *jobRun) finishLandErr(ctx context.Context, err error) {
+// landCheckEnvError is a landing check that could not run on any of its
+// runs (§5.5): an environment failure of the landing, never a failed check.
+type landCheckEnvError struct{ runs int }
+
+func (e *landCheckEnvError) Error() string { return engine.CheckEnvError(e.runs) }
+
+// landErrorKind sorts an attempt's error for the completion: a failed setup,
+// a check that could not run, or "" for any other.
+func landErrorKind(err error) string {
 	var setup *landSetupError
-	if errors.As(err, &setup) {
-		r.finishWithSetupError(ctx, setup.why)
-		return
+	var env *landCheckEnvError
+	switch {
+	case errors.As(err, &setup):
+		return engine.ErrorKindSetup
+	case errors.As(err, &env):
+		return engine.ErrorKindCheckEnv
 	}
-	r.finishWithError(ctx, err.Error())
+	return ""
+}
+
+// finishLandErr completes the land job with an attempt's error and kind.
+func (r *jobRun) finishLandErr(ctx context.Context, err error) {
+	r.deliverError(ctx, api.Completion{Error: err.Error(), ErrorKind: landErrorKind(err), SessionID: r.sessionIDOf()})
 }
 
 // landOutcome is one squash attempt's result (§7.1): the landing
@@ -311,6 +331,7 @@ type landOutcome struct {
 	predecessor  string
 	retroTexts   []engine.RetroText
 	checkReused  int64
+	checkRan     bool
 }
 
 func (o *landOutcome) record() landRecordJSON {
@@ -327,6 +348,7 @@ func (o *landOutcome) record() landRecordJSON {
 		Predecessor:    o.predecessor,
 		RetroTexts:     o.retroTexts,
 		CheckReusedJob: o.checkReused,
+		CheckRan:       o.checkRan,
 	}
 }
 
@@ -453,6 +475,7 @@ func (r *jobRun) landAttempt(ctx context.Context, dir string) (*landOutcome, err
 		return o, nil
 	}
 	o.checkOK = true
+	o.checkRan = o.checkReused == 0 && grant.CheckCmd != ""
 	switch grant.GatePush {
 	case engine.GateAsk:
 		// §6.3: the landing waits at the push gate; the push phase,
@@ -645,9 +668,12 @@ func (r *jobRun) landSquashOnto(ctx context.Context, dir, onto string, s landSqu
 // fails, its log saved as the job's check_log artifact under name with
 // header ahead of it — a batch names the member and commit it checked.
 // The check waits for one of the project's check slots
-// (check_max_parallel) after the setup, under the run's context. err is
-// a setup that would not run (a landSetupError), or a run no longer
-// the runner's — while it waited for a slot, or while the check ran.
+// (check_max_parallel) after the setup, under the run's context, and one
+// that could not run is run again after a wait (§5.5), the setup not
+// repeated; the log is the last run's. err is a setup that would not run
+// (a landSetupError), a check that could not run on any of its runs (a
+// landCheckEnvError, its log saved too), or a run no longer the runner's —
+// while it waited for a slot or a rerun, or while the check ran.
 func (r *jobRun) landCheck(ctx context.Context, dir, name, header string) (failed bool, output string, err error) {
 	grant := r.grant
 	if grant.CheckCmd == "" {
@@ -662,8 +688,12 @@ func (r *jobRun) landCheck(ctx context.Context, dir, name, header string) (faile
 	if r.gone(ctx, "running the setup before the landing check") {
 		return false, "", errors.New("the run was no longer ours while the landing setup ran")
 	}
-	check, ran := r.checkInSlot(ctx, dir)
+	check, runs, ran := r.checkWithReruns(ctx, dir)
 	if !ran {
+		r.gone(ctx, "waiting to run the landing check")
+		if runs > 0 {
+			return false, "", errors.New("the run was no longer ours while the landing check waited to run again")
+		}
 		return false, "", errors.New("the run was no longer ours while the landing check waited for one of the project's check slots")
 	}
 	if r.gone(ctx, "running the landing check") {
@@ -674,6 +704,9 @@ func (r *jobRun) landCheck(ctx context.Context, dir, name, header string) (faile
 	}
 	if err := r.saveRecord(ctx, "check_log", name, []byte(header+check.Log)); err != nil {
 		r.cfg.Log.WarnContext(ctx, "save the landing check log", "job_id", grant.JobID, "err", err)
+	}
+	if check.couldNotRun() {
+		return false, "", &landCheckEnvError{runs}
 	}
 	return true, check.Output, nil
 }

@@ -1115,12 +1115,13 @@ func (r *jobRun) finishDone(ctx context.Context, ws *workspace, result *WorkerRe
 		}
 		// The check waits here for one of the project's check slots
 		// (check_max_parallel), after the setup and under the run's
-		// context: its bound starts only once the slot is held.
-		check, ran := r.checkInSlot(ctx, ws.dir)
+		// context: its bound starts only once the slot is held. One that
+		// could not run is run again after a wait (§5.5).
+		check, runs, ran := r.checkWithReruns(ctx, ws.dir)
 		if !ran {
-			// The wait for a slot ended because the run did: no check
-			// ran, so there is no check result to report.
-			r.gone(ctx, "waiting for one of the project's check slots")
+			// The wait for a slot or for a rerun ended because the run
+			// did: there is no check result to report.
+			r.gone(ctx, "waiting to run the check")
 			return false
 		}
 		if r.gone(ctx, "running the check") {
@@ -1131,10 +1132,16 @@ func (r *jobRun) finishDone(ctx context.Context, ws *workspace, result *WorkerRe
 		if scope != nil {
 			check = withScope(*scope, check)
 		}
-		comp.CheckResult = check.JSON()
 		if err := r.saveRecord(ctx, "check_log", fmt.Sprintf("job-%d-check.log", r.grant.JobID), []byte(check.Log)); err != nil {
 			r.cfg.Log.WarnContext(ctx, "save check log", "job_id", r.grant.JobID, "err", err)
 		}
+		if check.couldNotRun() {
+			// §5.5: neither a pass nor a failed check. The branch is
+			// published; the foreman gets it with the reason.
+			r.finishCheckEnv(ctx, ws, runs)
+			return false
+		}
+		comp.CheckResult = check.JSON()
 		if check.Failed() {
 			// §5.5: a failed check is the job's outcome, not a footnote.
 			result.Status = statusCheckFail
@@ -1583,7 +1590,13 @@ func (r *jobRun) complete(ctx context.Context, comp api.Completion) (engine.Answ
 // run's clock (§12.3): real seconds in production, a manual clock's
 // advance in a test. False means the context ended the wait.
 func (r *jobRun) waitRetryPause(ctx context.Context) bool {
-	tk := r.cfg.Clock.NewTicker(completeRetryPause)
+	return r.waitOnClock(ctx, completeRetryPause)
+}
+
+// waitOnClock waits d on the run's clock. False means the context ended
+// the wait.
+func (r *jobRun) waitOnClock(ctx context.Context, d time.Duration) bool {
+	tk := r.cfg.Clock.NewTicker(d)
 	defer tk.Stop()
 	select {
 	case <-ctx.Done():

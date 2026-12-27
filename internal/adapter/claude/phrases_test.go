@@ -81,3 +81,48 @@ func TestSourcedErrorPhrases(t *testing.T) {
 		t.Errorf("strict spend limit unavailable = %+v, %v; want no event", ev, ok)
 	}
 }
+
+// TestRefusedSignInPhrases pins which sign-in failures break the agent: a
+// refused login does, a refresh another process held back is retried, and
+// a 5xx, limit or balance text keeps its kind after "Failed to
+// authenticate".
+func TestRefusedSignInPhrases(t *testing.T) {
+	a := &Adapter{}
+	for _, tc := range []struct {
+		name, text string
+		kind       adapter.ErrorKind
+	}{
+		{"session expired", "Failed to authenticate: OAuth session expired and could not be refreshed", adapter.ErrAuth},
+		{"token revoked", "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator.", adapter.ErrAuth},
+		{"401", "Failed to authenticate. API Error: 401 Invalid bearer token", adapter.ErrAuth},
+		{"login time limit", "Failed to authenticate: this login reached its time limit", adapter.ErrAuth},
+		{"refresh by another process", "Could not refresh your login because another Claude Code process is refreshing it (or exited mid-refresh) · Try again in a minute; if it keeps happening, close other Claude Code windows or sign in again with /login", adapter.ErrInfra},
+		{"refresh by another process, -p", "Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh. This is usually transient; retry in a minute, and if it persists close other Claude Code processes or sign in again", adapter.ErrInfra},
+		{"refresh lock held", "OAuth access token could not be refreshed: another Claude Code process is holding the refresh lock", adapter.ErrInfra},
+		{"refresh lock after the prefix", "Failed to authenticate: OAuth access token could not be refreshed: another Claude Code process is holding the refresh lock", adapter.ErrInfra},
+		{"5xx after the prefix", "Failed to authenticate. API Error: 500 Internal server error", adapter.ErrInfra},
+		{"limit after the prefix", "Failed to authenticate. API Error: Request rejected (429)", adapter.ErrLimit},
+		{"balance after the prefix", "Failed to authenticate: Credit balance is too low", adapter.ErrBalance},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			verdict := `{"type":"result","subtype":"success","is_error":true,"result":` + string(raw) + `}`
+			for _, stream := range []struct {
+				name, line string
+				parse      func([]byte) (adapter.Event, bool)
+			}{
+				{"result", verdict, a.ParseEvent},
+				{"result on stderr", verdict, a.ParseErrEvent},
+				{"stderr", tc.text, a.ParseErrEvent},
+			} {
+				ev, ok := stream.parse([]byte(stream.line))
+				if !ok || ev.Kind != adapter.EvError || ev.ErrorKind != tc.kind {
+					t.Errorf("%s: event = %+v, ok %v; want error kind %q", stream.name, ev, ok, tc.kind)
+				}
+			}
+		})
+	}
+}

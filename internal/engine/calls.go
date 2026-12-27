@@ -291,6 +291,14 @@ type Completion struct {
 	// on every other completion, and from an older runner.
 	PromptSize  int64
 	PromptLimit int64
+	// Branch and its size against the task's base (files changed, lines
+	// added and removed) ride with the error kind check_env (§5.5): the
+	// branch the runner published before the check that could not run.
+	// Empty on every other completion, whose branch its Result names.
+	Branch       string
+	FilesChanged int64
+	LinesAdded   int64
+	LinesRemoved int64
 	// StaleDropped names the target branch whose stale waiting ref a
 	// land job deleted (§7.1): the landings that waited on it land again.
 	StaleDropped string

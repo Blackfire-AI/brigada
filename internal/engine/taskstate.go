@@ -219,6 +219,10 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 			// The branch guard refused the worktree (§5.2): never
 			// retried — a re-run would most likely do the same — so the
 			// task parks for the foreman below, with the guard's words.
+		case c.ErrorKind == ErrorKindCheckEnv:
+			// The check could not run (§5.5): the runner already ran it
+			// again, and a retry of the job would throw the finished work
+			// away, so the task parks below, naming the branch.
 		case job.Kind == KindFix && job.Mode == ModeSession && c.ErrorKind == string(adapter.ErrResumeFailed):
 			// The CLI no longer knows the session the fix round resumed
 			// (§5.6): the work is on the task's branch, only the
@@ -247,7 +251,8 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 	}
 	// The task's branch follows the work that certainly shipped (§6.4):
 	// a done run's, a check-failed run's too — the push precedes the
-	// check (§5.5) — so those completions repoint it, each to the branch
+	// check (§5.5) — and that of a run whose check could not run, so
+	// those completions repoint it, each to the branch
 	// the engine named the job (a restart's branch above all, so the
 	// review behind it reads the new attempt's work). Nothing else
 	// moves it: a questioning or failed run pushed nothing, and a
@@ -256,8 +261,9 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 	// value is the job's, not the result block's: the branch is the
 	// engine's to name (§5.1), and the runner fills the block with this
 	// same name when the worker left it empty.
-	if job.Branch != "" && haveResult &&
-		(wr.Status == workerDone || wr.Status == workerCheckFailed || !checkPassed(c.CheckResult)) {
+	checkEnv := c.Error != "" && c.ErrorKind == ErrorKindCheckEnv
+	if job.Branch != "" && (checkEnv || haveResult &&
+		(wr.Status == workerDone || wr.Status == workerCheckFailed || !checkPassed(c.CheckResult))) {
 		if _, err := tx.Exec(`UPDATE tasks SET branch = ?, updated_at = ? WHERE id = ?`,
 			job.Branch, fmtTime(now), job.TaskID); err != nil {
 			return fmt.Errorf("record the branch of task %d: %w", job.TaskID, err)
@@ -380,8 +386,12 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 		}
 		// A time-capped or stalled run names where its work sits and
 		// how big it is (§5.6), so the foreman can choose a restart that
-		// continues from it.
+		// continues from it. So does a run whose check could not run
+		// (§5.5), with the kind that tells the two apart.
 		p := eventPayload{Reason: boundNote(reason)}
+		if checkEnv {
+			p.ErrorKind = c.ErrorKind
+		}
 		if branch, ds := stoppedRunWork(job, c); branch != "" {
 			p.Branch, p.FilesChanged, p.LinesAdded, p.LinesRemoved = branch, ds.Files, ds.Added, ds.Removed
 		}

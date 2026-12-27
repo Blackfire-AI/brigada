@@ -176,8 +176,8 @@ func (r *jobRun) checkSlot(ctx context.Context) (release func(), ok bool) {
 
 // checkInSlot runs the project's check command in dir under the
 // project's check slots: what the worker check and the land check both
-// call, in place of runCheckIn, after the setup that runs before the
-// check. The slot is taken immediately before runCheckIn, so the
+// call, through checkWithReruns, in place of runCheckIn, after the setup
+// that runs before the check. The slot is taken immediately before runCheckIn, so the
 // check's bound starts only once the slot is held and the wait never
 // eats it; the run's context is honoured through the wait and through
 // the run alike, and the slot is held until runCheckIn returns and

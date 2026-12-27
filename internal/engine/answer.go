@@ -192,7 +192,7 @@ func (e *Engine) RestartTask(ctx context.Context, project, taskID int64, note st
 }
 
 // RestartTaskWith is RestartTask with its options (§5.6). With Continue
-// the fresh attempt's worktree starts from the stopped run's pushed work
+// the fresh attempt's worktree starts from the parking run's pushed work
 // (continueSeedTx), confirmed on the remote first when it is a salvage
 // branch — a lookup made outside any transaction, the seed read again
 // inside the one that queues the job. The task's base_ref is the rebuild
@@ -309,8 +309,8 @@ func (e *Engine) queueTaskRestartTx(tx *sql.Tx, project, taskID int64, note, cal
 // queueSeededRestartTx is queueTaskRestartTx with a seed: a non-empty seed
 // names the branch the fresh work job's worktree starts from instead of
 // the task's base (§5.6) — the stopped run's pushed branch a stop-running
-// restart, or a restart with the continue option, carries on. The task's base_ref is the rebuild base all the
-// same, so the review's diff and the landing read the attempt against the
+// restart carries on, or the parking run's one a restart with the continue
+// option does. The task's base_ref is the rebuild base all the same, so the review's diff and the landing read the attempt against the
 // task's real base. A caller may also name the agents the fresh job must
 // never run on in exclude (SubmitParams.ExcludeAgents).
 //
