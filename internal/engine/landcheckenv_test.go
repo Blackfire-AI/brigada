@@ -166,7 +166,8 @@ func TestLandBatchCheckEnvParksEveryOwnedMember(t *testing.T) {
 	e, tasks, g := leasedBatch(t)
 	turns := e.foremanJobs()
 	own := landMemberResult{TaskID: tasks[0], Outcome: landMemberParked,
-		Record: &landRecord{TargetBranch: "main", Commit: "c0", CheckLog: "--- FAIL: TestOwn"}}
+		Record: &landRecord{TargetBranch: "main", Commit: "c0", CheckLog: "--- FAIL: TestOwn",
+			CheckFailures: ExtractCheckFailures("--- FAIL: TestOwn\n")}}
 	if ans, err := e.eng.LandProgress(e.ctx, g.LeaseOwner, g.JobID, g.LeaseID,
 		progressEntries(t, own, intentEntry(tasks[1], "c1", 1))); err != nil || ans != AnsOK {
 		t.Fatalf("report the progress: %s, %v", ans, err)
@@ -183,6 +184,8 @@ func TestLandBatchCheckEnvParksEveryOwnedMember(t *testing.T) {
 	}
 	if p, ok := e.taskEvent(tasks[0], evTaskLandFailed); !ok || !isLandCheckFailure(p.Reason) {
 		t.Errorf("its task_land_failed = %+v, want its own failed check", p)
+	} else if !strings.Contains(p.Reason, "failing tests: TestOwn") || len(p.Reason) > noteBound {
+		t.Errorf("its reason = %q, want the failing test named within the bound", p.Reason)
 	}
 	for _, id := range tasks[1:] {
 		if state, cause := e.str("SELECT state FROM tasks WHERE id = ?", id), e.landCause(id); state != taskNeedsForeman || cause != landEnvCheckKey {

@@ -24,7 +24,7 @@ func overlayOf(texts map[string]string) fstest.MapFS {
 }
 
 // TestVersionsOrderNumeric: versions order by number, not text, so 1.10.0
-// follows 1.9.0; 1.15.0, the newest, is listed last.
+// follows 1.9.0; 1.16.0, the newest, is listed last.
 func TestVersionsOrderNumeric(t *testing.T) {
 	t.Cleanup(SetArchiveOverlay(overlayOf(map[string]string{"1.10.0": "ten"})))
 	vs, err := Versions()
@@ -35,8 +35,8 @@ func TestVersionsOrderNumeric(t *testing.T) {
 	if i2 < 0 || i9 < 0 || i10 < 0 || !(i2 < i9 && i9 < i10) {
 		t.Fatalf("want 1.2.0 < 1.9.0 < 1.10.0, got %v", vs)
 	}
-	if vs[len(vs)-1] != "1.15.0" {
-		t.Errorf("1.15.0 not last: %v", vs)
+	if vs[len(vs)-1] != "1.16.0" {
+		t.Errorf("1.16.0 not last: %v", vs)
 	}
 }
 

@@ -160,7 +160,7 @@ func startSlot(ctx context.Context, r *jobRun, dir string) <-chan slotOutcome {
 func startLandSlot(ctx context.Context, r *jobRun, dir string) <-chan slotOutcome {
 	done := make(chan slotOutcome, 1)
 	go func() {
-		failed, _, err := r.landCheck(ctx, dir, "slot-check.log", "")
+		failed, _, _, err := r.landCheck(ctx, dir, "slot-check.log", "")
 		done <- slotOutcome{failed: failed, err: err}
 	}()
 	return done

@@ -302,11 +302,11 @@ func TestLandChecksTakeTheirGrantsBound(t *testing.T) {
 	}
 
 	// The land check.
-	failed, out, err := short.landCheck(ctx, t.TempDir(), "short-check.log", "")
+	failed, out, _, err := short.landCheck(ctx, t.TempDir(), "short-check.log", "")
 	if err != nil || !failed || !strings.HasPrefix(out, "timed out after 100ms") {
 		t.Errorf("short land check = %v %q %v, want a timeout naming 100ms", failed, out, err)
 	}
-	if failed, out, err = long.landCheck(ctx, t.TempDir(), "long-check.log", ""); err != nil || failed {
+	if failed, out, _, err = long.landCheck(ctx, t.TempDir(), "long-check.log", ""); err != nil || failed {
 		t.Errorf("long land check = %v %q %v, want a pass under its own bound", failed, out, err)
 	}
 

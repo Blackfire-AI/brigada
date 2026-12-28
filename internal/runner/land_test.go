@@ -921,11 +921,15 @@ func TestRunnerLandJobCheckFailure(t *testing.T) {
 	remote := newRemote(t)
 	seed := remoteBranchCommit(t, remote, "main")
 	e := newTestEnv(t, engine.Config{})
-	task, work := e.landTest(t, remote, `{"gate_push":"auto","default_check":"test ! -f work.txt"}`,
+	task, work := e.landTest(t, remote, `{"gate_push":"auto","default_check":"test ! -f work.txt || { echo '--- FAIL: TestLanded'; exit 1; }"}`,
 		"Add work.txt with hello in it.", `test "$(cat work.txt)" = hello`, reviewScript(reviewApproveResult))
 
 	e.waitJob(work, func(j *engine.JobInfo) bool { return j.Status == "done" })
 	e.waitTaskState(task, "needs_foreman")
+	why := e.strOf("SELECT payload FROM events WHERE task_id = ? AND kind = 'task_land_failed' ORDER BY id DESC LIMIT 1", task)
+	if !strings.Contains(why, "failing tests: TestLanded") {
+		t.Errorf("the land failure = %s, want it to name the failing test", why)
+	}
 	if _, _, _, _, ok := e.landing(task); ok {
 		t.Error("a failed-check landing was recorded")
 	}

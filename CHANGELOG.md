@@ -5,6 +5,18 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-28
+
+The default skill `verify` has the worker run the commands the program prints for the user, and a failed check names its failing tests even when they lie far above the end of its output. No store migrations. Restart the engine and the runners after you upgrade.
+
+### Changed
+
+- The default skill `verify` now also has the worker run each command the program prints for the user, exactly as printed and inside the same isolation. The default instructions move to 1.16.0.
+
+### Fixed
+
+- A failed check now names its failing tests even when they lie far above the last 4 KB of output that is kept: the fix round gets the names with a short excerpt, the check-failed, out-of-rounds and failed-landing events name them first, and loop detection compares them, so log noise no longer makes a repeated failure look new. A `--- FAIL:` quoted in the middle of a line no longer counts as a failing test.
+
 ## [1.11.0] - 2026-12-28
 
 Adds a tenth default skill, `verify`, with which a worker runs the user's scenario against the real program before it reports done, and fixes two bugs: `brigada budget --wakes` recorded `main` for a new project without asking the remote, and the runner refused new skill and role instruction files that a worker left uncommitted. No store migrations. Restart the engine and the runners after you upgrade.

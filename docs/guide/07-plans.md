@@ -111,7 +111,7 @@ The store is the authority, and the file is a copy that may lag: a push that fai
 
 ### Checks
 
-A task's spec names a check command. After the worker reports done, the runner runs the check in the task's worktree. The exit code and the tail of the output are the result; the worker's own claim that tests pass is not used. A check that runs longer than the project's `check_timeout_minutes` (default 10) is killed and counts as failed; its output opens with `timed out after <n>m`, naming the bound. The same bound applies to the land check, `land_ready` and `after_land`. A task may carry no check at all, and then nothing is run.
+A task's spec names a check command. After the worker reports done, the runner runs the check in the task's worktree. The exit code and the tail of the output are the result, and a failed check also reports the names of the failing tests found in the whole output; the worker's own claim that tests pass is not used. A check that runs longer than the project's `check_timeout_minutes` (default 10) is killed and counts as failed; its output opens with `timed out after <n>m`, naming the bound. The same bound applies to the land check, `land_ready` and `after_land`. A task may carry no check at all, and then nothing is run.
 
 `check_max_parallel` caps how many of the project's checks, the worker check and the land check, run at once on one runner. A check beyond the cap waits for a slot; the wait is outside its own `check_timeout_minutes`, which starts at the slot. The wait never ends a job as `time_cap`, but it elapses against a work or fix job's hard cap ([section 4](04-while-work-runs.md#4-while-work-runs)), so a check that queues for long can fail its job as hard-capped. Unset means no cap of the project's own.
 

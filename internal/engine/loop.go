@@ -59,8 +59,8 @@ func (e *Engine) workerLoopTx(tx *sql.Tx, job *jobRow, call string, now time.Tim
 // check that passed, a job that never checked, a failure that changed:
 // each breaks the chain. why is the loop event's reason line when the
 // answer is yes.
-func (e *Engine) checkLoopTx(tx *sql.Tx, job *jobRow, output string) (bool, string, error) {
-	fp := checkFingerprint(output)
+func (e *Engine) checkLoopTx(tx *sql.Tx, job *jobRow, failed checkOutcome) (bool, string, error) {
+	fp := outcomeFingerprint(failed)
 	if fp == "" {
 		return false, "", nil
 	}
@@ -97,7 +97,7 @@ func (e *Engine) checkLoopTx(tx *sql.Tx, job *jobRow, output string) (bool, stri
 		if !ran || (co.ExitCode == 0 && !co.TimedOut) {
 			break // no failed check here: the chain ends
 		}
-		f := checkFingerprint(co.Output)
+		f := outcomeFingerprint(co)
 		if f == "" || f != fp {
 			break // a different failure: no loop
 		}
@@ -110,17 +110,22 @@ func (e *Engine) checkLoopTx(tx *sql.Tx, job *jobRow, output string) (bool, stri
 		return false, "", nil
 	}
 	return true, fmt.Sprintf("the same check failure across %d consecutive rounds after its first: %s",
-		loopRepeats, loopFingerprintText(output)), nil
+		loopRepeats, loopFingerprintText(failed)), nil
 }
 
 // loopFingerprintText words what made the failures one failure: the
 // failing test names when the output carried them, else the
 // fingerprint's short hash.
-func loopFingerprintText(output string) string {
-	if names := failingTestNames(output); len(names) > 0 {
-		return "the failing tests " + strings.Join(names, ", ")
+func loopFingerprintText(failed checkOutcome) string {
+	f := failed.Failures
+	if f == nil || len(f.Names) == 0 {
+		names := failingTestNames(failed.Output)
+		f = &CheckFailures{Names: names, Total: len(names)}
 	}
-	return "the same normalised check output (" + checkFingerprint(output) + ")"
+	if line := f.line(checkFailureLineBytes); line != "" {
+		return "the " + line
+	}
+	return "the same normalised check output (" + checkFingerprint(failed.Output) + ")"
 }
 
 // checkFingerprint names one failed check's failure (§5.6): its failing
@@ -139,10 +144,13 @@ func checkFingerprint(output string) string {
 }
 
 // failingTestNames lists the output's failing test names, sorted and
-// deduplicated (§5.6): go test's --- FAIL lines, pytest's FAILED lines.
+// deduplicated (§5.6): go test's --- FAIL lines, pytest's FAILED lines,
+// each only at the start of a line (go test indents a subtest's), so a
+// line that quotes one is none. unittest's "FAILED (failures=1)" names no
+// test.
 var loopFailNames = []*regexp.Regexp{
-	regexp.MustCompile(`--- FAIL: (\S+)`),
-	regexp.MustCompile(`^FAILED (\S+)`),
+	regexp.MustCompile(`(?m)^[ \t]*--- FAIL: (\S+)`),
+	regexp.MustCompile(`(?m)^FAILED ([^\s(]\S*)`),
 }
 
 func failingTestNames(output string) []string {

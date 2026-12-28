@@ -487,15 +487,16 @@ func (r *jobRun) landBatchAttempt(ctx context.Context, dir string, settled map[i
 		// based on — reuses the check that head passed (§7.1).
 		reused := r.landCheckReuse(ctx, dir, m.ApprovedHead, m.ApprovedCheck)
 		bad, output := false, ""
+		var failures *engine.CheckFailures
 		if reused == 0 {
 			header := fmt.Sprintf("land batch job %d: task %d, commit %s\n", grant.JobID, m.TaskID, commit)
-			if bad, output, err = r.landCheck(ctx, dir, fmt.Sprintf("job-%d-task-%d-check.log", grant.JobID, m.TaskID), header); err != nil {
+			if bad, output, failures, err = r.landCheck(ctx, dir, fmt.Sprintf("job-%d-task-%d-check.log", grant.JobID, m.TaskID), header); err != nil {
 				return nil, err
 			}
 		}
 		if bad {
 			settled[m.TaskID] = landMemberJSON{TaskID: m.TaskID, Outcome: landMemberParked,
-				Record: &landRecordJSON{TargetBranch: target, Commit: commit, CheckLog: output}}
+				Record: &landRecordJSON{TargetBranch: target, Commit: commit, CheckLog: output, CheckFailures: failures}}
 			r.reportLandProgress(ctx, settled[m.TaskID])
 			r.landResetTo(ctx, dir, last)
 			continue

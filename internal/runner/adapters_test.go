@@ -5,8 +5,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -142,20 +140,26 @@ func TestRunnerStateDirLock(t *testing.T) {
 		LeaseWait: 50 * time.Millisecond,
 		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
+	// The lock file exists before the lock on it is held, so only Ready says
+	// the first runner holds the state directory.
+	ready := make(chan struct{})
+	first.Ready = func() { close(ready) }
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- Run(ctx, first) }()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "runner.lock")); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the first runner never took its lock")
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("the first runner stopped before it took its lock: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the first runner never took its lock")
 	}
-	if err := Run(context.Background(), Config{
+	// A second runner that wrongly starts retries its missing socket until
+	// its context ends.
+	secondCtx, cancelSecond := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelSecond()
+	if err := Run(secondCtx, Config{
 		Socket: "nonexistent.sock", Token: "t", StateDir: dir,
 		Agents:   []api.Agent{{Adapter: "fake", Harness: "fake", Model: "fake-1"}},
 		Adapters: []adapter.Adapter{&fake.Adapter{}},
@@ -164,8 +168,13 @@ func TestRunnerStateDirLock(t *testing.T) {
 		t.Fatalf("the second Run on one state dir = %v, want it to refuse naming another runner", err)
 	}
 	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("the first Run stopped with %v, want the cancellation", err)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("the first Run stopped with %v, want the cancellation", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the first Run did not stop on cancellation")
 	}
 	// The lock went with it: the state directory takes a new runner.
 	unlock, err := lockStateDir(dir)

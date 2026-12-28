@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -345,13 +347,15 @@ func TestInitCodexDiscoverySafety(t *testing.T) {
 		{"bundled after timeout", root, debug, bundledHelp, "exec /bin/sleep 10", catalog, true, discoveryCalls + "codex debug models --help\ncodex debug models --bundled\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Only the deliberate hang needs the short timeout; every other
-			// case runs on the default, so a slow script start cannot fail it.
-			if tc.name == "bundled after timeout" {
-				shortenHarnessTimeout(t)
-			}
 			calls := fakeInitPATH(t, "codex")
 			writeInitCodexScript(t, tc.root, tc.debug, tc.help, tc.refresh, tc.bundled)
+			// Only the deliberate hang needs the short timeout; every other
+			// case keeps fakeInitPATH's long one. The fresh script is started
+			// once first, so its slow first start is not under the limit.
+			if tc.name == "bundled after timeout" {
+				warmInitFake(t, "codex", calls)
+				shortenHarnessTimeout(t)
+			}
 			start := time.Now()
 			got := initCodexModels(context.Background())
 			want := []initModelEntry{{id: 1, value: "default", isDefault: true}}
@@ -594,12 +598,27 @@ func TestInitOpenCodeDiscoverySafety(t *testing.T) {
 	}
 }
 
+// warmInitFake starts a freshly written fake once, so that the slow first
+// start of a new executable happens outside a short probe limit, and then
+// removes the call it logged.
+func warmInitFake(t *testing.T, name, calls string) {
+	t.Helper()
+	if out, err := exec.Command(filepath.Join(os.Getenv("PATH"), name), "--help").CombinedOutput(); err != nil {
+		t.Fatalf("warm up %s: %v: %s", name, err, out)
+	}
+	if err := os.Remove(calls); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // shortenHarnessTimeout makes a discovery call that hangs give up in a
-// couple of seconds, well under the tests' 6-second bound. Call it inside
-// the subtest that hangs on purpose, not for a whole test: every fake call
-// under it must still start within the timeout, so a busy machine can fail
-// a case that shares it. The value is long enough for the fast fixtures to
-// start and short enough that the fake's 10-second sleep outlasts it.
+// couple of seconds, well under the tests' 6-second bound. Call it after
+// fakeInitPATH, which sets a long limit, and after warmInitFake on the final
+// fake script, and inside the subtest that hangs on purpose, not for a whole
+// test: every fake call under it must still start within the timeout, so a
+// busy machine can fail a case that shares it. The value is long enough for
+// the fast fixtures to start and short enough that the fake's 10-second sleep
+// outlasts it.
 func shortenHarnessTimeout(t *testing.T) {
 	t.Helper()
 	old := harnessCommandTimeout
@@ -608,20 +627,25 @@ func shortenHarnessTimeout(t *testing.T) {
 }
 
 func TestInitOpenCodeDiscoveryTimeout(t *testing.T) {
-	shortenHarnessTimeout(t)
 	for _, command := range []string{"models", "auth list"} {
 		t.Run(command, func(t *testing.T) {
-			fakeInitPATH(t, "opencode")
-			script := "#!/bin/sh\ncase \"$*\" in\n --help) printf '  opencode models [provider]\\n  opencode auth Manage credentials\\n' ;;\n '" + command + "') exec /bin/sleep 10 ;;\n models) printf 'fixture/gpt-5\\n' ;;\n 'auth list') printf '● never-print-me oauth\\n' ;;\n *) exit 89 ;;\nesac\n"
+			calls := fakeInitPATH(t, "opencode")
+			script := "#!/bin/sh\nprintf 'opencode %s\\n' \"$*\" >> \"$INIT_CALLS\"\ncase \"$*\" in\n --help) printf '  opencode models [provider]\\n  opencode auth Manage credentials\\n' ;;\n '" + command + "') exec /bin/sleep 10 ;;\n models) printf 'fixture/gpt-5\\n' ;;\n 'auth list') printf '● never-print-me oauth\\n' ;;\n *) exit 89 ;;\nesac\n"
 			if err := testsupport.WriteExecutable(filepath.Join(os.Getenv("PATH"), "opencode"), []byte(script)); err != nil {
 				t.Fatal(err)
 			}
+			warmInitFake(t, "opencode", calls)
+			shortenHarnessTimeout(t)
 			start := time.Now()
 			got := initOpenCodeModels(context.Background())
 			if len(got.entries) != 0 || time.Since(start) > 6*time.Second {
 				t.Fatalf("timeout did not produce a cheap typed-model fallback: %+v (%s)", got, time.Since(start))
 			}
 			assertInitModelPrivacy(t, got)
+			data, err := os.ReadFile(calls)
+			if err != nil || !slices.Contains(strings.Split(string(data), "\n"), "opencode "+command) {
+				t.Fatalf("hanging call %q not made: calls = %q, %v", command, data, err)
+			}
 		})
 	}
 }

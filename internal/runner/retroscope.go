@@ -142,9 +142,16 @@ const textRule = "each role text and each SKILL.md passes the import's validatio
 
 // withScope puts a passing scope check's line ahead of the project's
 // check result, the line kept whole and the check's tail cut to make room
-// within the result's bound.
+// within the result's bound. The line naming the bound a timed-out check
+// hit (noteTimeout) is kept whole too.
 func withScope(scope, check CheckResult) CheckResult {
-	check.Output = scope.Output + tailOf(check.Output, checkTailBytes-len(scope.Output))
+	head, tail := scope.Output, check.Output
+	if check.TimedOut {
+		if first, rest, ok := strings.Cut(tail, "\n"); ok {
+			head, tail = head+first+"\n", rest
+		}
+	}
+	check.Output = head + tailOf(tail, checkTailBytes-len(head))
 	check.Log = scope.Log + check.Log
 	return check
 }

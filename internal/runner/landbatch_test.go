@@ -162,13 +162,17 @@ func TestLandBatchCheckFailureParksTheMemberJustAdded(t *testing.T) {
 	c := batchMember(t, remote, 3, b.Branch, []int64{2}, map[string]string{"c.txt": "c\n"})
 	d := batchMember(t, remote, 4, "main", nil, map[string]string{"d.txt": "d\n"})
 	members := []engine.LandMember{a, b, c, d}
-	r, dir := batchRun(t, remote, engine.GateAuto, `test ! -e bad.txt || { echo "bad.txt is here"; exit 1; }`, members...)
+	r, dir := batchRun(t, remote, engine.GateAuto, `test ! -e bad.txt || { echo "--- FAIL: TestBad"; echo "bad.txt is here"; exit 1; }`, members...)
 
 	settled, errMsg, _ := batchLoop(r, dir)
 	if errMsg != "" {
 		t.Fatalf("the batch stopped: %s", errMsg)
 	}
 	wantOutcomes(t, settled, members, "1:landed", "2:parked", "3:dropped", "4:landed")
+	if rec := settled[2].Record; rec == nil || rec.CheckFailures == nil ||
+		strings.Join(rec.CheckFailures.Names, ",") != "TestBad" || rec.CheckFailures.Excerpts != nil {
+		t.Errorf("the failed member's record = %+v, want the failing test's name alone", rec)
+	}
 	if rec := settled[2].Record; rec == nil || rec.CheckPassed || !strings.Contains(rec.CheckLog, "bad.txt is here") {
 		t.Errorf("the failed member's record = %+v, want its check output", rec)
 	}
