@@ -422,7 +422,8 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 			return err
 		}
 		co, ran := parseCheckResult(c.CheckResult)
-		failure := &checkFailure{Cmd: cmd, ExitCode: co.ExitCode, TimedOut: co.TimedOut, Output: co.Output}
+		failure := &checkFailure{Cmd: cmd, ExitCode: co.ExitCode, TimedOut: co.TimedOut, Output: co.Output,
+			Failures: co.Failures}
 		if !ran {
 			// The runner said the check failed but sent no report: no
 			// exit code to quote.
@@ -435,13 +436,13 @@ func (e *Engine) workCompletedTx(tx *sql.Tx, job *jobRow, c Completion, class st
 		if !classOf(class).FixRounds {
 			// No fix rounds behind a class without them in the class
 			// table (§7): the failure is the foreman's.
-			return e.needsForemanTx(tx, job, evTaskCheckFailed, failure.payload(boundNote(tail)), now)
+			return e.needsForemanTx(tx, job, evTaskCheckFailed, failure.payload(failure.reason(tail)), now)
 		}
 		// §3: the failed check is a fix round's to answer, with the
 		// check's own command, exit code and output as the feedback; the
 		// event keeps them for the history whatever follows.
 		if _, err := appendEventTx(tx, evTaskCheckFailed, job.ProjectID, job.TaskID, job.ID,
-			failure.payload(boundNote(tail)), now); err != nil {
+			failure.payload(failure.reason(tail)), now); err != nil {
 			return err
 		}
 		note := wr.Summary
@@ -1232,7 +1233,7 @@ func (e *Engine) queueFixRoundTx(tx *sql.Tx, job *jobRow, round, feedback, note 
 	// round (the defaults: the work job and both fix rounds failing the
 	// same way) still parks as a loop; a restart begins a fresh chain.
 	if round == roundFix && failure != nil {
-		if loop, why, err := e.checkLoopTx(tx, job, failure.Output); err != nil {
+		if loop, why, err := e.checkLoopTx(tx, job, failure.outcome()); err != nil {
 			return err
 		} else if loop {
 			if err := recordTaskOutcomeTx(tx, job, false, now); err != nil {
@@ -1314,6 +1315,9 @@ func (e *Engine) outOfRoundsTx(tx *sql.Tx, job *jobRow, round, note string, fail
 		// The check's command and exit code render first (needsYouReason),
 		// so the reason keeps the round's name and the worker's words.
 		reason = round + " spent"
+		if line := failure.Failures.line(checkFailureLineBytes); line != "" {
+			reason += ": " + line
+		}
 	}
 	if note != "" {
 		reason += ": " + boundNote(note)
@@ -1330,31 +1334,53 @@ func (e *Engine) outOfRoundsTx(tx *sql.Tx, job *jobRow, round, note string, fail
 
 // checkFailure is a failed check as the events and the fix round's
 // feedback quote it: the command the task carries, the exit code, whether
-// the timeout cut it short, and the tail of its output.
+// the timeout cut it short, the tail of its output, and the failing tests
+// of the whole output when the runner named them.
 type checkFailure struct {
 	Cmd      string
 	ExitCode int
 	TimedOut bool
 	Output   string
+	Failures *CheckFailures
+}
+
+// outcome is the failure as loop detection reads a check result.
+func (f *checkFailure) outcome() checkOutcome {
+	return checkOutcome{ExitCode: f.ExitCode, TimedOut: f.TimedOut, Output: f.Output, Failures: f.Failures}
+}
+
+// reason is the check-failed event's reason: the failing tests when
+// known, else the bounded tail.
+func (f *checkFailure) reason(tail string) string {
+	if line := f.Failures.line(checkFailureLineBytes); line != "" {
+		return line
+	}
+	return boundNote(tail)
 }
 
 // payload is the event payload of a failed check: the reason beside the
-// bounded command, exit code and output tail.
+// bounded command, exit code and output, which the failing tests' names
+// lead so the bound does not cut them.
 func (f *checkFailure) payload(reason string) eventPayload {
+	out := f.Output
+	if line := f.Failures.line(checkFailureLineBytes); line != "" {
+		out = line + "\n" + out
+	}
 	return eventPayload{
 		Reason: reason, Check: boundNote(f.Cmd), ExitCode: f.ExitCode,
-		TimedOut: f.TimedOut, CheckOutput: boundNote(f.Output),
+		TimedOut: f.TimedOut, CheckOutput: boundNote(out),
 	}
 }
 
 // feedback renders the failed check as the fix round's feedback: which
-// command, how it ended, then its output tail verbatim.
+// command, how it ended, the failing tests the tail does not name
+// (CheckFailures.feedback), then its output tail verbatim, last.
 func (f *checkFailure) feedback() string {
 	out := f.Output
 	if out == "" {
 		out = "(the check printed nothing)"
 	}
-	return checkHeadline("The check", f.Cmd, f.ExitCode, f.TimedOut) + ".\n" + out
+	return checkHeadline("The check", f.Cmd, f.ExitCode, f.TimedOut) + ".\n" + f.Failures.feedback(f.Output) + out
 }
 
 // checkEventText renders tier bumps and check failures for status and wakes.
@@ -2081,12 +2107,14 @@ func parseWorkerResult(result string) (workerResultFields, bool) {
 }
 
 // checkOutcome is the runner's check result (§5.5) as the state machine
-// reads it: the exit code, whether the timeout cut it short, and the
-// tail of its output.
+// reads it: the exit code, whether the timeout cut it short, the tail of
+// its output and, for a failed check, the failing tests of the whole
+// output — absent from an older runner.
 type checkOutcome struct {
-	ExitCode int    `json:"exit_code"`
-	TimedOut bool   `json:"timed_out"`
-	Output   string `json:"output_tail"`
+	ExitCode int            `json:"exit_code"`
+	TimedOut bool           `json:"timed_out"`
+	Output   string         `json:"output_tail"`
+	Failures *CheckFailures `json:"failures,omitempty"`
 }
 
 // checkPassed reports whether a done run's check allows the review

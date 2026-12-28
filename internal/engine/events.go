@@ -163,7 +163,7 @@ const (
 type eventPayload struct {
 	Answer string `json:"answer,omitempty"`
 	Status string `json:"status,omitempty"` // the completion's, or the state a task or plan reached
-	Reason string `json:"reason,omitempty"` // a check's output tail, a failure's words (§3, §5.5); the ladder's trigger on task_heavy_retry
+	Reason string `json:"reason,omitempty"` // a check's failing tests or output, a failure's words (§3, §5.5); the ladder's trigger on task_heavy_retry
 	Lease  string `json:"lease,omitempty"`
 	Owner  int64  `json:"owner,omitempty"`
 	Run    int64  `json:"run,omitempty"` // the queued job's run number on task_heavy_retry

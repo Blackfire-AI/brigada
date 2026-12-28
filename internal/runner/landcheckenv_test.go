@@ -51,7 +51,7 @@ func TestLandCheckReruns(t *testing.T) {
 			r := slotRunOf(cfg, 1, 1, 0, scriptedCheck(dir, tc.steps...))
 			r.grant.RepoURL = "file:///repo.git"
 			r.grant.Setup = &engine.SetupSpec{Command: "echo run >> '" + filepath.Join(setups, "runs") + "'", TimeoutMinutes: 1}
-			failed, _, err := r.landCheck(t.Context(), dir, "land-check.log", "the header\n")
+			failed, _, _, err := r.landCheck(t.Context(), dir, "land-check.log", "the header\n")
 			var env *landCheckEnvError
 			if failed != tc.failed || errors.As(err, &env) != tc.env || (err != nil && !tc.env) {
 				t.Errorf("land check = failed %v, %v; want failed %v, could not run %v", failed, err, tc.failed, tc.env)
@@ -103,7 +103,7 @@ func TestLandCheckGivesTheSlotBack(t *testing.T) {
 	other := slotRun(cfg, 1, 2, 1, markers, "other")
 	done := make(chan slotOutcome, 1)
 	go func() {
-		failed, _, err := land.landCheck(ctx, markers, "land-check.log", "")
+		failed, _, _, err := land.landCheck(ctx, markers, "land-check.log", "")
 		done <- slotOutcome{failed: failed, err: err}
 	}()
 	select {

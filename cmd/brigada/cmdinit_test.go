@@ -79,6 +79,12 @@ esac
 	t.Setenv("DEEPSEEK_API_KEY", "")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "unused-config"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "unused-state"))
+	// The product's probe limit is short enough for a loaded host to run out
+	// before a fake CLI answers. A test that hangs a fake on purpose calls
+	// shortenHarnessTimeout after this.
+	oldTimeout := harnessCommandTimeout
+	harnessCommandTimeout = time.Minute
+	t.Cleanup(func() { harnessCommandTimeout = oldTimeout })
 	return calls
 }
 

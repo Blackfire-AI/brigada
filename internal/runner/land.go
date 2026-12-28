@@ -67,6 +67,9 @@ type landRecordJSON struct {
 	// and never gates. Set beside ConflictFiles when the landing conflicted.
 	ConflictRef string `json:"conflict_ref,omitempty"`
 	CheckLog    string `json:"check_log,omitempty"`
+	// CheckFailures are the failing tests of the failed check's whole
+	// output, their names alone: no fix round reads excerpts here.
+	CheckFailures *engine.CheckFailures `json:"check_failures,omitempty"`
 	// Predecessor is the target's head the landing's push moved from,
 	// set when it pushed to the target (§7.1: the publication's link).
 	Predecessor string `json:"predecessor,omitempty"`
@@ -321,6 +324,7 @@ type landOutcome struct {
 	commit       string
 	checkOK      bool
 	checkLog     string
+	checkFails   *engine.CheckFailures
 	pushed       string
 	pushCmd      string
 	afterErr     string
@@ -345,6 +349,7 @@ func (o *landOutcome) record() landRecordJSON {
 		ConflictFiles:  o.conflict,
 		ConflictRef:    o.conflictRef,
 		CheckLog:       o.checkLog,
+		CheckFailures:  o.checkFails,
 		Predecessor:    o.predecessor,
 		RetroTexts:     o.retroTexts,
 		CheckReusedJob: o.checkReused,
@@ -461,8 +466,9 @@ func (r *jobRun) landAttempt(ctx context.Context, dir string) (*landOutcome, err
 	// passed on (§7.1): that check is reused, and none runs here.
 	o.checkReused = r.landCheckReuse(ctx, dir, grant.ApprovedHead, grant.ApprovedCheck)
 	failed, output := false, ""
+	var failures *engine.CheckFailures
 	if o.checkReused == 0 {
-		if failed, output, err = r.landCheck(ctx, dir, fmt.Sprintf("job-%d-check.log", grant.JobID), ""); err != nil {
+		if failed, output, failures, err = r.landCheck(ctx, dir, fmt.Sprintf("job-%d-check.log", grant.JobID), ""); err != nil {
 			return nil, err
 		}
 	}
@@ -471,7 +477,7 @@ func (r *jobRun) landAttempt(ctx context.Context, dir string) (*landOutcome, err
 		// the job's artifact, nothing is pushed, and the attempt is
 		// discarded.
 		r.discardLandAttempt(ctx, dir)
-		o.checkLog = output
+		o.checkLog, o.checkFails = output, failures
 		return o, nil
 	}
 	o.checkOK = true
@@ -674,41 +680,44 @@ func (r *jobRun) landSquashOnto(ctx context.Context, dir, onto string, s landSqu
 // (a landSetupError), a check that could not run on any of its runs (a
 // landCheckEnvError, its log saved too), or a run no longer the runner's —
 // while it waited for a slot or a rerun, or while the check ran.
-func (r *jobRun) landCheck(ctx context.Context, dir, name, header string) (failed bool, output string, err error) {
+func (r *jobRun) landCheck(ctx context.Context, dir, name, header string) (failed bool, output string, failures *engine.CheckFailures, err error) {
 	grant := r.grant
 	if grant.CheckCmd == "" {
-		return false, "", nil
+		return false, "", nil, nil
 	}
 	if why := r.runSetup(ctx, dir, false); why != "" {
 		if r.gone(ctx, "running the setup before the landing check") {
-			return false, "", errors.New("the run was no longer ours while the landing setup ran")
+			return false, "", nil, errors.New("the run was no longer ours while the landing setup ran")
 		}
-		return false, "", &landSetupError{why}
+		return false, "", nil, &landSetupError{why}
 	}
 	if r.gone(ctx, "running the setup before the landing check") {
-		return false, "", errors.New("the run was no longer ours while the landing setup ran")
+		return false, "", nil, errors.New("the run was no longer ours while the landing setup ran")
 	}
 	check, runs, ran := r.checkWithReruns(ctx, dir)
 	if !ran {
 		r.gone(ctx, "waiting to run the landing check")
 		if runs > 0 {
-			return false, "", errors.New("the run was no longer ours while the landing check waited to run again")
+			return false, "", nil, errors.New("the run was no longer ours while the landing check waited to run again")
 		}
-		return false, "", errors.New("the run was no longer ours while the landing check waited for one of the project's check slots")
+		return false, "", nil, errors.New("the run was no longer ours while the landing check waited for one of the project's check slots")
 	}
 	if r.gone(ctx, "running the landing check") {
-		return false, "", errors.New("the run was no longer ours while the landing check ran")
+		return false, "", nil, errors.New("the run was no longer ours while the landing check ran")
 	}
 	if !check.Failed() {
-		return false, "", nil
+		return false, "", nil, nil
 	}
 	if err := r.saveRecord(ctx, "check_log", name, []byte(header+check.Log)); err != nil {
 		r.cfg.Log.WarnContext(ctx, "save the landing check log", "job_id", grant.JobID, "err", err)
 	}
 	if check.couldNotRun() {
-		return false, "", &landCheckEnvError{runs}
+		return false, "", nil, &landCheckEnvError{runs}
 	}
-	return true, check.Output, nil
+	if f := check.Failures; f != nil {
+		failures = &engine.CheckFailures{Names: f.Names, Total: f.Total, Digest: f.Digest}
+	}
+	return true, check.Output, failures, nil
 }
 
 // landCheckReuse names the job whose passing check the landing at the

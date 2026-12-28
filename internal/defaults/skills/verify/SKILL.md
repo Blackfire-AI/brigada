@@ -7,7 +7,7 @@ description: Running a change a user can see or run, as a user would, before cal
 
 1. Name the user scenario the spec describes: who does what, and what they should see.
 2. Start the real program in isolation: temporary state, a free port, no live service.
-3. Run the scenario, plus one failure or edge case.
+3. Run the scenario, plus one failure or edge case. If the program prints a command for the user, run it exactly as printed, inside the same isolation.
 4. Compare the result with each acceptance criterion, one by one; a passing check or test run is not that comparison.
 5. Stop what you started.
 6. Report the commands you ran and their results. Where the repository allows it, leave the scenario as a test or script in the change.

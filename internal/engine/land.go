@@ -45,6 +45,9 @@ type landRecord struct {
 	// fix grant names it.
 	ConflictRef string `json:"conflict_ref,omitempty"`
 	CheckLog    string `json:"check_log,omitempty"`
+	// CheckFailures are the failing tests of the failed land check's
+	// whole output (§5.5), absent from an older runner.
+	CheckFailures *CheckFailures `json:"check_failures,omitempty"`
 	// Predecessor is the target head the landing's push moved from (§7.1),
 	// set when it pushed to the target; Gate the land_ready evidence.
 	Predecessor string            `json:"predecessor,omitempty"`
@@ -1725,14 +1728,22 @@ func isLandCheckFailure(reason string) bool {
 func (e *Engine) landCheckFailedTx(tx *sql.Tx, job *jobRow, rec landRecord, now time.Time) error {
 	// The check log is a tail already; the event keeps the end of it, where
 	// the failure is, and names the land job whose log check_log reads.
+	// The failing tests go first, ahead of the log's end: the reason
+	// still begins with landCheckFailedReason.
 	reason := fmt.Sprintf("%s (land job %d)", landCheckFailedReason, job.ID)
+	names := rec.CheckFailures.line(checkFailureLineBytes)
+	output := tailNote(rec.CheckLog, noteBound)
+	if names != "" {
+		reason += ": " + names
+		output = names + "\n" + tailNote(rec.CheckLog, noteBound-len(names)-1)
+	}
 	if rec.CheckLog != "" {
 		reason += ": "
 		reason += tailNote(rec.CheckLog, noteBound-len(reason))
 	}
 	return e.needsForemanTx(tx, job, evTaskLandFailed, eventPayload{
 		Reason:      reason,
-		CheckOutput: tailNote(rec.CheckLog, noteBound),
+		CheckOutput: output,
 	}, now)
 }
 

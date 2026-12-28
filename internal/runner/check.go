@@ -81,6 +81,9 @@ type CheckResult struct {
 	ExitCode int    `json:"exit_code"`
 	TimedOut bool   `json:"timed_out"`
 	Output   string `json:"output_tail"`
+	// Failures are the failing tests a failed check's whole output names
+	// (§5.5), which the tail may have lost; nil for a passing one.
+	Failures *engine.CheckFailures `json:"failures,omitempty"`
 	// Log is the whole captured output, for the check log artifact (§9);
 	// the tail above is what the result carries.
 	Log string `json:"-"`
@@ -164,6 +167,9 @@ func runCheckIn(ctx context.Context, dir, command string, timeout time.Duration,
 	}
 	if ctx.Err() == context.DeadlineExceeded {
 		res.TimedOut = true
+	}
+	if res.Failed() {
+		res.Failures = engine.ExtractCheckFailures(res.Log)
 	}
 	return res
 }

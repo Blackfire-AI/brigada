@@ -280,7 +280,7 @@ A headless turn and an attached chat follow the same rules, with these differenc
 | `result_read` | a job's stored result, inside `<job-result>` data delimiters: the whole of a worker's answer, or a failed job's `error` | the first 16 KB, or a window | a land, sweep, sync or release job, a project-less job, and a job with no result yet |
 | `history` | the timeline; it takes `plan`, `task` and `limit` | `limit` is 1 to 500, default 100 | |
 
-`offset` and `limit` set a window in bytes: 16 KB by default, at most 64 KB a read. A failed check's event carries only the end of the log, so the foreman reads the whole log before it judges a failure.
+`offset` and `limit` set a window in bytes: 16 KB by default, at most 64 KB a read. A failed check's event names the failing tests first when the output names them, but carries only a short part of the log, so the foreman reads the whole log before it judges a failure.
 
 #### Restarting a task
 
